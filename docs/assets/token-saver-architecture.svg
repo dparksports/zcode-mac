@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" role="img" aria-label="ZCode Token Saver and zcode-fast Architecture">
+  <defs>
+    <style>
+      .title { font: 700 28px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif; fill: #1D1D1F; letter-spacing: -0.4px; }
+      .subtitle { font: 400 15px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; fill: #6E6E73; }
+      .layer-label { font: 600 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; fill: #6E6E73; letter-spacing: 0.8px; text-transform: uppercase; }
+      .card-title { font: 600 15px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; fill: #1D1D1F; }
+      .card-body { font: 400 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; fill: #424245; }
+      .mono { font: 500 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace; fill: #007AFF; }
+      .badge-text { font: 600 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #1B7F37; }
+      .blue-badge-text { font: 600 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #0055B3; }
+    </style>
+    <filter id="cardShadow" x="-2%" y="-4%" width="104%" height="110%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000000" flood-opacity="0.05" />
+    </filter>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="760" rx="20" fill="#F5F5F7" />
+
+  <!-- Header -->
+  <text x="48" y="58" class="title">ZCode Token Saver &amp; zcode-fast Architecture</text>
+  <text x="48" y="84" class="subtitle">Three-layer token &amp; latency optimization gated cleanly under tokenOptimizationMode ("standard" | "saver")</text>
+  <rect x="960" y="38" width="192" height="32" rx="16" fill="#E8F5E9" stroke="#B7E1C1" />
+  <text x="1056" y="59" text-anchor="middle" class="badge-text">DEFAULT: STANDARD • OPT-IN SAVER</text>
+
+  <!-- Layer 1: UI & Control -->
+  <text x="48" y="128" class="layer-label">1. Control &amp; Apple HIG UI Layer (packages/ui, packages/shared)</text>
+  <rect x="48" y="140" width="540" height="118" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <rect x="68" y="160" width="36" height="36" rx="10" fill="#EBF3FF" />
+  <text x="86" y="184" text-anchor="middle" font-size="18" fill="#007AFF">⚙</text>
+  <text x="118" y="176" class="card-title">Settings → Agent Behavior: TokenOptimizationSettingRow</text>
+  <text x="118" y="198" class="card-body">macOS-style SettingsSegmentedTabs (Standard | Token Saver) with</text>
+  <text x="118" y="216" class="card-body">progressive-disclosure inset capability summary &amp; orthogonal toolSearchMode tip.</text>
+  <text x="118" y="240" class="mono">packages/ui/src/token-optimization/</text>
+
+  <rect x="612" y="140" width="540" height="118" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <rect x="632" y="160" width="36" height="36" rx="10" fill="#E8F5E9" />
+  <text x="650" y="184" text-anchor="middle" font-size="18" fill="#34C759">◔</text>
+  <text x="682" y="176" class="card-title">Composer Context Usage Popover</text>
+  <text x="682" y="198" class="card-body">Quiet Token Saver status pill when active + non-intrusive &gt;150K long-context</text>
+  <text x="682" y="216" class="card-body">/compact cue using tabular-nums and DESIGN.md semantic tokens.</text>
+  <text x="682" y="240" class="mono">packages/ui/src/chat-input-toolbar/contextUsage.tsx</text>
+
+  <!-- Connector Arrows Layer 1 -> Layer 2 -->
+  <line x1="318" y1="258" x2="318" y2="288" stroke="#AEAEB2" stroke-width="1.5" stroke-dasharray="4 3" />
+  <line x1="882" y1="258" x2="882" y2="288" stroke="#AEAEB2" stroke-width="1.5" stroke-dasharray="4 3" />
+
+  <!-- Layer 2: Native Runtime -->
+  <text x="48" y="302" class="layer-label">2. Native ZCode CLI Runtime Layer (apps/zcode-cli/packages/core &amp; adapters)</text>
+
+  <!-- Row of 3 top cards -->
+  <rect x="48" y="314" width="352" height="122" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <rect x="68" y="330" width="96" height="22" rx="11" fill="#EBF3FF" />
+  <text x="116" y="345" text-anchor="middle" class="blue-badge-text">OUTPUT FILTER</text>
+  <text x="68" y="372" class="card-title">Bash Compaction &amp; Hydration</text>
+  <text x="68" y="394" class="card-body">Strips ANSI/spinners, folds passing logs,</text>
+  <text x="68" y="412" class="card-body">hydrates up to 3 ±2-line error sites.</text>
+  <text x="68" y="428" class="mono">cli-tool-output-compaction</text>
+
+  <rect x="424" y="314" width="352" height="122" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <rect x="444" y="330" width="96" height="22" rx="11" fill="#EBF3FF" />
+  <text x="492" y="345" text-anchor="middle" class="blue-badge-text">STRUCTURAL NAV</text>
+  <text x="444" y="372" class="card-title">Native Read-Only Outline Tool</text>
+  <text x="444" y="394" class="card-body">Symbol ranges for TS/Py/Go/Rust/Java/MD/JSON;</text>
+  <text x="444" y="412" class="card-body">available to main agent &amp; Explore subagents.</text>
+  <text x="444" y="428" class="mono">cli-tool-outline (FileSystemPort)</text>
+
+  <rect x="800" y="314" width="352" height="122" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <rect x="820" y="330" width="112" height="22" rx="11" fill="#E8F5E9" />
+  <text x="876" y="345" text-anchor="middle" class="badge-text">CONCURRENCY</text>
+  <text x="820" y="372" class="card-title">Disjoint-Path Parallel Scheduler</text>
+  <text x="820" y="394" class="card-body">Runs read-only Bash &amp; distinct-file</text>
+  <text x="820" y="412" class="card-body">Edit/Write calls concurrently via resource keys.</text>
+  <text x="820" y="428" class="mono">core/src/tool/scheduler.ts</text>
+
+  <!-- Row of 2 bottom cards -->
+  <rect x="48" y="454" width="540" height="106" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <text x="68" y="482" class="card-title">Once-Per-Session ≤1 KB Workspace Snapshot</text>
+  <text x="68" y="504" class="card-body">Collects 2-level layout &amp; package scripts in parallel with git snapshot;</text>
+  <text x="68" y="522" class="card-body">blocks user-home scans and avoids redundant discovery turns.</text>
+  <text x="68" y="544" class="mono">cli-workspace-snapshot</text>
+
+  <rect x="612" y="454" width="540" height="106" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <text x="632" y="482" class="card-title">5-Minute Cache-TTL-Aligned Microcompact</text>
+  <text x="632" y="504" class="card-body">Clears stale tool results after 5 min idle (ephemeral cache TTL)</text>
+  <text x="632" y="522" class="card-body">instead of 60 min, preserving warm prompt-cache prefix hits.</text>
+  <text x="632" y="544" class="mono">core/src/runtime/methods/microcompact.ts</text>
+
+  <!-- Layer 3: Plugin & Benchmark -->
+  <text x="48" y="596" class="layer-label">3. Official Builtin Plugin &amp; Offline Telemetry Benchmark</text>
+
+  <rect x="48" y="608" width="540" height="114" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <text x="68" y="636" class="card-title">zcode-fast Official Builtin Plugin (defaultEnabled: false)</text>
+  <text x="68" y="658" class="card-body">Bundled stdio MCP (batch_search, quick_outline, read_slices, run_checks)</text>
+  <text x="68" y="676" class="card-body">+ delta-only SessionStart hook &amp; spill-to-disk overflow; preserves native Edit.</text>
+  <text x="68" y="698" class="mono">apps/zcode-cli/packages/zcode-fast-plugin</text>
+
+  <rect x="612" y="608" width="540" height="114" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <text x="632" y="636" class="card-title">cli-token-benchmark Offline JSONL Analyzer</text>
+  <text x="632" y="658" class="card-body">Reads rollout model-io-*.jsonl trajectories: measures turns vs. logical</text>
+  <text x="632" y="676" class="card-body">actions, batching ratio, tool-result bytes, cache hit %, and A/B deltas.</text>
+  <text x="632" y="698" class="mono">apps/zcode-cli/tools/prompt-trajectory/src/token-benchmark</text>
+</svg>

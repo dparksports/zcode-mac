@@ -1,5 +1,6 @@
 /* oxlint-disable eslint(max-lines) -- settings helper 聚合应用常规、Agent 行为与自动归档设置。 */
 import type {
+  AppTokenOptimizationMode,
   AppToolSearchMode,
   IntegratedTerminalShellOption,
   IntegratedTerminalShellSelection,
@@ -8,11 +9,13 @@ import type {
 } from "@zcode/shared";
 import {
   appToolSearchModeSchema,
+  DEFAULT_APP_TOKEN_OPTIMIZATION_MODE,
   DEFAULT_APP_TOOL_SEARCH_MODE,
   LOCALE_NATIVE_NAMES,
   REPLY_LANGUAGE_MAX_LENGTH,
   SUPPORTED_LOCALES,
 } from "@zcode/shared";
+import { TokenOptimizationSettingRow } from "@/token-optimization/contract.js";
 import {
   TID_SETTINGS_ASK_USER_QUESTION_AUTO_RESOLUTION_SWITCH,
   TID_SETTINGS_NATIVE_SEARCH_SWITCH,
@@ -867,6 +870,8 @@ function ReplyLanguageSetting({ value = "" }: { value?: string }) {
 }
 
 export function AgentBehaviorSectionContent({
+  tokenOptimizationMode = DEFAULT_APP_TOKEN_OPTIMIZATION_MODE,
+  onTokenOptimizationModeChange = async () => {},
   toolSearchMode = DEFAULT_APP_TOOL_SEARCH_MODE,
   onToolSearchModeChange,
   nativeSearchEnhancementsEnabled,
@@ -887,6 +892,8 @@ export function AgentBehaviorSectionContent({
   onModelIoFullRetentionEnabledChange = async () => {},
   replyLanguage,
 }: {
+  tokenOptimizationMode?: AppTokenOptimizationMode;
+  onTokenOptimizationModeChange?: (mode: AppTokenOptimizationMode) => Promise<void>;
   toolSearchMode?: AppToolSearchMode;
   onToolSearchModeChange: (mode: AppToolSearchMode) => Promise<void>;
   nativeSearchEnhancementsEnabled: boolean;
@@ -914,6 +921,10 @@ export function AgentBehaviorSectionContent({
   return (
     <div className="space-y-4">
       <SettingsGroupCard>
+        <TokenOptimizationSettingRow
+          mode={tokenOptimizationMode}
+          onModeChange={onTokenOptimizationModeChange}
+        />
         <SettingsRow
           searchId="settings.toolSearch"
           label={intl.formatMessage({ id: "settings.toolSearch" })}

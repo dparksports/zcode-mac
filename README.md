@@ -15,6 +15,7 @@ ZCode 是 AI 编程工作台，提供桌面应用、浏览器界面和终端 Age
 
 ## 更新
 
+- **2026-12-26**：新增 **Token Saver** 原生运行时优化、`zcode-fast` 官方内置插件、`cli-token-benchmark` 离线评测工具与 Apple HIG 设置面板（[规格文档](specs/token-optimization.md)）。
 - **2026-12-07**：更新至 ZCode v4.2.0 版本。
 - 2026-12-07：更新至 ZCode v4.1.2 版本。
 - 2026-11-23：更新至 ZCode v4.0.0 版本。
@@ -240,3 +241,26 @@ node dist/zcode/debug/zcode/bin/zcode.mjs --web \
 ## 项目声明
 
 功能与优惠范围、维护规则、执行与数据风险，以及许可和第三方版权说明，详见 [NOTICE.md](NOTICE.md)。
+
+## Token 优化（Token Saver 与 `zcode-fast`）
+
+在 **设置 → Agent 行为** 中切换 **Token 优化模式**（`Standard` / `Token Saver`），或按需启用官方内置插件 `zcode-fast`（默认关闭）。完整设计见 [specs/token-optimization.md](specs/token-optimization.md)。
+
+<p align="center">
+  <img src="docs/assets/token-saver-architecture.svg" alt="ZCode Token Saver &amp; zcode-fast 架构图" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/token-optimization-pipeline.svg" alt="Standard 与 Token Saver 优化对比图" width="100%" />
+</p>
+
+- **原生 `Token Saver` 模式**：包含 `Bash` 输出降噪与 `±2` 行报错源码上下文补全、原生只读 `Outline` 符号大纲工具、不同文件路径的 `Edit`/`Write` 与只读 `Bash` 并行调度、每会话一次 `≤1 KB` 工作区布局快照，以及对齐 5 分钟 Prompt Cache TTL 的 `microcompact`。
+- **`zcode-fast` 官方插件**：提供 `batch_search`、`quick_outline`、`read_slices`、`run_checks` 批量 MCP 工具与增量 `SessionStart` 钩子。
+- **离线评测 (`cli-token-benchmark`)**：
+  ```bash
+  pnpm --filter @zcode/prompt-trajectory run benchmark:analyze -- --path ~/.zcode/cli/rollout
+  ```
+
+## 开源许可
+
+本仓库基于 **Apache License 2.0** 开源，详见 [LICENSE](LICENSE)。

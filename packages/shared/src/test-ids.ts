@@ -421,6 +421,8 @@ export const TID_SETTINGS_PERSONALIZATION_SIZE_HINT = "settings-personalization-
 /** 常规设置中的增强 Find/Grep 开关 */
 export const TID_SETTINGS_TOOL_SEARCH_SELECT = "settings-tool-search-select";
 export const TID_SETTINGS_TOOL_SEARCH_OPTION = "settings-tool-search-option";
+/** 行为与工具中的 Token 优化模式分段开关 */
+export const TID_SETTINGS_TOKEN_OPTIMIZATION_SEGMENT = "settings-token-optimization-segment";
 export const TID_SETTINGS_NATIVE_SEARCH_SWITCH = "settings-native-search-switch";
 /** 行为与工具中的 token 预算提醒开关 */
 export const TID_SETTINGS_TOTAL_TOKENS_REMINDER_SWITCH = "settings-total-tokens-reminder-switch";
