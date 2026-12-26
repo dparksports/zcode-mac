@@ -823,6 +823,17 @@ export default {
         signWindowsHelper(context, PREINSTALLED_ENTRY_SHIM),
       );
     }
+    if (context.electronPlatformName === "darwin" && !shouldEnableMacSigning) {
+      // Bugfix: afterPack 会修改 app.asar 并精简 .lproj 语言包，若未配置苹果正式签名且跳过重签，
+      // 产物会保留 Electron 原始 linker-signed 签名并因资源摘要失效在 Apple Silicon 上被 macOS 判定为“已损坏”。
+      const appBundlePath = resolve(
+        context.appOutDir,
+        `${context.packager.appInfo.productFilename}.app`,
+      );
+      runTimedSync("afterPack:adhocSignMacApp", () =>
+        runCommand("codesign", ["--force", "--deep", "--sign", "-", appBundlePath]),
+      );
+    }
   },
   afterSign: async (context) => {
     if (context.electronPlatformName === "win32") {
