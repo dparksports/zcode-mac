@@ -133,6 +133,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     visibility: "all",
   },
   {
+    id: "settings.tokenOptimization",
+    section: "agentBehavior",
+    description: "settings.tokenOptimizationDescription",
+    visibility: "all",
+  },
+  {
     id: "settings.toolSearch",
     section: "agentBehavior",
     description: "settings.toolSearchDescription",

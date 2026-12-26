@@ -4,6 +4,13 @@ import { writeDerivedTrajectories } from "./derive.js";
 import { writeModelIoAnthropicTrajectory } from "./model-io.js";
 import { recordPromptTrajectory, recordPromptTrajectoryFromFixture } from "./record.js";
 import {
+  analyzeModelIoPaths,
+  compareTokenBenchmarkReports,
+  discoverLocalModelIoFiles,
+  formatBenchmarkMarkdown,
+  formatComparisonMarkdown,
+} from "./token-benchmark/contract.js";
+import {
   createTimestampedPromptDirectory,
   promptFixtureFromText,
   runPromptTrajectoryCases,
@@ -11,18 +18,24 @@ import {
 } from "./testcases.js";
 
 interface CliOptions {
+  afterPath?: string;
   apiKey?: string;
   apiKeyEnv?: string;
+  beforePath?: string;
   casesDir?: string;
   fixturePath?: string;
   inputPath?: string;
   ignoreToolSearchChanges?: boolean;
+  json?: boolean;
+  local?: boolean;
   modelId?: string;
   outDir?: string;
   outRoot?: string;
   prompt?: string;
   promptFile?: string;
   querySource?: string;
+  recent?: number;
+  sinceIso?: string;
   upstreamBaseURL?: string;
 }
 
@@ -79,6 +92,33 @@ try {
     console.log(
       `Converted model-io JSONL into ${join(options.outDir, "anthropic_trajectory.json")}`,
     );
+  } else if (command === "benchmark-analyze") {
+    const paths = options.local
+      ? await discoverLocalModelIoFiles({
+          recent: options.recent,
+          sinceIso: options.sinceIso,
+        })
+      : options.inputPath
+        ? [options.inputPath]
+        : [];
+    if (paths.length === 0) {
+      throw new Error("No model-io JSONL files found. Pass --input <path> or --local.");
+    }
+    const { report } = await analyzeModelIoPaths(paths, {
+      querySource: options.querySource,
+    });
+    console.log(options.json ? JSON.stringify(report, null, 2) : formatBenchmarkMarkdown(report));
+  } else if (command === "benchmark-compare") {
+    requireOption(options.beforePath, "--before");
+    requireOption(options.afterPath, "--after");
+    const [before, after] = await Promise.all([
+      analyzeModelIoPaths([options.beforePath], { querySource: options.querySource }),
+      analyzeModelIoPaths([options.afterPath], { querySource: options.querySource }),
+    ]);
+    const comparison = compareTokenBenchmarkReports(before.report, after.report);
+    console.log(
+      options.json ? JSON.stringify(comparison, null, 2) : formatComparisonMarkdown(comparison),
+    );
   } else {
     printUsageAndExit();
   }
@@ -112,6 +152,22 @@ function parseOptions(args: readonly string[]): CliOptions {
       options.outRoot = readValue();
     } else if (arg === "--input") {
       options.inputPath = readValue();
+    } else if (arg === "--before") {
+      options.beforePath = readValue();
+    } else if (arg === "--after") {
+      options.afterPath = readValue();
+    } else if (arg === "--local") {
+      options.local = true;
+    } else if (arg === "--json") {
+      options.json = true;
+    } else if (arg === "--recent") {
+      const parsed = Number.parseInt(readValue(), 10);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        throw new Error("--recent must be a positive integer.");
+      }
+      options.recent = parsed;
+    } else if (arg === "--since") {
+      options.sinceIso = readValue();
     } else if (arg === "--query-source") {
       options.querySource = readValue();
     } else if (arg === "--ignore-tool-search-changes") {
@@ -169,6 +225,8 @@ function printUsageAndExit(): never {
   pnpm --filter @zcode/prompt-trajectory record:prompt -- --prompt <text> --model <provider/model> --upstream-base-url <url> [--out <dir>] [--api-key-env <env>]
   pnpm --filter @zcode/prompt-trajectory run:testcases -- [--cases <dir>] [--out-root out] --model <provider/model> --upstream-base-url <url> [--api-key-env <env>]
   pnpm --filter @zcode/prompt-trajectory derive -- --out <dir> [--input <trajectory.jsonl>] [--ignore-tool-search-changes]
-  pnpm --filter @zcode/prompt-trajectory model-io -- --input <model-io.jsonl> --out <dir> [--query-source main_turn] [--ignore-tool-search-changes]`);
+  pnpm --filter @zcode/prompt-trajectory model-io -- --input <model-io.jsonl> --out <dir> [--query-source main_turn] [--ignore-tool-search-changes]
+  pnpm --filter @zcode/prompt-trajectory benchmark:analyze -- (--input <file|dir> | --local [--recent <n>] [--since <iso>]) [--query-source main_turn] [--json]
+  pnpm --filter @zcode/prompt-trajectory benchmark:compare -- --before <file|dir> --after <file|dir> [--query-source main_turn] [--json]`);
   process.exit(1);
 }

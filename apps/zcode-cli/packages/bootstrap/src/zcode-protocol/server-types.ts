@@ -17,6 +17,7 @@ import type { WorkspaceHookPolicyProvider } from "@zcode/core";
 import type { AccountProviderConfigSnapshot } from "@zcode/provider";
 import {
   zcodeProtocolErrorCodes,
+  type AppTokenOptimizationMode,
   type AppToolSearchMode,
   type ZCodeAutomationBotDeliveryTarget,
   type ZCodeDeliveryKind,
@@ -96,6 +97,8 @@ export interface ZCodeProtocolSessionRecord {
   memoryEnabled: boolean;
   nativeSearchEnhancementsEnabled: boolean;
   toolSearchMode: AppToolSearchMode;
+  /** Token 优化模式（standard / saver）；创建或冷恢复时从 Host 读一次，fork 与旁路会话沿用父记录。 */
+  tokenOptimizationMode: AppTokenOptimizationMode;
   /** 创建或冷恢复时从 Host 读一次；fork 与旁路会话沿用父记录。 */
   totalTokensReminderEnabled: boolean;
   /** Agent 是否总在后台运行；创建或冷恢复时从 Host 读一次，fork 与旁路会话沿用父记录。 */

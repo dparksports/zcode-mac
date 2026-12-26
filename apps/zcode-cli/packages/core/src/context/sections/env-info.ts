@@ -214,14 +214,28 @@ export function buildEnvInfoSection(
   };
 }
 
-export function buildGitSystemContextSection(envInfo: EnvInfo): ContextSection | null {
-  if (!isEnvInfoGitRepository(envInfo)) {
+export function buildGitSystemContextSection(
+  envInfo: EnvInfo,
+  options: { includeWorkspaceLayout?: boolean } = {},
+): ContextSection | null {
+  const hasGit = isEnvInfoGitRepository(envInfo);
+  const layout =
+    options.includeWorkspaceLayout === true ? envInfo.workspaceLayoutSnapshot?.trim() : undefined;
+  if (!hasGit && !layout) {
     return null;
+  }
+
+  const blocks: string[] = [];
+  if (hasGit) blocks.push(buildGitSystemContextContent(envInfo));
+  if (layout) {
+    blocks.push(
+      `# workspaceLayout\nThis is a compact 2-level layout and script snapshot at the start of the conversation.\n\n${layout}`,
+    );
   }
 
   const content = [
     "As you answer the user's questions, you can use the following context:",
-    buildGitSystemContextContent(envInfo),
+    blocks.join("\n\n"),
     "",
     "ZCode attached this context automatically; it isn't part of the user's message. It describes the user's own account and workspace, so they don't need it reported back.",
   ].join("\n");

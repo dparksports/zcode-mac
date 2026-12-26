@@ -8,6 +8,8 @@
     "record:prompt": "tsx src/cli.ts record-prompt",
     "derive": "tsx src/cli.ts derive",
     "model-io": "tsx src/cli.ts model-io",
+    "benchmark:analyze": "tsx src/cli.ts benchmark-analyze",
+    "benchmark:compare": "tsx src/cli.ts benchmark-compare",
     "run:testcases": "node scripts/run-testcases.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint src tests scripts"

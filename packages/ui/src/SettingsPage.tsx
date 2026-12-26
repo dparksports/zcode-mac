@@ -129,7 +129,12 @@ import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { cn } from "@/components/lib/utils.js";
 import { useSelectDirectory } from "@/hooks/usePlatform.js";
 import { ServiceProvider, useServices } from "@/hooks/useServices.js";
-import { DEFAULT_APP_TOOL_SEARCH_MODE, type AppToolSearchMode } from "@zcode/shared";
+import {
+  DEFAULT_APP_TOKEN_OPTIMIZATION_MODE,
+  DEFAULT_APP_TOOL_SEARCH_MODE,
+  type AppTokenOptimizationMode,
+  type AppToolSearchMode,
+} from "@zcode/shared";
 import { useSettings } from "@/hooks/useSettingService.js";
 import type { CreateTaskRequest, RemoteConnectionOpenPreference } from "@/app-shell/types.js";
 import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
@@ -839,6 +844,8 @@ export function SettingsPage({
     }
     return [...names];
   }, [sharedSettings?.recentProjects, workspaceTabs]);
+  const tokenOptimizationMode =
+    sharedSettings?.tokenOptimizationMode ?? DEFAULT_APP_TOKEN_OPTIMIZATION_MODE;
   const toolSearchMode = sharedSettings?.toolSearchMode ?? DEFAULT_APP_TOOL_SEARCH_MODE;
   const nativeSearchEnhancementsEnabled = sharedSettings?.nativeSearchEnhancementsEnabled !== false;
   const totalTokensReminderEnabled = sharedSettings?.totalTokensReminderEnabled === true;
@@ -1056,6 +1063,18 @@ export function SettingsPage({
       setIntegratedTerminalShell(selection);
     },
     [localHostServices.settingService],
+  );
+  const handleTokenOptimizationModeChange = useCallback(
+    async (mode: AppTokenOptimizationMode) => {
+      await runSettingsActionAsync({
+        featureId: "settings.conversation",
+        action: "change_token_optimization_mode",
+        trigger: "select",
+        operation: () => updateSharedSettings({ tokenOptimizationMode: mode }),
+        completed: { resultSource: "shared_settings", valueAfter: mode },
+      });
+    },
+    [updateSharedSettings],
   );
   const handleToolSearchModeChange = useCallback(
     async (mode: AppToolSearchMode) => {
@@ -1938,6 +1957,8 @@ export function SettingsPage({
                             />
                           ) : activeSection === "agentBehavior" ? (
                             <AgentBehaviorSectionContent
+                              tokenOptimizationMode={tokenOptimizationMode}
+                              onTokenOptimizationModeChange={handleTokenOptimizationModeChange}
                               toolSearchMode={toolSearchMode}
                               onToolSearchModeChange={handleToolSearchModeChange}
                               nativeSearchEnhancementsEnabled={nativeSearchEnhancementsEnabled}

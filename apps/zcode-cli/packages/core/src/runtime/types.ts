@@ -150,6 +150,8 @@ export interface AgentRuntimeConfig {
   permissionTimeoutMs?: number;
   compact?: AutoCompactPolicyConfig;
   targetCompletionVerification?: { enabled?: boolean };
+  /** Token 优化档位（standard / saver）；创建 runtime 时固定，缺省 standard。 */
+  tokenOptimization?: { mode?: "standard" | "saver" };
   /** token 预算提醒；创建 runtime 时固定，缺省关闭（loop/meta-user-context.md）。 */
   totalTokensReminder?: { enabled?: boolean };
   midConversationSystem?: {

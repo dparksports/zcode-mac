@@ -12,6 +12,7 @@ import {
   type SessionTaskType,
 } from "@zcode/contracts";
 import { EXPLORE_AGENT_ALLOWED_TOOLS } from "../../subagent/explore-tools.js";
+import { OUTLINE_TOOL_NAME } from "../../tool/outline/contract.js";
 import type { AgentRuntimeConfig } from "../types.js";
 import type { DynamicWorkflowToolSurfaceDeferral } from "../../tool/types.js";
 import { normalizeToolNameAlias } from "../../tool/tool-visibility.js";
@@ -173,14 +174,21 @@ export function resolveBuiltInToolAllowlist(
     return appendChildControlTool(config, normalizedAllowlist);
   }
 
+  const exploreBase =
+    config.tokenOptimization?.mode === "saver"
+      ? [...EXPLORE_AGENT_ALLOWED_TOOLS, OUTLINE_TOOL_NAME]
+      : EXPLORE_AGENT_ALLOWED_TOOLS;
+  const exploreAllowedSet = new Set<string>(exploreBase);
+
   if (!normalizedAllowlist) {
-    return appendChildControlTool(config, EXPLORE_AGENT_ALLOWED_TOOLS);
+    return appendChildControlTool(config, exploreBase);
   }
 
-  return appendChildControlTool(
-    config,
-    normalizedAllowlist.filter((toolName) => EXPLORE_AGENT_ALLOWED_TOOL_SET.has(toolName)),
-  );
+  const filtered = normalizedAllowlist.filter((toolName) => exploreAllowedSet.has(toolName));
+  if (config.tokenOptimization?.mode === "saver" && !filtered.includes(OUTLINE_TOOL_NAME)) {
+    filtered.push(OUTLINE_TOOL_NAME);
+  }
+  return appendChildControlTool(config, filtered);
 }
 
 function appendChildControlTool(

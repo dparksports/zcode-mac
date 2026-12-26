@@ -4082,6 +4082,25 @@ const enUS: Record<string, string> = {
   "settings.integratedTerminalShellDescription":
     "Used in new sessions and sessions restored after an app restart. Active sessions keep their current shell. On Windows, Bash uses this shell; Auto tries Git Bash, then cmd.exe.",
   "settings.integratedTerminalShell.auto": "Auto",
+  "settings.tokenOptimization": "Token optimization",
+  "settings.tokenOptimizationDescription":
+    "Reduce fresh input tokens and LLM round-trips with outline-first reads, folded command logs, parallel disjoint edits, and cache-aligned cleanup. Applies to new sessions and sessions restored after an app restart; active sessions keep their current mode.",
+  "settings.tokenOptimization.standard": "Standard",
+  "settings.tokenOptimization.saver": "Token Saver",
+  "settings.tokenOptimization.saverItem.outlineTitle": "Outline-first reading",
+  "settings.tokenOptimization.saverItem.outlineBody":
+    "Adds the native Outline tool so large or unfamiliar files are mapped before targeted Read ranges.",
+  "settings.tokenOptimization.saverItem.logsTitle": "Compact command logs",
+  "settings.tokenOptimization.saverItem.logsBody":
+    "Strips ANSI spinners, folds passing build and test runs, and appends +-2 source lines around compiler errors.",
+  "settings.tokenOptimization.saverItem.parallelTitle": "Parallel turns & layout snapshot",
+  "settings.tokenOptimization.saverItem.parallelBody":
+    "Runs read-only Bash checks and disjoint-file edits concurrently, and attaches a 1 KB startup layout summary once.",
+  "settings.tokenOptimization.saverItem.cacheTitle": "Cache-TTL microcompaction",
+  "settings.tokenOptimization.saverItem.cacheBody":
+    "Clears stale bulky tool outputs after 5 minutes idle, once ephemeral prompt cache expires.",
+  "settings.tokenOptimization.mcpTip":
+    "Tip: For multi-MCP workflows on compatible providers, setting Tool search below to Auto or enabling the ZCode Fast plugin further reduces per-turn overhead.",
   "settings.toolSearch": "Tool search",
   "settings.toolSearchDescription":
     "Auto selects native or local search for the model. Local loads tools on demand. Off sends the full tool catalog. Applies to new sessions and sessions restored after an app restart; active sessions keep their settings.",
@@ -6839,6 +6858,9 @@ const enUS: Record<string, string> = {
   "chat.contextUsageDescription":
     "Prompt text, tool calls, and responses all share this context window.",
   "chat.contextUsage.cacheHitRate": "Average cache hit rate",
+  "chat.contextUsage.tokenSaverBadge": "Token Saver",
+  "chat.contextUsage.longContextHint":
+    "Long context (>150K) — compact now to keep cache hit rate and turn speed steady.",
   "chat.contextUsage.breakdown": "Context sources",
   "chat.contextUsage.breakdown.messages": "Messages",
   "chat.contextUsage.breakdown.systemPrompt": "System prompt",

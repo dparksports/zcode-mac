@@ -7,7 +7,7 @@ import type { WorkspacePurpose } from "./workspacePurpose.js";
 import type { DynamicWorkflowMode } from "./dynamic-workflow-feature.js";
 import type { EmbeddedBrowserViewportPreference } from "./browser-use/command-metadata.js";
 import type { BrowserUseDefaultBrowser } from "./browser-use/backend.js";
-import type { AppToolSearchMode } from "./app-runtime-preferences.js";
+import type { AppTokenOptimizationMode, AppToolSearchMode } from "./app-runtime-preferences.js";
 
 // ── Domain types ──
 
@@ -383,6 +383,8 @@ export interface AppSettings {
   nativeSearchEnhancementsEnabled?: boolean;
   /** 新建或冷恢复时读取；已有 Runtime 保持原策略。 */
   toolSearchMode?: AppToolSearchMode;
+  /** Token 优化模式（standard / saver）；新建或冷恢复时读取，已有 Runtime 保持原值。 */
+  tokenOptimizationMode?: AppTokenOptimizationMode;
   /** token 预算提醒；新建或冷恢复时读取，已有 Runtime 保持原值。默认关闭。 */
   totalTokensReminderEnabled?: boolean;
   /** Agent 是否总在后台运行；新建或冷恢复时读取，已有 Runtime 保持原值。默认开启。 */

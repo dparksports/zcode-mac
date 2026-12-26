@@ -24,6 +24,8 @@ export interface ToolScheduleItem {
   destructive?: boolean;
   concurrentSafe?: boolean;
   sideEffectScope?: ModelToolSideEffectScope;
+  /** 非破坏性写工具（如 Edit/Write）按规范化目标路径隔离并发：不同路径可并行，相同路径必须串行。 */
+  mutationResourceKey?: string;
 }
 
 export interface ToolDependency {
@@ -34,6 +36,7 @@ export interface ToolDependency {
   destructive?: boolean;
   concurrentSafe?: boolean;
   sideEffectScope?: ModelToolSideEffectScope;
+  mutationResourceKey?: string;
 }
 
 // -----------------------------------------------
@@ -63,10 +66,12 @@ export class ToolScheduler {
       toolName: tool.toolName,
       dependencies: tool.dependsOn,
       canRunParallel: this.canRunInParallel(tool),
-      readOnly: tool.readOnly ?? (tool.toolName ? this.readOnlyTools.has(tool.toolName) : undefined),
+      readOnly:
+        tool.readOnly ?? (tool.toolName ? this.readOnlyTools.has(tool.toolName) : undefined),
       destructive: tool.destructive,
       concurrentSafe: tool.concurrentSafe,
       sideEffectScope: tool.sideEffectScope,
+      mutationResourceKey: tool.mutationResourceKey,
     }));
 
     this.itemsMap = new Map(items.map((item) => [item.toolCallId, item]));
@@ -94,7 +99,8 @@ export class ToolScheduler {
       return true;
     }
 
-    const readOnly = tool.readOnly ?? (hasToolName ? this.readOnlyTools.has(tool.toolName!) : false);
+    const readOnly =
+      tool.readOnly ?? (hasToolName ? this.readOnlyTools.has(tool.toolName!) : false);
     if (tool.destructive) return false;
     if (tool.concurrentSafe === true) return true;
     if (tool.concurrentSafe === false) return false;
@@ -174,20 +180,36 @@ export class ToolScheduler {
 
     for (const level of sortedLevels) {
       let parallelGroup: ToolCallId[] = [];
+      let activeMutationKeys = new Set<string>();
 
       const flushParallelGroup = () => {
         if (parallelGroup.length === 0) return;
         groups.push(parallelGroup);
         parallelGroup = [];
+        activeMutationKeys = new Set<string>();
       };
 
       for (const item of byLevel.get(level) ?? []) {
         if (item.canRunParallel) {
-          // Flush if current group is full
-          if (parallelGroup.length >= this.maxConcurrency) {
+          // 读/只读并发工具不能与带文件写锁的组混排，保持读写屏障清晰。
+          if (activeMutationKeys.size > 0 || parallelGroup.length >= this.maxConcurrency) {
             flushParallelGroup();
           }
           parallelGroup.push(item.toolCallId);
+          continue;
+        }
+
+        if (item.mutationResourceKey && !item.destructive) {
+          // 同路径冲突或已有纯只读组时先冲刷，确保不相交文件写入可安全并行、同文件严格串行。
+          if (
+            (parallelGroup.length > 0 && activeMutationKeys.size === 0) ||
+            activeMutationKeys.has(item.mutationResourceKey) ||
+            parallelGroup.length >= this.maxConcurrency
+          ) {
+            flushParallelGroup();
+          }
+          parallelGroup.push(item.toolCallId);
+          activeMutationKeys.add(item.mutationResourceKey);
           continue;
         }
 
@@ -232,6 +254,7 @@ export class ToolScheduler {
 
 export const READ_ONLY_TOOLS = new Set([
   "Read",
+  "Outline",
   "Glob",
   "Grep",
   "WebSearch",

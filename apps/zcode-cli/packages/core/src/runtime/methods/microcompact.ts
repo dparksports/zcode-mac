@@ -35,7 +35,10 @@ export async function microcompactIfNeeded(
   throwIfTurnAborted(abortSignal);
 
   const autoConfig = resolveAutoCompactPolicyConfig(this, context.model);
-  const microcompactConfig = resolveLocalMicrocompactConfig(autoConfig);
+  const microcompactConfig = resolveLocalMicrocompactConfig(
+    autoConfig,
+    this.config.tokenOptimization?.mode === "saver",
+  );
   const useMidConversationSystem = shouldUseMidConversationSystem(this.config, context.model);
   const result = maybeLocalMicrocompactRuntimeEntries({
     config: microcompactConfig,
@@ -90,13 +93,25 @@ export async function microcompactIfNeeded(
   });
 }
 
+const SAVER_MICROCOMPACT_IDLE_THRESHOLD_MINUTES = 5;
+
 function resolveLocalMicrocompactConfig(
   config: AutoCompactPolicyConfig,
+  tokenSaverEnabled: boolean,
 ): LocalMicrocompactPolicyConfig {
   const fullCompactThreshold = getAutoCompactThreshold(config);
+  const enabled =
+    config.microcompact?.enabled !== undefined
+      ? config.microcompact.enabled === true
+      : tokenSaverEnabled;
   return {
     ...config.microcompact,
-    enabled: config.microcompact?.enabled === true,
+    enabled,
+    // Token Saver 模式把空闲阈值对齐到 5 分钟临时提示词缓存 TTL：仅在缓存已冷后清理旧工具结果，
+    // 不破坏热缓存前缀，同时显著压缩后续重新缓存的上下文体积。
+    ...(tokenSaverEnabled && config.microcompact?.idleThresholdMinutes === undefined
+      ? { idleThresholdMinutes: SAVER_MICROCOMPACT_IDLE_THRESHOLD_MINUTES }
+      : {}),
     thresholdTokens:
       config.microcompact?.thresholdTokens ??
       buildDefaultMicrocompactThreshold(fullCompactThreshold),

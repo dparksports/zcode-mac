@@ -8,6 +8,10 @@ import {
   formatCompactPersistedOutputContent,
   truncateMiddleForModel,
 } from "../result-persistence-format.js";
+import {
+  compactBashFailureOutput,
+  compactBashSuccessOutput,
+} from "../output-compaction/contract.js";
 import { isBashProviderErrorStatus } from "./bash-semantics.js";
 
 const ASSISTANT_BLOCKING_BUDGET_MS = 15_000;
@@ -19,7 +23,10 @@ const BACKGROUND_CWD_UNCHANGED =
   "directory changes made by the backgrounded command do not apply to subsequent commands.";
 const READ_TOOL_NAME = "Read";
 
-export function formatBashModelContent(output: unknown): ModelMessageContent {
+export function formatBashModelContent(
+  output: unknown,
+  options: { compactMode?: boolean } = {},
+): ModelMessageContent {
   const parsed = BashOutputSchema.safeParse(output);
   if (!parsed.success) return stringifyFallback(output);
 
@@ -30,13 +37,13 @@ export function formatBashModelContent(output: unknown): ModelMessageContent {
 
   // Bash 失败以结果对象返回；模型可见的错误结果应保持为纯文本。
   if (isBashOutputProviderError(result)) {
-    return formatProviderErrorContent(result);
+    return formatProviderErrorContent(result, options.compactMode === true);
   }
 
   const imageContent = maybeImageContent(result);
   if (imageContent) return imageContent;
 
-  return formatTextContentForModel(result);
+  return formatTextContentForModel(result, options.compactMode === true);
 }
 
 /** formatBashModelContent 走失败分支时为 true：正文已按字符保留头尾，有确定上限。 */
@@ -71,19 +78,18 @@ export function formatPersistedBashModelContent(input: {
 // 修复原因：超过 30000 字节就落盘、只给 2KB 开头时，模型看不到这段后部的错误原因。
 // 硬超时也走这里：超时行（stderr）排在输出之前，不加中断标记。
 // 输出保留开头的空行（空行可能是输出的一部分），只去掉末尾空白；成功结果仍去掉开头的空行。
-function formatProviderErrorContent(result: BashOutput): string {
+function formatProviderErrorContent(result: BashOutput, compactMode: boolean): string {
   const stdout = result.stdout.trimEnd();
   const stderr = result.stderr.trim();
   const parts = result.status === "timed_out" ? [stderr, stdout] : [stdout, stderr];
-  return truncateMiddleForModel(
-    [`Exit code ${result.exitCode}`, ...parts].filter(Boolean).join("\n").trim(),
-  );
+  const combined = [`Exit code ${result.exitCode}`, ...parts].filter(Boolean).join("\n").trim();
+  return compactMode ? compactBashFailureOutput(combined) : truncateMiddleForModel(combined);
 }
 
-function formatTextContentForModel(result: BashOutput): string {
+function formatTextContentForModel(result: BashOutput, compactMode: boolean): string {
   return [
-    formatStdoutContentForModel(result),
-    formatStderrForModel(result),
+    formatStdoutContentForModel(result, compactMode),
+    formatStderrForModel(result, compactMode),
     formatBackgroundInfoForModel(result),
     result.staleReadFileStateHint?.trim() ?? "",
     result.ghRateLimitHint?.trim() ?? "",
@@ -92,7 +98,7 @@ function formatTextContentForModel(result: BashOutput): string {
     .join("\n");
 }
 
-function formatStdoutContentForModel(result: BashOutput): string {
+function formatStdoutContentForModel(result: BashOutput, compactMode: boolean): string {
   let processedStdout = formatStdoutForModel(result.stdout);
   const persistedOutputPath =
     result.status === "backgrounded"
@@ -104,6 +110,8 @@ function formatStdoutContentForModel(result: BashOutput): string {
       originalBytes: observedOutputBytes(result),
       persistedPath: persistedOutputPath,
     });
+  } else if (compactMode) {
+    processedStdout = compactBashSuccessOutput(processedStdout);
   }
   return processedStdout;
 }
@@ -122,8 +130,10 @@ function formatStdoutForModel(stdout: string): string {
   return stdout.replace(/^(\s*\n)+/, "").trimEnd();
 }
 
-function formatStderrForModel(result: BashOutput): string {
-  let message = result.stderr.trim();
+function formatStderrForModel(result: BashOutput, compactMode = false): string {
+  let message = compactMode
+    ? compactBashSuccessOutput(result.stderr.trim(), 4_000)
+    : result.stderr.trim();
   if (result.interrupted) {
     if (message) message += "\n";
     message += "<error>Command was aborted before completion</error>";

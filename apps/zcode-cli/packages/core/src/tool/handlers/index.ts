@@ -31,6 +31,7 @@ import { readToolEntry } from "./read.js";
 import { writeToolEntry } from "./write.js";
 import { editToolEntry } from "./edit.js";
 import { bashToolEntry, createBashToolEntry } from "./bash.js";
+import { OUTLINE_TOOL_NAME, outlineToolEntry } from "../outline/contract.js";
 import type { BashTimeoutPolicy } from "../bash-timeout-policy.js";
 import { createJsToolEntry, jsToolEntry } from "./node-repl.js";
 import { globToolEntry } from "./glob.js";
@@ -93,6 +94,7 @@ export const builtInTools: ToolEntry[] = [
   toolSearchToolEntry,
   deferredToolCallEntry,
   readToolEntry,
+  outlineToolEntry,
   writeToolEntry,
   editToolEntry,
   // applyPatchToolEntry,
@@ -235,6 +237,8 @@ interface RegisterBuiltInToolsOptions {
   /** browser-use 说明和 agent.browsers 注入由官方 browser-use 插件 + 宿主 browser bridge 共同启用。 */
   includeBrowserUse?: boolean;
   embeddedSearchEnabled?: boolean;
+  /** Token 优化档位；"saver" 启用原生 Outline 只读工具及 Bash 折叠降噪。 */
+  tokenOptimizationMode?: "standard" | "saver";
   allowedTools?: readonly string[];
   disallowedTools?: readonly string[];
   silentDuplicateWarnings?: boolean;
@@ -354,6 +358,9 @@ export function registerBuiltInTools(
     if (entry.metadata.name === "js" && options.includeNodeRepl !== true) {
       continue;
     }
+    if (entry.metadata.name === OUTLINE_TOOL_NAME && options.tokenOptimizationMode !== "saver") {
+      continue;
+    }
     registry.register(resolveBuiltInToolEntryForBranch(entry, options), {
       silentDuplicateWarning: options.silentDuplicateWarnings,
     });
@@ -368,6 +375,7 @@ function resolveBuiltInToolEntryForBranch(
     return createBashToolEntry({
       bashTimeoutPolicy: options.bashTimeoutPolicy,
       embeddedSearchEnabled: options.embeddedSearchEnabled,
+      tokenOptimizationMode: options.tokenOptimizationMode,
     });
   }
   if (entry.metadata.name === SUBMIT_RESULT_TOOL_NAME && options.submitResultSchema !== undefined) {

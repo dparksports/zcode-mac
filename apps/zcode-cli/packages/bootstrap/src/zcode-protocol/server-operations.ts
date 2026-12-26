@@ -95,6 +95,7 @@ import {
   getConversationMessageProjectionPolicy,
   isRemoteWorkspaceIdentity,
   parseRemoteWorkspaceIdentity,
+  type AppTokenOptimizationMode,
   type AppToolSearchMode,
   type ZCodeAutomationBotDeliveryTarget,
   type ZCodeSessionCreateParams,
@@ -206,6 +207,7 @@ interface SessionStartupPreferences {
   modelContextBudgetStrategy: ZCodeModelContextBudgetStrategy;
   nativeSearchEnhancementsEnabled: boolean;
   toolSearchMode: AppToolSearchMode;
+  tokenOptimizationMode: AppTokenOptimizationMode;
   totalTokensReminderEnabled: boolean;
   agentAlwaysBackgroundEnabled: boolean;
   resolveInitialBashShellSelection: () => Promise<ExecutionShellSelection | undefined>;
@@ -2971,9 +2973,7 @@ interface LegacyGoalContinuation {
   canContinue: boolean;
 }
 
-function resolveLegacyGoalContinuation(
-  record: ZCodeProtocolSessionRecord,
-): LegacyGoalContinuation {
+function resolveLegacyGoalContinuation(record: ZCodeProtocolSessionRecord): LegacyGoalContinuation {
   const isPlanMode = record.app.runtime.getPlanEnabled?.() ?? record.app.getMode?.() === "plan";
   return { isPlanMode, canContinue: !isPlanMode && !record.activeAbortController };
 }
@@ -3740,6 +3740,7 @@ async function requestSessionRuntimePreferences(
         modelContextBudgetStrategy: DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
         nativeSearchEnhancementsEnabled: true,
         toolSearchMode: "off",
+        tokenOptimizationMode: "standard",
         totalTokensReminderEnabled: false,
         // 旧 Host 不知道这个开关，按产品缺省开启。
         agentAlwaysBackgroundEnabled: true,
@@ -3766,6 +3767,7 @@ async function resolveSessionStartupPreferences(
       modelContextBudgetStrategy: DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
       nativeSearchEnhancementsEnabled: source.parent.nativeSearchEnhancementsEnabled,
       toolSearchMode: source.parent.toolSearchMode,
+      tokenOptimizationMode: source.parent.tokenOptimizationMode,
       totalTokensReminderEnabled: source.parent.totalTokensReminderEnabled,
       agentAlwaysBackgroundEnabled: source.parent.agentAlwaysBackgroundEnabled,
       resolveInitialBashShellSelection: async () => inheritedShellSelection,
@@ -3792,6 +3794,7 @@ async function resolveSessionStartupPreferences(
     modelContextBudgetStrategy: DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
     nativeSearchEnhancementsEnabled: runtimePreferences.nativeSearchEnhancementsEnabled,
     toolSearchMode: runtimePreferences.toolSearchMode,
+    tokenOptimizationMode: runtimePreferences.tokenOptimizationMode,
     totalTokensReminderEnabled: runtimePreferences.totalTokensReminderEnabled,
     agentAlwaysBackgroundEnabled: runtimePreferences.agentAlwaysBackgroundEnabled,
     resolveInitialBashShellSelection: async () => {
@@ -3917,6 +3920,7 @@ async function createRecord(
       toolDisallowlist: resolveSessionToolDenylist(params, workspace),
       nativeSearchEnhancementsEnabled: startupPreferences.nativeSearchEnhancementsEnabled,
       toolSearch: { mode: startupPreferences.toolSearchMode },
+      tokenOptimization: { mode: startupPreferences.tokenOptimizationMode },
       totalTokensReminder: { enabled: startupPreferences.totalTokensReminderEnabled },
       // Agent 是否总在后台运行（07-subagent.md「ZCode 当前实现」）；bootstrap 合并 subagents 时保留其余字段。
       subagents: { alwaysBackground: startupPreferences.agentAlwaysBackgroundEnabled },
@@ -4040,6 +4044,7 @@ async function createRecord(
     modelContextBudgetStrategy: startupPreferences.modelContextBudgetStrategy,
     nativeSearchEnhancementsEnabled: startupPreferences.nativeSearchEnhancementsEnabled,
     toolSearchMode: startupPreferences.toolSearchMode,
+    tokenOptimizationMode: startupPreferences.tokenOptimizationMode,
     totalTokensReminderEnabled: startupPreferences.totalTokensReminderEnabled,
     agentAlwaysBackgroundEnabled: startupPreferences.agentAlwaysBackgroundEnabled,
     ...(parentSessionId ? { parentSessionId } : {}),

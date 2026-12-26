@@ -15,6 +15,7 @@ ZCode is an AI coding workspace with desktop, browser, and terminal interfaces. 
 
 ## Updates
 
+- **2026-12-26**: Added native **Token Saver** runtime optimizations, the `zcode-fast` official builtin plugin, `cli-token-benchmark`, and Apple HIG Settings UI ([spec](specs/token-optimization.md)).
 - **2026-12-07**: Updated to ZCode v4.2.0.
 - 2026-12-07: Updated to ZCode v4.1.2.
 - 2026-11-23: Updated to ZCode v4.0.0.
@@ -230,3 +231,26 @@ Open `http://127.0.0.1:3030` to validate the complete flow, with one backend ser
 ## Project Notice
 
 See [NOTICE.md](NOTICE.md) for feature and promotion scope, maintenance policy, execution and data risks, licensing, and third-party copyright information.
+
+## Token Optimization (`Token Saver` & `zcode-fast`)
+
+Switch **Token Optimization Mode** (`Standard` / `Token Saver`) in **Settings → Agent Behavior**, or enable the opt-in official builtin plugin `zcode-fast` (`defaultEnabled: false`). See [specs/token-optimization.md](specs/token-optimization.md) for the full specification.
+
+<p align="center">
+  <img src="docs/assets/token-saver-architecture.svg" alt="ZCode Token Saver and zcode-fast Architecture" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/token-optimization-pipeline.svg" alt="Standard vs. Token Saver Optimization Pipeline" width="100%" />
+</p>
+
+- **Native `Token Saver` mode**: `Bash` ANSI/spinner stripping, passing-log folding, and `±2`-line error source hydration; native read-only `Outline` symbol tool (also available to `Explore` subagents); disjoint-path parallel `Edit`/`Write` and read-only `Bash` scheduling; once-per-session `≤1 KB` 2-level workspace snapshot; and 5-minute cache-TTL-aligned `microcompact`.
+- **`zcode-fast` official plugin**: Bundled stdio MCP tools (`batch_search`, `quick_outline`, `read_slices`, `run_checks`) with spill-to-disk overflow and a delta-only `SessionStart` hook.
+- **Offline benchmark (`cli-token-benchmark`)**:
+  ```bash
+  pnpm --filter @zcode/prompt-trajectory run benchmark:analyze -- --path ~/.zcode/cli/rollout
+  ```
+
+## License
+
+Licensed under the **Apache License 2.0**. See [LICENSE](LICENSE).

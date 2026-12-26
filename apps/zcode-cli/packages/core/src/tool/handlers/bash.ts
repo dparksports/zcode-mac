@@ -38,7 +38,8 @@ import type {
   ToolRuntimePermissionCapability,
   ToolRuntimePermissionCapabilityContext,
 } from "../types.js";
-import { resolveToolWorkingDirectory } from "../path-policy.js";
+import { resolveToolWorkingDirectory, resolveWorkspacePath } from "../path-policy.js";
+import { extractDiagnosticErrorSites } from "../output-compaction/contract.js";
 import { decideBashCwdPolicy } from "./bash-cwd-policy.js";
 import { analysisContainsDirectoryChange } from "./bash-git-runtime-safety.js";
 export {
@@ -156,16 +157,21 @@ export function resolveBashPermissionCapability(
 }
 
 export const bashHandler: ToolHandler = (input, context) =>
-  executeBashHandler(input, context, DEFAULT_BASH_TIMEOUT_POLICY);
+  executeBashHandler(input, context, DEFAULT_BASH_TIMEOUT_POLICY, false);
 
-function createBashHandler(timeoutPolicy: BashTimeoutPolicy): ToolHandler {
-  return (input, context) => executeBashHandler(input, context, timeoutPolicy);
+function createBashHandler(
+  timeoutPolicy: BashTimeoutPolicy,
+  options: { hydrateErrorContext?: boolean } = {},
+): ToolHandler {
+  return (input, context) =>
+    executeBashHandler(input, context, timeoutPolicy, options.hydrateErrorContext === true);
 }
 
 async function executeBashHandler(
   input: unknown,
   context: ToolExecutionContext,
   timeoutPolicy: BashTimeoutPolicy,
+  hydrateErrorContext: boolean,
 ): Promise<BashOutput> {
   const parsed = BashInputSchema.parse(input) as BashInput;
   const executionPort = context.executionPort;
@@ -287,6 +293,21 @@ async function executeBashHandler(
     stderrSuffix: cwdDecision.stderrSuffix,
     timeoutMs: request.timeoutMs,
   });
+  if (
+    hydrateErrorContext &&
+    result.exitCode !== undefined &&
+    result.exitCode !== 0 &&
+    !result.timedOut
+  ) {
+    const hydrated = await hydrateBashErrorSourceSites(
+      `${output.stdout}\n${output.stderr}`,
+      request.cwd ?? context.workingDirectory,
+      context,
+    );
+    if (hydrated) {
+      output.stderr = output.stderr ? `${output.stderr}\n\n${hydrated}` : hydrated;
+    }
+  }
   await applyBashReadFileStateEffects({
     command: parsed.command,
     context,
@@ -715,12 +736,17 @@ export function createBashToolEntry(
   options: {
     bashTimeoutPolicy?: BashTimeoutPolicy;
     embeddedSearchEnabled?: boolean;
+    tokenOptimizationMode?: "standard" | "saver";
   } = {},
 ): ToolEntry {
   const timeoutPolicy = options.bashTimeoutPolicy ?? DEFAULT_BASH_TIMEOUT_POLICY;
+  const saverMode = options.tokenOptimizationMode === "saver";
   return {
     ...bashToolEntry,
-    handler: createBashHandler(timeoutPolicy),
+    handler: createBashHandler(timeoutPolicy, { hydrateErrorContext: saverMode }),
+    formatModelContent: saverMode
+      ? (output) => formatBashModelContent(output, { compactMode: true })
+      : formatBashModelContent,
     inputSchema: createBashInputJsonSchema(timeoutPolicy),
     resolveTimeoutBudgetMs: createBashTimeoutBudgetResolver(timeoutPolicy),
     metadata: {
@@ -739,6 +765,62 @@ export function createBashToolEntry(
       cleanupGraceMs: 6_000,
     },
   };
+}
+
+async function hydrateBashErrorSourceSites(
+  combinedOutput: string,
+  cwd: string,
+  context: ToolExecutionContext,
+): Promise<string> {
+  const fileSystemPort = context.fileSystemPort;
+  if (!fileSystemPort) return "";
+  const sites = extractDiagnosticErrorSites(combinedOutput, 3);
+  if (sites.length === 0) return "";
+
+  const trace = {
+    traceId: context.traceId,
+    spanId: context.spanId,
+    parentSpanId: context.parentSpanId,
+    sessionId: context.sessionId,
+    turnId: context.turnId,
+  } as unknown as TraceContext;
+
+  const blocks: string[] = [];
+  let usedChars = 0;
+  for (const site of sites) {
+    if (usedChars >= 1_200) break;
+    let absPath: string;
+    try {
+      absPath = resolveWorkspacePath({
+        inputPath: site.rawPath,
+        operation: "read",
+        workingDirectory: cwd,
+        workspaceRoot: context.workspaceRoot,
+      });
+    } catch {
+      continue;
+    }
+    try {
+      const startLine = Math.max(1, site.line - 2);
+      const read = await fileSystemPort.readTextFileRange(
+        { path: absPath, offsetLine: startLine - 1, limitLines: 5, maxBytes: 32_768, trace },
+        { signal: context.abortSignal },
+      );
+      const lines = read.content.split(/\r?\n/u);
+      const rendered = lines
+        .map((line, idx) => {
+          const ln = startLine + idx;
+          return `${ln === site.line ? ">" : " "}${ln}| ${line.slice(0, 140)}`;
+        })
+        .join("\n");
+      const block = `${site.rawPath}:${site.line}\n${rendered}`;
+      blocks.push(block);
+      usedChars += block.length;
+    } catch {
+      continue;
+    }
+  }
+  return blocks.length > 0 ? `Source context:\n${blocks.join("\n")}` : "";
 }
 
 function createBashTimeoutBudgetResolver(

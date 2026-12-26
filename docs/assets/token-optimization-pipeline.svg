@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-label="ZCode Token Optimization Pipeline: Standard vs Token Saver">
+  <defs>
+    <style>
+      .title { font: 700 26px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif; fill: #1D1D1F; letter-spacing: -0.4px; }
+      .subtitle { font: 400 14px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; fill: #6E6E73; }
+      .col-hdr { font: 600 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; letter-spacing: 0.6px; text-transform: uppercase; }
+      .row-title { font: 600 15px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #1D1D1F; }
+      .row-text { font: 400 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #424245; }
+      .metric { font: 700 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #1B7F37; font-variant-numeric: tabular-nums; }
+    </style>
+    <filter id="shadow" x="-2%" y="-4%" width="104%" height="110%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000000" flood-opacity="0.05" />
+    </filter>
+  </defs>
+
+  <rect width="1200" height="560" rx="20" fill="#F5F5F7" />
+
+  <text x="48" y="54" class="title">Token Optimization Pipeline: Standard vs. Token Saver</text>
+  <text x="48" y="78" class="subtitle">How Token Saver cuts redundant input/output tokens and round-trips while keeping prompt-cache prefixes warm</text>
+
+  <!-- Column headers -->
+  <text x="68" y="120" class="col-hdr" fill="#6E6E73">Dimension</text>
+  <text x="320" y="120" class="col-hdr" fill="#8E8E93">Standard Mode</text>
+  <text x="720" y="120" class="col-hdr" fill="#007AFF">Token Saver Mode</text>
+
+  <!-- Row 1: File Inspection -->
+  <rect x="48" y="134" width="1104" height="88" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#shadow)" />
+  <text x="68" y="170" class="row-title">1. Code Exploration</text>
+  <text x="68" y="192" class="row-text">Main agent &amp; Explore</text>
+  <rect x="316" y="148" width="356" height="60" rx="10" fill="#F9F9FB" stroke="#E5E5EA" />
+  <text x="334" y="173" class="row-text">Full-file Read calls or repeated directory</text>
+  <text x="334" y="193" class="row-text">listing &amp; discovery turns</text>
+  <text x="692" y="184" font-size="18" fill="#007AFF">→</text>
+  <rect x="720" y="148" width="412" height="60" rx="10" fill="#F0F7FF" stroke="#B8D8FF" />
+  <text x="738" y="173" class="row-text">≤1 KB workspace snapshot + native Outline tool</text>
+  <text x="738" y="193" class="metric">Inspect symbol line ranges before targeted reads</text>
+
+  <!-- Row 2: Command Output -->
+  <rect x="48" y="236" width="1104" height="88" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#shadow)" />
+  <text x="68" y="272" class="row-title">2. Bash Tool Output</text>
+  <text x="68" y="294" class="row-text">Builds, tests, linters</text>
+  <rect x="316" y="250" width="356" height="60" rx="10" fill="#F9F9FB" stroke="#E5E5EA" />
+  <text x="334" y="275" class="row-text">Raw stdout/stderr with ANSI escapes, spinners,</text>
+  <text x="334" y="295" class="row-text">and hundreds of passing test lines</text>
+  <text x="692" y="286" font-size="18" fill="#007AFF">→</text>
+  <rect x="720" y="250" width="412" height="60" rx="10" fill="#F0F7FF" stroke="#B8D8FF" />
+  <text x="738" y="275" class="row-text">ANSI stripped + passing lines folded + ±2-line</text>
+  <text x="738" y="295" class="metric">error source hydration (UI keeps raw logs)</text>
+
+  <!-- Row 3: Scheduling -->
+  <rect x="48" y="338" width="1104" height="88" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#shadow)" />
+  <text x="68" y="374" class="row-title">3. Tool Scheduling</text>
+  <text x="68" y="396" class="row-text">Multi-file edits &amp; checks</text>
+  <rect x="316" y="352" width="356" height="60" rx="10" fill="#F9F9FB" stroke="#E5E5EA" />
+  <text x="334" y="377" class="row-text">Sequential Edit/Write &amp; Bash calls</text>
+  <text x="334" y="397" class="row-text">across multiple turns</text>
+  <text x="692" y="388" font-size="18" fill="#007AFF">→</text>
+  <rect x="720" y="352" width="412" height="60" rx="10" fill="#E8F5E9" stroke="#B7E1C1" />
+  <text x="738" y="377" class="row-text">Disjoint-path Edit/Write + read-only Bash batching</text>
+  <text x="738" y="397" class="metric">Same-file mutations remain strictly serialized</text>
+
+  <!-- Row 4: Prompt Cache -->
+  <rect x="48" y="440" width="1104" height="88" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#shadow)" />
+  <text x="68" y="476" class="row-title">4. Context &amp; Cache</text>
+  <text x="68" y="498" class="row-text">Long-running sessions</text>
+  <rect x="316" y="454" width="356" height="60" rx="10" fill="#F9F9FB" stroke="#E5E5EA" />
+  <text x="334" y="479" class="row-text">Microcompact disabled or 60-min threshold</text>
+  <text x="334" y="499" class="row-text">with no cache-TTL alignment</text>
+  <text x="692" y="490" font-size="18" fill="#007AFF">→</text>
+  <rect x="720" y="454" width="412" height="60" rx="10" fill="#E8F5E9" stroke="#B7E1C1" />
+  <text x="738" y="479" class="row-text">5-min idle microcompact + &gt;150K /compact cue</text>
+  <text x="738" y="499" class="metric">Clears expired cache blocks; zero warm busts</text>
+</svg>

@@ -1307,6 +1307,7 @@ function V4ComposerModelControlsImpl({
           taskUsage={taskUsage}
           startPlanBalance={contextStartPlanBalance}
           selectedProvider={displayProvider}
+          tokenOptimizationMode={sharedSettings?.tokenOptimizationMode}
           intl={intl}
           locale={locale}
           onSendCompressionCommand={onSendCompressionCommand}

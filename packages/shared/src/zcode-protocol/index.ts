@@ -87,7 +87,10 @@ import {
 } from "../browser-use/backend.js";
 import { browserClientModeSchema, browserCommandSchema } from "../browser-use/commands.js";
 import { browserCommandResultSchema } from "../browser-use/result.js";
-import { appToolSearchModeSchema } from "../app-runtime-preferences.js";
+import {
+  appTokenOptimizationModeSchema,
+  appToolSearchModeSchema,
+} from "../app-runtime-preferences.js";
 import {
   integratedTerminalShellSelectionSchema,
   replyLanguageSchema,
@@ -2208,6 +2211,8 @@ export const zcodeSessionRuntimePreferencesResultSchema = z
     additionalDirectories: z.array(nonEmptyString).max(256).optional(),
     nativeSearchEnhancementsEnabled: z.boolean(),
     toolSearchMode: appToolSearchModeSchema.default("off"),
+    // Token 优化模式；旧 Host 缺席时保持 standard，不影响历史会话行为。
+    tokenOptimizationMode: appTokenOptimizationModeSchema.default("standard"),
     // 旧 Host 缺席即关闭；CLI 只在创建或冷恢复 runtime 时读取。
     totalTokensReminderEnabled: z.boolean().default(false),
     // Agent 是否总在后台运行；旧 Host 缺席即按产品缺省开启。CLI 只在创建或冷恢复 runtime 时读取。

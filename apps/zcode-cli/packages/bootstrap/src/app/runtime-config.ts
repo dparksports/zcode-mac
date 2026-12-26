@@ -281,7 +281,8 @@ export function runtimeConfigLogContext(
       : undefined,
     runtimeFeatureBrowserUse: runtimeConfig.runtimeFeatures?.browserUse === true,
     runtimeFeatureNodeRepl: runtimeConfig.runtimeFeatures?.nodeRepl === true,
-    // 评测时据此确认 runtime 实际用的 token 预算提醒开关。
+    // 评测时据此确认 runtime 实际用的 token 优化模式与预算提醒开关。
+    tokenOptimizationMode: runtimeConfig.tokenOptimization?.mode ?? "standard",
     totalTokensReminder: runtimeConfig.totalTokensReminder?.enabled === true,
     // 评测时据此确认 Agent 是否总在后台运行（缺省开启）。
     agentAlwaysBackground: runtimeConfig.subagents?.alwaysBackground !== false,

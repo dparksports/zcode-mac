@@ -27,6 +27,7 @@ import {
   buildFinishingWorkSection,
   buildMemoryNotesSection,
   buildSessionGuidanceSection,
+  buildTokenHygieneSection,
   buildTotalTokensSection,
 } from "./dynamic-sections.js";
 
@@ -174,12 +175,21 @@ export class ContextBuilder {
       if (!isWorkflowActor) {
         sections.push(buildFinishingWorkSection(), buildMemoryNotesSection());
       }
+      const tokenHygieneSection = buildTokenHygieneSection(
+        !isWorkflowActor && this.config.tokenOptimizationMode === "saver",
+      );
+      if (tokenHygieneSection) {
+        sections.push(tokenHygieneSection);
+      }
+
       const totalTokensSection = buildTotalTokensSection(this.config.totalTokensReminder === true);
       if (totalTokensSection) {
         sections.push(totalTokensSection);
       }
 
-      const gitSystemContextSection = buildGitSystemContextSection(this.config.envInfo);
+      const gitSystemContextSection = buildGitSystemContextSection(this.config.envInfo, {
+        includeWorkspaceLayout: this.config.tokenOptimizationMode === "saver",
+      });
       if (gitSystemContextSection) {
         sections.push(gitSystemContextSection);
       }

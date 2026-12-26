@@ -18,6 +18,8 @@ export interface EnvInfo {
   gitStatus?: "clean" | "dirty" | "not_repo";
   gitStatusLines?: string[];
   recentCommits?: string[];
+  /** 可选的工作区 2 层目录与脚本摘要（<=1 KB），供 Token Saver 会话首轮注入。 */
+  workspaceLayoutSnapshot?: string;
 }
 
 /**

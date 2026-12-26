@@ -48,6 +48,7 @@ export type ContextSource =
   | "finishing_work" // 收尾：不在欠着工作时停下
   | "memory_notes" // 记忆保存与笔记的取舍规则
   | "total_tokens" // 固定的 token 预算行
+  | "token_hygiene" // Token Saver 模式的精简路由与长上下文多媒体卫生指引
   | "desktop_context"; // ZCode Desktop 渲染与交互协议
 
 export type ContextInjectionTarget = "system" | "meta_user";
@@ -156,6 +157,8 @@ export interface ContextBuilderConfig {
   guidanceToolNames?: readonly string[];
   /** runtime 的 token 预算提醒开关；打开时 system 末尾带固定预算行。缺省关闭。 */
   totalTokensReminder?: boolean;
+  /** Token 优化档位；"saver" 时注入首轮工作区布局摘要与精简 Token/缓存卫生指引。 */
+  tokenOptimizationMode?: "standard" | "saver";
 }
 
 /**

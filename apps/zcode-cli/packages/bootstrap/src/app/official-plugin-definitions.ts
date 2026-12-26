@@ -547,6 +547,45 @@ export const OFFICIAL_PLUGIN_DEFINITIONS: readonly OfficialPluginDefinition[] = 
     // 与 package/manifest 和 SEA 的 0.5.1 对齐，避免继续使用旧版本缓存身份。
     version: "0.5.1",
   },
+  {
+    // Token 与轮次加速内置插件：含本地 stdio MCP 与 SessionStart 增量工作区快照，
+    // 遵循「MCP 插件默认关闭，由用户在插件商店按需启用」产品约定。
+    name: "zcode-fast",
+    defaultEnabled: false,
+    listing: {
+      author: ZAI_AUTHOR,
+      category: "developer-tools",
+      displayName: "ZCode Fast",
+      displayName_i18n: { "zh-CN": "ZCode Fast" },
+      description_i18n: {
+        "zh-CN": "Token 与轮次加速器：批量搜索、多语言符号大纲、精准切片读取与并发折叠检查。",
+      },
+      examplePrompts: [
+        "Outline the core modules in this repository before reading implementation details",
+        "Run typecheck and lint concurrently with compact output",
+      ],
+      examplePrompts_i18n: {
+        "zh-CN": [
+          "先提取本仓库核心模块的符号大纲，再按需读取关键实现",
+          "并发执行类型检查和代码规范检查并折叠通过日志",
+        ],
+      },
+    },
+    rootCandidates: [
+      "packages/zcode-fast-plugin",
+      "../zcode-fast-plugin",
+      "../../zcode-fast-plugin",
+      "../../../zcode-fast-plugin",
+    ],
+    requiredSeedPaths: [
+      ".mcp.json",
+      "dist/mcp-server.mjs",
+      "dist/session-start.mjs",
+      "hooks/hooks.json",
+      "skills/token-efficiency/SKILL.md",
+    ],
+    version: "0.1.0",
+  },
 ];
 
 // 在 official plugin 定义里标了 defaultEnabled: true 的, 拼成 `<name>@<marketplace>` 形式,

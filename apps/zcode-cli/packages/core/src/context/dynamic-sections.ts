@@ -107,10 +107,24 @@ export function buildMemoryNotesSection(): ContextSection {
   return createDynamicSection("Memory Notes", "memory_notes", MEMORY_NOTES_PROMPT);
 }
 
+const TOKEN_HYGIENE_PROMPT = [
+  "# Token & cache hygiene",
+  " - Check the session-start workspace layout and git snapshot before running directory listing commands.",
+  ' - For unfamiliar or large (>500-line) files, or when exploring 3+ files, call `Outline` (use `mode: "skeleton"` for signatures) before `Read`, then read targeted line ranges with `offset`/`limit`.',
+  " - Batch independent read-only lookups and disjoint-file `Edit`/`Write` calls in the same turn so they run concurrently.",
+  " - In long sessions (>150k tokens) or bulk screenshot/visual QA audits, delegate image inspection to a subagent returning concise text findings instead of loading multiple images into the main context.",
+].join("\n");
+
 /** 固定的 token 预算行，是 system 的最后一段；倒数由每次请求的提醒附件表达。开关关闭时不产出。 */
 export function buildTotalTokensSection(enabled: boolean): ContextSection | null {
   if (!enabled) return null;
   return createDynamicSection("Total Tokens", "total_tokens", TOTAL_TOKENS_SYSTEM_LINE);
+}
+
+/** Token Saver 模式启用时追加精简的路由与长上下文缓存卫生指引。 */
+export function buildTokenHygieneSection(enabled: boolean): ContextSection | null {
+  if (!enabled) return null;
+  return createDynamicSection("Token Hygiene", "token_hygiene", TOKEN_HYGIENE_PROMPT);
 }
 
 function createDynamicSection(

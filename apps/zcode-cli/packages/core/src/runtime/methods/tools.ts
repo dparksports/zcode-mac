@@ -32,15 +32,27 @@ import type {
 } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { createMcpToolDisplay } from "../../tool/executor/result-display.js";
+import { isBashInputConcurrencySafe } from "../../tool/handlers/bash.js";
+import { normalizeToolPathForComparison } from "../../tool/path-normalization.js";
+import { resolveWorkspacePath } from "../../tool/path-policy.js";
 
 export async function scheduleTools(
   this: AgentRuntimeInternal,
   toolCalls: ToolCall[],
 ): Promise<ToolSchedule> {
+  const tokenSaverEnabled = this.config.tokenOptimization?.mode === "saver";
   const dependencies: ToolDependency[] = toolCalls.map((tc) => {
     const entry = this.registry.get(tc.name);
     const metadata = entry?.metadata;
     const sideEffectScope = entry?.permission?.sideEffectScope ?? metadata?.sideEffectScope;
+    const concurrentSafe =
+      tokenSaverEnabled && tc.name === "Bash"
+        ? isBashInputConcurrencySafe(tc.input)
+        : metadata?.concurrentSafe;
+    const mutationResourceKey =
+      tokenSaverEnabled && (tc.name === "Edit" || tc.name === "Write")
+        ? resolveMutationResourceKey(tc.input, this.workingDirectory, this.workspaceRoot)
+        : undefined;
     return {
       toolCallId: tc.id as ToolCallId,
       toolName: tc.name,
@@ -50,12 +62,34 @@ export async function scheduleTools(
           ? undefined
           : metadata.readOnly && sideEffectScope === "none",
       destructive: metadata?.destructive,
-      concurrentSafe: metadata?.concurrentSafe,
+      concurrentSafe,
       sideEffectScope,
+      ...(mutationResourceKey ? { mutationResourceKey } : {}),
     };
   });
 
   return this.toolScheduler.schedule(dependencies);
+}
+
+function resolveMutationResourceKey(
+  input: unknown,
+  workingDirectory: string,
+  workspaceRoot: string,
+): string | undefined {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
+  const rawPath = (input as { file_path?: unknown }).file_path;
+  if (typeof rawPath !== "string" || rawPath.trim().length === 0) return undefined;
+  try {
+    const resolved = resolveWorkspacePath({
+      inputPath: rawPath,
+      operation: "write",
+      workingDirectory,
+      workspaceRoot,
+    });
+    return normalizeToolPathForComparison(resolved);
+  } catch {
+    return undefined;
+  }
 }
 
 export async function executeTools(

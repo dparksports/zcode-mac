@@ -22,6 +22,7 @@ import type {
   UserInstructionsOptions,
 } from "@zcode/contracts";
 import { findGitRoot, resolveGitSnapshot, resolveIsGitRepository } from "./git-snapshot.js";
+import { resolveWorkspaceLayoutSnapshot } from "./workspace-snapshot/contract.js";
 
 const DEFAULT_PRIORITY_FILES = ["AGENTS.md"];
 const DEFAULT_MAX_BYTES = 100 * 1024;
@@ -109,8 +110,15 @@ export class NodeContextSourceAdapter implements ContextSourcePort {
   ): Promise<EnvInfo> {
     // 修复原因：findProjectRoot 已经从同一个目录向上查找过 `.git`，快照里再查一遍，
     // 每次 context 初始化都多做一轮 stat。是否在仓库由调用方先判断好传入。
-    const git = await resolveGitSnapshot(workingDirectory, undefined, isGitRepository);
-    return { ...this.hostEnvironment(workingDirectory, effectiveShellDisplayName), ...git };
+    const [git, layout] = await Promise.all([
+      resolveGitSnapshot(workingDirectory, undefined, isGitRepository),
+      resolveWorkspaceLayoutSnapshot(workingDirectory).catch(() => null),
+    ]);
+    return {
+      ...this.hostEnvironment(workingDirectory, effectiveShellDisplayName),
+      ...git,
+      ...(layout?.formatted ? { workspaceLayoutSnapshot: layout.formatted } : {}),
+    };
   }
 }
 

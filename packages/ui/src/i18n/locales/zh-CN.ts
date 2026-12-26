@@ -3799,6 +3799,25 @@ const zhCN: Record<string, string> = {
   "settings.integratedTerminalShellDescription":
     "在新建会话或应用重启后恢复的会话中使用。当前会话保持现有 shell；Windows 下 Bash 工具用此 shell，自动优先 Git Bash，找不到回退 cmd.exe。",
   "settings.integratedTerminalShell.auto": "自动选择",
+  "settings.tokenOptimization": "Token 优化",
+  "settings.tokenOptimizationDescription":
+    "通过符号大纲优先读取、折叠终端通过日志、不相交文件并行编辑和缓存对齐清理，降低新鲜输入 Token 与模型轮次。新建会话或应用重启后恢复会话时生效，当前会话保持原设置。",
+  "settings.tokenOptimization.standard": "标准",
+  "settings.tokenOptimization.saver": "省流模式",
+  "settings.tokenOptimization.saverItem.outlineTitle": "大纲优先读取",
+  "settings.tokenOptimization.saverItem.outlineBody":
+    "提供原生 Outline 工具，先提取多语言符号与行号范围，再按需精准 Read。",
+  "settings.tokenOptimization.saverItem.logsTitle": "精简终端日志",
+  "settings.tokenOptimization.saverItem.logsBody":
+    "清理 ANSI 进度条、折叠通过的构建/测试输出，并在编译报错处自动附带 ±2 行源码。",
+  "settings.tokenOptimization.saverItem.parallelTitle": "并行轮次与布局快照",
+  "settings.tokenOptimization.saverItem.parallelBody":
+    "只读 Bash 查询与不同文件的编辑并发执行，会话首轮一次性附带 ≤1 KB 目录与脚本快照。",
+  "settings.tokenOptimization.saverItem.cacheTitle": "缓存周期对齐清理",
+  "settings.tokenOptimization.saverItem.cacheBody":
+    "在空闲超过 5 分钟（临时提示词缓存过期后）自动清理陈旧工具输出，不破坏热缓存。",
+  "settings.tokenOptimization.mcpTip":
+    "提示：连接多个 MCP 服务时，可在下方兼容模型上将「工具搜索」设为自动，或在插件商店按需启用 ZCode Fast 插件以进一步减少轮次。",
   "settings.toolSearch": "工具搜索",
   "settings.toolSearchDescription":
     "自动：按模型选择原生或本地搜索；本地：通过本地搜索按需加载工具；关闭：发送完整工具目录。新建会话或应用重启后恢复会话时生效，当前会话保持原设置。",
@@ -6366,6 +6385,8 @@ const zhCN: Record<string, string> = {
   "chat.contextUsage.title": "上下文容量",
   "chat.contextUsageDescription": "提示词、工具调用和回复都会共享上下文窗口。",
   "chat.contextUsage.cacheHitRate": "平均缓存命中率",
+  "chat.contextUsage.tokenSaverBadge": "省流模式",
+  "chat.contextUsage.longContextHint": "上下文已超 150K，建议压缩以维持缓存命中与响应速度。",
   "chat.contextUsage.breakdown": "上下文来源",
   "chat.contextUsage.breakdown.messages": "消息",
   "chat.contextUsage.breakdown.systemPrompt": "系统提示词",

@@ -187,6 +187,7 @@ export function createContextBuilderFromSnapshot(
     compact: this.config.compact,
     guidanceToolNames: this.getTools(options.model).map((tool) => tool.name),
     totalTokensReminder,
+    tokenOptimizationMode: this.config.tokenOptimization?.mode,
   };
 
   return createContextBuilder(contextConfig).setToolRegistry(this.registry);
