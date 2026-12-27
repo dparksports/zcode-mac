@@ -10,7 +10,7 @@ A streamlined **ZCode** fork combining:
 2. **Native `Token Saver` Runtime** — built-in output compaction, structural outlining, disjoint-path parallel scheduling, workspace layout snapshotting, and cache-TTL-aligned `microcompact`.
 3. **`zcode-fast` Official Plugin & `cli-token-benchmark`** — opt-in batching MCP tools and offline `model-io-*.jsonl` token/cache telemetry.
 
-Licensed under **Apache License 2.0** ([LICENSE](LICENSE)) · Releases: [v2026.12.26](https://github.com/dparksports/Zcode-Fast/releases/tag/v2026.12.26)
+Licensed under **Apache License 2.0** ([LICENSE](LICENSE)) · Releases: [v2026.12.26](https://github.com/dparksports/zode-native/releases/tag/v2026.12.26)
 
 ---
 
@@ -65,7 +65,7 @@ Switch **Token Optimization Mode** between `Standard` and `Token Saver` in **Set
 
 ### Install `ZCode Native` (macOS Apple Silicon)
 
-Download **`ZCode-Native-2026.12.26-mac-arm64.dmg`** (`1.66 MB`) from [Releases](https://github.com/dparksports/Zcode-Fast/releases/tag/v2026.12.26), or build and test locally:
+Download **`ZCode-Native-2026.12.26-mac-arm64.dmg`** (`1.66 MB`) from [Releases](https://github.com/dparksports/zode-native/releases/tag/v2026.12.26), or build and test locally:
 
 ```bash
 # Run Swift unit tests (9/9 in ~0.01s)
