@@ -943,4 +943,88 @@ struct ZCodeCoreTests {
     // File must remain untouched because user denied the edit
     #expect(try String(contentsOf: tmp.appendingPathComponent("note.txt"), encoding: .utf8) == "hello\n")
   }
+
+  @Test("WorkDurationFormatter and AssistantTurnSegment preserve chronological order and tool grouping")
+  func chronologicalTurnSegmentsAndDuration() throws {
+    // Upstream workDuration.ts formatting parity
+    #expect(WorkDurationFormatter.formatCompleted(durationMs: 400) == "1s")
+    #expect(WorkDurationFormatter.formatCompleted(durationMs: 115_000) == "1m 55s")
+    #expect(WorkDurationFormatter.formatCompleted(durationMs: 3_780_000) == "1h 3m")
+    #expect(WorkDurationFormatter.formatRunning(durationMs: 5_900) == "5s")
+    #expect(WorkDurationFormatter.formatRunning(durationMs: 65_200) == "1m 5s")
+    #expect(WorkDurationFormatter.formatThought(durationSeconds: 1.8) == "a few seconds")
+    #expect(WorkDurationFormatter.formatThought(durationSeconds: 5.1) == "5 seconds")
+
+    // Interleaved order: Thought -> Narration -> 3 Bash commands (grouped) -> Final answer
+    var segs: [AssistantTurnSegment] = []
+    AssistantTurnSegment.appendThought("Checking invoices", elapsedSeconds: 5.0, to: &segs)
+    AssistantTurnSegment.appendText("Checking the invoice text itself rather than my notes.", to: &segs)
+    for i in 1...3 {
+      AssistantTurnSegment.appendTool(
+        ToolCallRecord(toolName: "Bash", summary: "cmd \(i)", rawOutput: "ok", compactedOutput: "ok", exitCode: 0),
+        to: &segs
+      )
+    }
+    AssistantTurnSegment.appendText("No. None of the eight invoices records the car unlocking.", to: &segs)
+
+    #expect(segs.count == 4)
+    if case .toolGroup(_, let cat, let tools) = segs[2] {
+      #expect(cat == .run)
+      #expect(tools.count == 3)
+      #expect(cat.completedLabel(count: tools.count) == "Ran 3 commands")
+    } else {
+      Issue.record("Expected grouped Bash toolGroup at index 2")
+    }
+
+    let split = AssistantTurnSegment.splitTraceAndFinalAnswer(segs)
+    #expect(split.trace.count == 3)
+    #expect(split.finalText == "No. None of the eight invoices records the car unlocking.")
+
+    // Backwards-compatible decoding of legacy ChatMessage JSON without segments/durationMs
+    let legacyJSON = """
+    {"id":"m1","role":"assistant","text":"Legacy reply","toolCalls":[],"timestamp":0,"isStreaming":false,"compactedPlaceholder":false}
+    """
+    let decoded = try JSONDecoder().decode(ChatMessage.self, from: Data(legacyJSON.utf8))
+    #expect(decoded.text == "Legacy reply")
+    #expect(decoded.segments.isEmpty)
+    #expect(decoded.durationMs == nil)
+    #expect(decoded.effectiveSegments.count == 1)
+  }
+
+  @Test("ToolLoopDetector nudges then halts stuck loops, and turnLimitReached triggers cleanly")
+  func loopDetectorAndTurnLimit() async throws {
+    var detector = ToolLoopDetector(nudgeThreshold: 3, haltThreshold: 5)
+    let repeatCall = [ToolCallRequest(id: "c", name: "Grep", argumentsJSON: #"{"pattern":"missing"}"#)]
+    #expect(detector.recordWave(repeatCall) == .ok)
+    #expect(detector.recordWave(repeatCall) == .ok)
+    #expect(detector.recordWave(repeatCall) == .nudge(toolName: "Grep", repeats: 3))
+    #expect(detector.recordWave(repeatCall) == .ok)
+    #expect(detector.recordWave(repeatCall) == .halt(toolName: "Grep", repeats: 5))
+
+    // Agent loop emits structured .turnLimitReached instead of dead-ending text
+    let stream = NativeAgentEngine.runAgentLoop(
+      config: DirectLLMConfig(provider: .zaiCodingPlan, apiKey: "k"),
+      workspacePath: FileManager.default.temporaryDirectory.path,
+      workspaceSnapshot: nil,
+      history: [ChatMessage(role: .user, text: "Keep searching")],
+      tokenMode: .saver,
+      interactionMode: .plan,
+      maxTurns: 2,
+      streamTurn: { _, _, _, _ in
+        AsyncThrowingStream { cont in
+          cont.yield(.toolCall(ToolCallRequest(id: UUID().uuidString, name: "Glob", argumentsJSON: #"{"pattern":"*.nonexistent-\#(UUID().uuidString)"}"#)))
+          cont.yield(.completed(stopReason: "tool_use"))
+          cont.finish()
+        }
+      }
+    )
+
+    var limitHit: Int?
+    for try await ev in stream {
+      if case .turnLimitReached(let turns) = ev {
+        limitHit = turns
+      }
+    }
+    #expect(limitHit == 2)
+  }
 }

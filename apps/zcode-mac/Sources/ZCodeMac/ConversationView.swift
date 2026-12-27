@@ -164,77 +164,23 @@ private struct MessageTimelineView: View {
 }
 
 /// Renders the live in-flight assistant response from the 30 Hz `StreamingTurnBuffer`
-/// without mutating or re-diffing the committed `messages` array.
+/// with a ticking 1 Hz elapsed counter at the top and chronological interleaved segments.
 private struct StreamingMessageRowView: View {
   let buffer: StreamingTurnBuffer
   let workspacePath: String
 
   var body: some View {
-    HStack(alignment: .top, spacing: 10) {
-      Image(systemName: "sparkles")
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(Color.green)
-        .frame(width: 24, height: 24)
-        .background(Circle().fill(Color.green.opacity(0.12)))
-
-      VStack(alignment: .leading, spacing: 8) {
-        HStack(spacing: 6) {
-          Text("ZCode")
-            .font(.system(size: 12.5, weight: .semibold))
-          if let model = buffer.model, !model.isEmpty {
-            Text(model)
-              .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-              .foregroundStyle(.secondary)
-              .padding(.horizontal, 6)
-              .padding(.vertical, 1)
-              .background(Capsule().fill(Color.primary.opacity(0.06)))
-          }
-          Text(buffer.timestamp, style: .time)
-            .font(.system(size: 11))
-            .foregroundStyle(.tertiary)
-            .monospacedDigit()
-          ProgressView().controlSize(.mini)
-          Spacer()
-        }
-
-        if !buffer.reasoning.isEmpty {
-          ReasoningDisclosureCard(text: buffer.reasoning)
-        }
-
-        if !buffer.text.isEmpty {
-          MarkdownContentView(text: buffer.text, workspacePath: workspacePath)
-        }
-
-        if !buffer.activeTools.isEmpty {
-          HStack(spacing: 6) {
-            ForEach(buffer.activeTools) { active in
-              HStack(spacing: 5) {
-                ProgressView().controlSize(.mini)
-                Text("Calling \(active.name)…")
-                  .font(.system(size: 11, weight: .medium))
-                  .foregroundStyle(.secondary)
-              }
-              .padding(.horizontal, 8)
-              .padding(.vertical, 3.5)
-              .background(
-                Capsule()
-                  .fill(Color.accentColor.opacity(0.09))
-                  .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.75))
-              )
-            }
-          }
-        }
-
-        ForEach(buffer.toolCalls) { tool in
-          ToolCallDisclosureCard(tool: tool)
-        }
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
-    }
-    .padding(12)
-    .background(
-      RoundedRectangle(cornerRadius: 10)
-        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.55))
+    AssistantTurnView(
+      segments: buffer.segments,
+      fallbackText: buffer.text,
+      model: buffer.model,
+      startedAt: buffer.timestamp,
+      completedDurationMs: nil,
+      isStreaming: true,
+      wasInterrupted: false,
+      compactedPlaceholder: false,
+      activeTools: buffer.activeTools,
+      workspacePath: workspacePath
     )
   }
 }
@@ -260,6 +206,12 @@ private struct ComposerBarView: View {
 
       if let approval = viewModel.pendingToolApproval {
         toolApprovalCard(approval)
+      }
+
+      if let turns = viewModel.turnLimitReachedTurns {
+        turnLimitBanner(turns: turns)
+      } else if let loopNotice = viewModel.loopDetectedNotice {
+        loopDetectedBanner(notice: loopNotice)
       }
 
       if !viewModel.queuedPrompts.isEmpty {
@@ -622,6 +574,65 @@ private struct ComposerBarView: View {
     )
   }
 
+  private func turnLimitBanner(turns: Int) -> some View {
+    HStack(spacing: 10) {
+      Image(systemName: "pause.circle.fill")
+        .font(.system(size: 14))
+        .foregroundStyle(.orange)
+      Text("Reached \(turns)-step limit — task paused safely.")
+        .font(.system(size: 12))
+        .foregroundStyle(.primary.opacity(0.9))
+      Spacer()
+      Button("Dismiss") {
+        viewModel.dismissTurnLimitBanner()
+      }
+      .controlSize(.small)
+      Button {
+        viewModel.continueAfterTurnLimit(extraSteps: 32)
+      } label: {
+        Label("Continue (+32 steps)", systemImage: "play.fill")
+      }
+      .buttonStyle(.borderedProminent)
+      .controlSize(.small)
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 8)
+    .background(
+      RoundedRectangle(cornerRadius: 10)
+        .fill(Color.orange.opacity(0.08))
+        .overlay(
+          RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(Color.orange.opacity(0.25), lineWidth: 1)
+        )
+    )
+  }
+
+  private func loopDetectedBanner(notice: String) -> some View {
+    HStack(spacing: 10) {
+      Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+        .font(.system(size: 14))
+        .foregroundStyle(.orange)
+      Text(notice)
+        .font(.system(size: 12))
+        .foregroundStyle(.primary.opacity(0.9))
+      Spacer()
+      Button("Dismiss") {
+        viewModel.dismissTurnLimitBanner()
+      }
+      .controlSize(.small)
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 8)
+    .background(
+      RoundedRectangle(cornerRadius: 10)
+        .fill(Color.orange.opacity(0.08))
+        .overlay(
+          RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(Color.orange.opacity(0.25), lineWidth: 1)
+        )
+    )
+  }
+
   private var queuedPromptsStrip: some View {
     VStack(alignment: .leading, spacing: 5) {
       HStack(spacing: 6) {
@@ -702,146 +713,370 @@ private struct ComposerBarView: View {
 @Observable
 private final class MessageRenderState {
   var showRawMarkdown = false
+  var isWorkTraceExpanded = true
 }
 
 private struct MessageRowView: View {
   let message: ChatMessage
   let workspacePath: String
+
+  var body: some View {
+    switch message.role {
+    case .user:
+      HStack {
+        Spacer(minLength: 72)
+        Text(message.text)
+          .font(.system(size: 13.5))
+          .textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.horizontal, 14)
+          .padding(.vertical, 10)
+          .background(
+            RoundedRectangle(cornerRadius: 14)
+              .fill(Color.primary.opacity(0.08))
+          )
+      }
+      .padding(.top, 6)
+
+    case .system:
+      HStack(spacing: 8) {
+        Image(systemName: "info.circle")
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
+        MarkdownContentView(text: message.text, workspacePath: workspacePath)
+          .font(.system(size: 12))
+          .foregroundStyle(.secondary)
+        Spacer()
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 7)
+      .background(
+        RoundedRectangle(cornerRadius: 8)
+          .fill(Color.primary.opacity(0.035))
+      )
+
+    case .assistant:
+      AssistantTurnView(
+        segments: message.effectiveSegments,
+        fallbackText: message.text,
+        model: message.model,
+        startedAt: message.timestamp,
+        completedDurationMs: message.durationMs,
+        isStreaming: message.isStreaming,
+        wasInterrupted: message.wasInterrupted,
+        compactedPlaceholder: message.compactedPlaceholder,
+        activeTools: [],
+        workspacePath: workspacePath
+      )
+    }
+  }
+}
+
+/// Chronological assistant turn matching upstream ZCode's `ConversationTurnGroup`:
+/// top live/final elapsed time counter header, collapsible chronological trace
+/// (`Thought N seconds`, narration, grouped tool rows `Ran N commands`), and anchored final response.
+private struct AssistantTurnView: View {
+  let segments: [AssistantTurnSegment]
+  let fallbackText: String
+  let model: String?
+  let startedAt: Date
+  let completedDurationMs: Int?
+  let isStreaming: Bool
+  let wasInterrupted: Bool
+  let compactedPlaceholder: Bool
+  let activeTools: [StreamingToolStatus]
+  let workspacePath: String
+
   private let renderState = MessageRenderState()
 
   var body: some View {
     @Bindable var state = renderState
-    HStack(alignment: .top, spacing: 10) {
-      Image(systemName: avatarSymbol)
-        .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(avatarColor)
-        .frame(width: 24, height: 24)
-        .background(Circle().fill(avatarColor.opacity(0.12)))
+    let split = AssistantTurnSegment.splitTraceAndFinalAnswer(segments)
+    let hasTrace = !split.trace.isEmpty || !activeTools.isEmpty
+    let showHeader = isStreaming || hasTrace || completedDurationMs != nil || wasInterrupted
+    let rawSource = fallbackText.isEmpty ? (split.finalText ?? "") : fallbackText
 
-      VStack(alignment: .leading, spacing: 8) {
-        HStack(spacing: 6) {
-          Text(roleLabel)
-            .font(.system(size: 12.5, weight: .semibold))
-          if let model = message.model, !model.isEmpty {
-            Text(model)
-              .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-              .foregroundStyle(.secondary)
-              .padding(.horizontal, 6)
-              .padding(.vertical, 1)
-              .background(Capsule().fill(Color.primary.opacity(0.06)))
-          }
-          Text(message.timestamp, style: .time)
-            .font(.system(size: 11))
-            .foregroundStyle(.tertiary)
-            .monospacedDigit()
-          if message.isStreaming {
-            ProgressView().controlSize(.mini)
-          }
-          if message.compactedPlaceholder {
-            Text("microcompacted")
-              .font(.system(size: 10.5, weight: .medium))
-              .foregroundStyle(.secondary)
-              .padding(.horizontal, 6)
-              .padding(.vertical, 1)
-              .background(Capsule().fill(Color.primary.opacity(0.06)))
-          }
-          Spacer()
-          if message.role != .user && !message.text.isEmpty {
-            Button {
-              state.showRawMarkdown.toggle()
-            } label: {
-              Image(systemName: state.showRawMarkdown ? "doc.richtext" : "doc.plaintext")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+    VStack(alignment: .leading, spacing: 12) {
+      if showHeader {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(spacing: 8) {
+            if hasTrace {
+              Button {
+                state.isWorkTraceExpanded.toggle()
+              } label: {
+                HStack(spacing: 6) {
+                  turnElapsedLabel
+                  Image(systemName: state.isWorkTraceExpanded ? "chevron.down" : "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+            } else {
+              turnElapsedLabel
             }
-            .buttonStyle(.plain)
-            .help(state.showRawMarkdown ? "Show Rendered Markdown" : "Show Raw Markdown")
+
+            if isStreaming {
+              ProgressView().controlSize(.mini)
+            }
+
+            Spacer()
+
+            if compactedPlaceholder {
+              Text("microcompacted")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color.primary.opacity(0.06)))
+            }
+
+            if let model, !model.isEmpty {
+              Text(model)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(.tertiary)
+            }
+
+            if !isStreaming && !rawSource.isEmpty {
+              Button {
+                state.showRawMarkdown.toggle()
+              } label: {
+                Image(systemName: state.showRawMarkdown ? "doc.richtext" : "doc.plaintext")
+                  .font(.system(size: 11))
+                  .foregroundStyle(.tertiary)
+              }
+              .buttonStyle(.plain)
+              .help(state.showRawMarkdown ? "Show Rendered Markdown" : "Show Raw Markdown")
+            }
           }
-        }
 
-        if let reasoning = message.reasoning, !reasoning.isEmpty {
-          ReasoningDisclosureCard(text: reasoning)
-        }
-
-        if !message.text.isEmpty {
-          if message.role == .user || state.showRawMarkdown {
-            Text(message.text)
-              .font(state.showRawMarkdown ? .system(size: 12, design: .monospaced) : .system(size: 13.5))
-              .textSelection(.enabled)
-              .fixedSize(horizontal: false, vertical: true)
-          } else {
-            MarkdownContentView(text: message.text, workspacePath: workspacePath)
-          }
-        }
-
-        ForEach(message.toolCalls) { tool in
-          ToolCallDisclosureCard(tool: tool)
+          Divider()
+            .opacity(0.55)
         }
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
+
+      if state.isWorkTraceExpanded && hasTrace {
+        VStack(alignment: .leading, spacing: 11) {
+          ForEach(Array(split.trace.enumerated()), id: \.element.id) { index, segment in
+            switch segment {
+            case .thought(_, let thoughtText, let durationSeconds):
+              let isActivelyThinking = isStreaming && index == split.trace.count - 1 && activeTools.isEmpty && split.finalText == nil
+              ThoughtSegmentRow(
+                text: thoughtText,
+                durationSeconds: durationSeconds,
+                isThinking: isActivelyThinking
+              )
+
+            case .text(_, let content):
+              if state.showRawMarkdown {
+                Text(content)
+                  .font(.system(size: 12, design: .monospaced))
+                  .textSelection(.enabled)
+                  .fixedSize(horizontal: false, vertical: true)
+              } else {
+                MarkdownContentView(text: content, workspacePath: workspacePath)
+              }
+
+            case .toolGroup(_, let category, let tools):
+              ToolSummaryGroupRow(category: category, tools: tools)
+            }
+          }
+
+          if !activeTools.isEmpty {
+            HStack(spacing: 6) {
+              ForEach(activeTools) { active in
+                HStack(spacing: 5) {
+                  ProgressView().controlSize(.mini)
+                  Text("Calling \(active.name)…")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(
+                  Capsule()
+                    .fill(Color.accentColor.opacity(0.09))
+                    .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.75))
+                )
+              }
+            }
+          }
+        }
+      }
+
+      if let finalAnswer = split.finalText, !finalAnswer.isEmpty {
+        if state.showRawMarkdown {
+          Text(finalAnswer)
+            .font(.system(size: 12, design: .monospaced))
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+        } else {
+          MarkdownContentView(text: finalAnswer, workspacePath: workspacePath)
+        }
+      } else if !hasTrace && !fallbackText.isEmpty {
+        if state.showRawMarkdown {
+          Text(fallbackText)
+            .font(.system(size: 12, design: .monospaced))
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+        } else {
+          MarkdownContentView(text: fallbackText, workspacePath: workspacePath)
+        }
+      }
     }
-    .padding(12)
-    .background(
-      RoundedRectangle(cornerRadius: 10)
-        .fill(message.role == .user ? Color.accentColor.opacity(0.06) : Color(nsColor: .controlBackgroundColor).opacity(0.55))
-    )
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.vertical, 4)
   }
 
-  private var roleLabel: String {
-    switch message.role {
-    case .user: return "You"
-    case .assistant: return "ZCode"
-    case .system: return "System"
-    }
-  }
-
-  private var avatarSymbol: String {
-    switch message.role {
-    case .user: return "person.fill"
-    case .assistant: return "sparkles"
-    case .system: return "info.circle"
-    }
-  }
-
-  private var avatarColor: Color {
-    switch message.role {
-    case .user: return .accentColor
-    case .assistant: return .green
-    case .system: return .secondary
+  @ViewBuilder
+  private var turnElapsedLabel: some View {
+    if isStreaming {
+      TimelineView(.periodic(from: startedAt, by: 1.0)) { context in
+        let ms = max(0, Int(context.date.timeIntervalSince(startedAt) * 1000))
+        Text("Working for \(WorkDurationFormatter.formatRunning(durationMs: ms))")
+          .font(.system(size: 12.5, weight: .medium))
+          .foregroundStyle(.secondary)
+          .monospacedDigit()
+      }
+    } else if wasInterrupted {
+      let label: String = {
+        if let ms = completedDurationMs, ms >= 1000 {
+          return "Stopped · \(WorkDurationFormatter.formatCompleted(durationMs: ms))"
+        }
+        return "Stopped"
+      }()
+      Text(label)
+        .font(.system(size: 12.5, weight: .medium))
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+    } else if let ms = completedDurationMs {
+      Text("Worked for \(WorkDurationFormatter.formatCompleted(durationMs: ms))")
+        .font(.system(size: 12.5, weight: .medium))
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+    } else {
+      Text("Worked")
+        .font(.system(size: 12.5, weight: .medium))
+        .foregroundStyle(.secondary)
     }
   }
 }
 
 @MainActor
 @Observable
-private final class ReasoningDisclosureState {
+private final class ThoughtRowState {
   var isExpanded = false
 }
 
-private struct ReasoningDisclosureCard: View {
+private struct ThoughtSegmentRow: View {
   let text: String
-  private let state = ReasoningDisclosureState()
+  let durationSeconds: Double
+  let isThinking: Bool
+  private let state = ThoughtRowState()
 
   var body: some View {
-    @Bindable var card = state
-    DisclosureGroup(isExpanded: $card.isExpanded) {
-      Text(text)
-        .font(.system(size: 11.5))
-        .foregroundStyle(.secondary)
-        .textSelection(.enabled)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 4)
-    } label: {
-      Label("Reasoning (\(ByteFormatter.format(text.utf8.count)))", systemImage: "brain")
-        .font(.system(size: 11.5, weight: .medium))
-        .foregroundStyle(.secondary)
+    @Bindable var row = state
+    VStack(alignment: .leading, spacing: 6) {
+      Button {
+        row.isExpanded.toggle()
+      } label: {
+        HStack(spacing: 6) {
+          Image(systemName: "brain")
+            .font(.system(size: 12.5))
+            .foregroundStyle(.secondary)
+          Text(isThinking ? "Thinking" : "Thought")
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(.secondary)
+          if !isThinking {
+            Text(WorkDurationFormatter.formatThought(durationSeconds: durationSeconds))
+              .font(.system(size: 12.5))
+              .foregroundStyle(.tertiary)
+              .monospacedDigit()
+          }
+          if row.isExpanded {
+            Image(systemName: "chevron.down")
+              .font(.system(size: 9.5, weight: .semibold))
+              .foregroundStyle(.tertiary)
+          }
+          Spacer()
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+
+      if row.isExpanded {
+        Text(text)
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
+          .textSelection(.enabled)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(10)
+          .background(
+            RoundedRectangle(cornerRadius: 8)
+              .fill(Color.primary.opacity(0.03))
+          )
+      }
     }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 6)
-    .background(
-      RoundedRectangle(cornerRadius: 8)
-        .fill(Color.primary.opacity(0.03))
-    )
+  }
+}
+
+@MainActor
+@Observable
+private final class ToolGroupRowState {
+  var isExpanded = false
+}
+
+private struct ToolSummaryGroupRow: View {
+  let category: ToolSummaryCategory
+  let tools: [ToolCallRecord]
+  private let state = ToolGroupRowState()
+
+  var body: some View {
+    @Bindable var row = state
+    let totalSaved = tools.reduce(0) { $0 + $1.bytesSaved }
+    let hasError = tools.contains { ($0.exitCode ?? 0) != 0 }
+
+    VStack(alignment: .leading, spacing: 6) {
+      Button {
+        row.isExpanded.toggle()
+      } label: {
+        HStack(spacing: 7) {
+          Image(systemName: category.symbolName)
+            .font(.system(size: 12))
+            .foregroundStyle(hasError ? Color.orange : Color.secondary)
+          Text(category.completedLabel(count: tools.count))
+            .font(.system(size: 12.5, weight: .medium))
+            .foregroundStyle(.secondary)
+          if totalSaved > 0 {
+            Text("-\(ByteFormatter.format(totalSaved))")
+              .font(.system(size: 10.5, weight: .semibold))
+              .monospacedDigit()
+              .foregroundStyle(.green)
+              .padding(.horizontal, 5)
+              .padding(.vertical, 1)
+              .background(Capsule().fill(Color.green.opacity(0.11)))
+          }
+          if row.isExpanded {
+            Image(systemName: "chevron.down")
+              .font(.system(size: 9.5, weight: .semibold))
+              .foregroundStyle(.tertiary)
+          }
+          Spacer()
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+
+      if row.isExpanded {
+        VStack(alignment: .leading, spacing: 6) {
+          ForEach(tools) { tool in
+            ToolCallDisclosureCard(tool: tool)
+          }
+        }
+        .padding(.leading, 18)
+      }
+    }
   }
 }
 

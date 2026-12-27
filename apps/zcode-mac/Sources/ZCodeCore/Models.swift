@@ -603,6 +603,197 @@ public enum ChatRole: String, Codable, Sendable {
   case system
 }
 
+/// Configurable maximum tool-calling steps per turn (0 = unlimited).
+public enum AgentStepLimit: Int, Codable, Sendable, CaseIterable, Identifiable {
+  case steps32 = 32
+  case steps64 = 64
+  case steps100 = 100
+  case steps200 = 200
+  case unlimited = 0
+
+  public var id: Int { rawValue }
+
+  public var displayName: String {
+    switch self {
+    case .steps32: return "32 steps"
+    case .steps64: return "64 steps (Default)"
+    case .steps100: return "100 steps"
+    case .steps200: return "200 steps"
+    case .unlimited: return "Unlimited"
+    }
+  }
+
+  public var maxTurnsValue: Int? {
+    self == .unlimited ? nil : rawValue
+  }
+}
+
+/// Formats turn and reasoning durations matching upstream ZCode's `workDuration.ts` conventions.
+public enum WorkDurationFormatter {
+  /// Completed turn duration: rounded to nearest second (min 1s), non-zero d/h/m/s, at most 2 parts (e.g. `1m 55s`, `12s`, `1h 3m`).
+  public static func formatCompleted(durationMs: Int) -> String {
+    let totalSeconds = max(1, Int((Double(max(0, durationMs)) / 1000.0).rounded()))
+    let days = totalSeconds / 86_400
+    let hours = (totalSeconds % 86_400) / 3_600
+    let minutes = (totalSeconds % 3_600) / 60
+    let seconds = totalSeconds % 60
+    var parts: [String] = []
+    if days > 0 { parts.append("\(days)d") }
+    if hours > 0 { parts.append("\(hours)h") }
+    if minutes > 0 { parts.append("\(minutes)m") }
+    if seconds > 0 || parts.isEmpty { parts.append("\(seconds)s") }
+    return parts.prefix(2).joined(separator: " ")
+  }
+
+  /// Running turn duration: floor seconds, no decimals (e.g. `0s`, `14s`, `1m 5s`).
+  public static func formatRunning(durationMs: Int) -> String {
+    let totalSeconds = max(0, durationMs / 1000)
+    let hours = totalSeconds / 3_600
+    let minutes = (totalSeconds % 3_600) / 60
+    let seconds = totalSeconds % 60
+    var parts: [String] = []
+    if hours > 0 { parts.append("\(hours)h") }
+    if hours > 0 || minutes > 0 { parts.append("\(minutes)m") }
+    parts.append("\(seconds)s")
+    return parts.joined(separator: " ")
+  }
+
+  /// Reasoning block duration: `"a few seconds"` under 3s, else `"{N} seconds"` (e.g. `"5 seconds"`).
+  public static func formatThought(durationSeconds: Double) -> String {
+    let rounded = Int(durationSeconds.rounded())
+    if rounded < 3 {
+      return "a few seconds"
+    }
+    return "\(rounded) seconds"
+  }
+}
+
+/// Groups consecutive tool calls in a chronological turn into scannable summary rows.
+public enum ToolSummaryCategory: String, Codable, Hashable, Sendable {
+  case run
+  case explore
+  case change
+  case other
+
+  public static func category(forToolName name: String) -> ToolSummaryCategory {
+    switch name {
+    case "Bash": return .run
+    case "Read", "Outline", "Glob", "Grep": return .explore
+    case "Edit", "Write": return .change
+    default: return .other
+    }
+  }
+
+  public var symbolName: String {
+    switch self {
+    case .run: return "terminal"
+    case .explore: return "doc.text.magnifyingglass"
+    case .change: return "pencil.line"
+    case .other: return "wrench"
+    }
+  }
+
+  public func completedLabel(count: Int) -> String {
+    switch self {
+    case .run: return count == 1 ? "Ran 1 command" : "Ran \(count) commands"
+    case .explore: return count == 1 ? "Explored 1 item" : "Explored \(count) items"
+    case .change: return count == 1 ? "Changed 1 file" : "Changed \(count) files"
+    case .other: return count == 1 ? "Ran 1 tool" : "Ran \(count) tools"
+    }
+  }
+}
+
+/// Chronological, interleaved element inside an assistant turn (thinking, narration, or grouped tool completions).
+public enum AssistantTurnSegment: Identifiable, Codable, Hashable, Sendable {
+  case thought(id: String, text: String, durationSeconds: Double)
+  case text(id: String, content: String)
+  case toolGroup(id: String, category: ToolSummaryCategory, tools: [ToolCallRecord])
+
+  public var id: String {
+    switch self {
+    case .thought(let id, _, _),
+      .text(let id, _),
+      .toolGroup(let id, _, _):
+      return id
+    }
+  }
+
+  public static func appendThought(
+    _ delta: String,
+    elapsedSeconds: Double,
+    to segments: inout [AssistantTurnSegment]
+  ) {
+    guard !delta.isEmpty else { return }
+    if case .thought(let id, let existing, _) = segments.last {
+      segments[segments.count - 1] = .thought(
+        id: id,
+        text: existing + delta,
+        durationSeconds: max(0, elapsedSeconds)
+      )
+    } else {
+      segments.append(
+        .thought(id: UUID().uuidString, text: delta, durationSeconds: max(0, elapsedSeconds))
+      )
+    }
+  }
+
+  public static func appendText(
+    _ delta: String,
+    to segments: inout [AssistantTurnSegment]
+  ) {
+    guard !delta.isEmpty else { return }
+    if case .text(let id, let existing) = segments.last {
+      segments[segments.count - 1] = .text(id: id, content: existing + delta)
+    } else {
+      let trimmedLead = delta.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmedLead.isEmpty else { return }
+      segments.append(.text(id: UUID().uuidString, content: delta))
+    }
+  }
+
+  public static func appendTool(
+    _ tool: ToolCallRecord,
+    to segments: inout [AssistantTurnSegment]
+  ) {
+    let cat = ToolSummaryCategory.category(forToolName: tool.toolName)
+    if case .toolGroup(let id, let existingCat, var existingTools) = segments.last,
+      existingCat == cat
+    {
+      existingTools.append(tool)
+      segments[segments.count - 1] = .toolGroup(id: id, category: cat, tools: existingTools)
+    } else {
+      segments.append(.toolGroup(id: UUID().uuidString, category: cat, tools: [tool]))
+    }
+  }
+
+  /// Splits ordered segments into collapsible intermediate work trace and the final answer text.
+  /// Collapsing "Worked for X" hides `trace` while always keeping `finalText` visible below.
+  public static func splitTraceAndFinalAnswer(
+    _ segments: [AssistantTurnSegment]
+  ) -> (trace: [AssistantTurnSegment], finalText: String?) {
+    guard !segments.isEmpty else { return ([], nil) }
+    let hasWorkSteps = segments.contains { seg in
+      switch seg {
+      case .thought, .toolGroup: return true
+      case .text: return false
+      }
+    }
+    if !hasWorkSteps {
+      let combined = segments.compactMap { seg -> String? in
+        if case .text(_, let content) = seg { return content }
+        return nil
+      }.joined(separator: "\n\n")
+      return ([], combined.isEmpty ? nil : combined)
+    }
+    if case .text(_, let lastText) = segments.last,
+      !lastText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      return (Array(segments.dropLast()), lastText)
+    }
+    return (segments, nil)
+  }
+}
+
 public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
   public let id: String
   public let role: ChatRole
@@ -610,6 +801,9 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
   public var reasoning: String?
   public var model: String?
   public var toolCalls: [ToolCallRecord]
+  public var segments: [AssistantTurnSegment]
+  public var durationMs: Int?
+  public var wasInterrupted: Bool
   public let timestamp: Date
   public var isStreaming: Bool
   public var compactedPlaceholder: Bool
@@ -621,6 +815,9 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     reasoning: String? = nil,
     model: String? = nil,
     toolCalls: [ToolCallRecord] = [],
+    segments: [AssistantTurnSegment] = [],
+    durationMs: Int? = nil,
+    wasInterrupted: Bool = false,
     timestamp: Date = Date(),
     isStreaming: Bool = false,
     compactedPlaceholder: Bool = false
@@ -631,9 +828,47 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     self.reasoning = reasoning
     self.model = model
     self.toolCalls = toolCalls
+    self.segments = segments
+    self.durationMs = durationMs
+    self.wasInterrupted = wasInterrupted
     self.timestamp = timestamp
     self.isStreaming = isStreaming
     self.compactedPlaceholder = compactedPlaceholder
+  }
+
+  /// Backwards-compatible decoding for sessions saved before `segments`/`durationMs`/`wasInterrupted` existed.
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(String.self, forKey: .id)
+    role = try container.decode(ChatRole.self, forKey: .role)
+    text = try container.decode(String.self, forKey: .text)
+    reasoning = try container.decodeIfPresent(String.self, forKey: .reasoning)
+    model = try container.decodeIfPresent(String.self, forKey: .model)
+    toolCalls = try container.decodeIfPresent([ToolCallRecord].self, forKey: .toolCalls) ?? []
+    segments = try container.decodeIfPresent([AssistantTurnSegment].self, forKey: .segments) ?? []
+    durationMs = try container.decodeIfPresent(Int.self, forKey: .durationMs)
+    wasInterrupted = try container.decodeIfPresent(Bool.self, forKey: .wasInterrupted) ?? false
+    timestamp = try container.decode(Date.self, forKey: .timestamp)
+    isStreaming = try container.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
+    compactedPlaceholder = try container.decodeIfPresent(Bool.self, forKey: .compactedPlaceholder) ?? false
+  }
+
+  /// Ordered chronological segments (falls back to synthesizing segments from legacy flat fields).
+  public var effectiveSegments: [AssistantTurnSegment] {
+    if !segments.isEmpty {
+      return segments
+    }
+    var synthesized: [AssistantTurnSegment] = []
+    if let reasoning, !reasoning.isEmpty {
+      synthesized.append(.thought(id: "\(id)-thought", text: reasoning, durationSeconds: 3))
+    }
+    for tool in toolCalls {
+      AssistantTurnSegment.appendTool(tool, to: &synthesized)
+    }
+    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      synthesized.append(.text(id: "\(id)-text", content: text))
+    }
+    return synthesized
   }
 }
 

@@ -63,6 +63,7 @@ public final class StreamingTurnBuffer {
   public var text: String = ""
   public var reasoning: String = ""
   public var toolCalls: [ToolCallRecord] = []
+  public var segments: [AssistantTurnSegment] = []
   public var activeTools: [StreamingToolStatus] = []
   public var timestamp: Date = Date()
 
@@ -75,6 +76,7 @@ public final class StreamingTurnBuffer {
     text = ""
     reasoning = ""
     toolCalls = []
+    segments = []
     activeTools = []
     timestamp = Date()
   }
@@ -95,7 +97,10 @@ public final class AppViewModel {
   // Shared ZCode preferences (~/.zcode/v2/setting.json)
   public var preferences: ZCodeAppPreferences
   public var interactionMode: AgentInteractionMode = .autonomous
+  public var maxAgentSteps: AgentStepLimit = .steps64
   public var pendingToolApproval: ToolApprovalRequest?
+  public var turnLimitReachedTurns: Int?
+  public var loopDetectedNotice: String?
   public var engineMode: ExecutionEngineMode
   public var directProvider: DirectProviderKind
   public var directEndpoint: String
@@ -171,6 +176,7 @@ public final class AppViewModel {
   // 30 Hz (~33 ms) streaming delta coalescing buffers (not @Observable — zero SwiftUI work per token)
   @ObservationIgnored private var pendingTextDelta = ""
   @ObservationIgnored private var pendingReasoningDelta = ""
+  @ObservationIgnored private var currentThoughtStartedAt: Date?
   @ObservationIgnored private var deltaFlushTask: Task<Void, Never>?
   @ObservationIgnored private var pendingApprovalContinuation: CheckedContinuation<ToolApprovalDecision, Never>?
   @ObservationIgnored private var isHoveringQuotaButton = false
@@ -200,6 +206,13 @@ public final class AppViewModel {
       .flatMap(ReasoningEffort.init(rawValue:)) ?? .off
     self.interactionMode = defaults.string(forKey: "zcode.mac.interactionMode")
       .flatMap(AgentInteractionMode.fromStoredRawValue) ?? .autonomous
+    if defaults.object(forKey: "zcode.mac.maxAgentSteps") != nil,
+      let savedLimit = AgentStepLimit(rawValue: defaults.integer(forKey: "zcode.mac.maxAgentSteps"))
+    {
+      self.maxAgentSteps = savedLimit
+    } else {
+      self.maxAgentSteps = .steps64
+    }
 
     self.zaiAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .zai)
     self.bigmodelAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .bigmodel)
@@ -944,6 +957,26 @@ public final class AppViewModel {
     showModePopover = false
   }
 
+  public func setMaxAgentSteps(_ limit: AgentStepLimit) {
+    maxAgentSteps = limit
+    defaults.set(limit.rawValue, forKey: "zcode.mac.maxAgentSteps")
+  }
+
+  /// One-click resume when a turn reaches its configured step limit.
+  public func continueAfterTurnLimit(extraSteps: Int = 32) {
+    turnLimitReachedTurns = nil
+    loopDetectedNotice = nil
+    sendPrompt(
+      "Continue from where you left off and finish the task.",
+      maxTurnsOverride: max(extraSteps, maxAgentSteps.maxTurnsValue ?? extraSteps)
+    )
+  }
+
+  public func dismissTurnLimitBanner() {
+    turnLimitReachedTurns = nil
+    loopDetectedNotice = nil
+  }
+
   // MARK: - Coding Plan Quota Hover & Popover Coordination
 
   public var quotaTooltipSummary: String {
@@ -1107,8 +1140,9 @@ public final class AppViewModel {
   private func commitInterruptedStreamingBuffer(note: String) {
     flushStreamingDeltasNow()
     guard streamingBuffer.isActive else { return }
+    let elapsedMs = max(0, Int(Date().timeIntervalSince(streamingBuffer.timestamp) * 1000))
     var finalText = streamingBuffer.text
-    if !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !streamingBuffer.toolCalls.isEmpty {
+    if !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !streamingBuffer.toolCalls.isEmpty || !streamingBuffer.segments.isEmpty {
       finalText += note
       messages.append(
         ChatMessage(
@@ -1118,17 +1152,27 @@ public final class AppViewModel {
           reasoning: streamingBuffer.reasoning.isEmpty ? nil : streamingBuffer.reasoning,
           model: streamingBuffer.model,
           toolCalls: streamingBuffer.toolCalls,
+          segments: streamingBuffer.segments,
+          durationMs: elapsedMs,
+          wasInterrupted: true,
           timestamp: streamingBuffer.timestamp,
           isStreaming: false
         )
       )
     }
+    currentThoughtStartedAt = nil
     streamingBuffer.reset()
   }
 
-  public func sendPrompt(_ prompt: String, attachments explicitAttachments: [PromptAttachment]? = nil) {
+  public func sendPrompt(
+    _ prompt: String,
+    attachments explicitAttachments: [PromptAttachment]? = nil,
+    maxTurnsOverride: Int? = nil
+  ) {
     activeSection = .chat
     statusBanner = nil
+    turnLimitReachedTurns = nil
+    loopDetectedNotice = nil
 
     // Consume pending attachments (text files injected as bounded context; images sent as base64 blocks)
     let attachments: [PromptAttachment]
@@ -1250,12 +1294,14 @@ public final class AppViewModel {
     }
 
     let assistantID = UUID().uuidString
+    currentThoughtStartedAt = nil
     streamingBuffer.reset()
     streamingBuffer.messageID = assistantID
     streamingBuffer.model = engineMode == .nativeSwiftDirect ? directModel : nil
     streamingBuffer.timestamp = Date()
     streamingBuffer.isActive = true
     isGenerating = true
+    let effectiveMaxTurns = maxTurnsOverride ?? maxAgentSteps.maxTurnsValue
 
     let workspace = selectedWorkspacePath
     let tokenMode = preferences.tokenOptimizationMode
@@ -1328,7 +1374,8 @@ public final class AppViewModel {
               history: historySnapshot,
               attachedImages: attachedImages,
               tokenMode: tokenMode,
-              interactionMode: currentInteractionMode
+              interactionMode: currentInteractionMode,
+              maxTurns: effectiveMaxTurns
             )
           } catch DirectLLMError.httpStatus(let code, _) where usedOAuth && (code == 401 || code == 403) {
             // Refresh expired Coding Plan PAT once transparently and retry
@@ -1349,7 +1396,8 @@ public final class AppViewModel {
               history: historySnapshot,
               attachedImages: attachedImages,
               tokenMode: tokenMode,
-              interactionMode: currentInteractionMode
+              interactionMode: currentInteractionMode,
+              maxTurns: effectiveMaxTurns
             )
           }
         }
@@ -1397,7 +1445,8 @@ public final class AppViewModel {
     history: [ChatMessage],
     attachedImages: [AttachedImagePayload],
     tokenMode: TokenOptimizationMode,
-    interactionMode: AgentInteractionMode
+    interactionMode: AgentInteractionMode,
+    maxTurns: Int?
   ) async throws {
     let steeringInbox = SteeringInbox()
     activeSteeringInbox = steeringInbox
@@ -1413,7 +1462,8 @@ public final class AppViewModel {
         return await self.requestToolApproval(request)
       },
       tokenMode: tokenMode,
-      interactionMode: interactionMode
+      interactionMode: interactionMode,
+      maxTurns: maxTurns
     )
     for try await event in stream {
       switch event {
@@ -1439,6 +1489,10 @@ public final class AppViewModel {
         contextUsage.outputTokens += output
         contextUsage.cacheReadTokens += cacheRead
         contextUsage.cacheWriteTokens += cacheWrite
+      case .turnLimitReached(let turns):
+        turnLimitReachedTurns = turns
+      case .loopDetected(let toolName, let repeats):
+        loopDetectedNotice = "Paused after repeating \(toolName) \(repeats) times with identical arguments."
       case .finished:
         break
       }
@@ -1512,6 +1566,9 @@ public final class AppViewModel {
 
   private func appendAssistantReasoning(id: String, delta: String) {
     guard streamingBuffer.isActive, streamingBuffer.messageID == id else { return }
+    if currentThoughtStartedAt == nil {
+      currentThoughtStartedAt = Date()
+    }
     pendingReasoningDelta += delta
     scheduleStreamingFlush()
   }
@@ -1527,20 +1584,38 @@ public final class AppViewModel {
   private func flushStreamingDeltasNow() {
     deltaFlushTask?.cancel()
     deltaFlushTask = nil
-    if !pendingTextDelta.isEmpty {
-      streamingBuffer.text += pendingTextDelta
-      pendingTextDelta = ""
-    }
     if !pendingReasoningDelta.isEmpty {
+      let elapsed = Date().timeIntervalSince(currentThoughtStartedAt ?? Date())
       streamingBuffer.reasoning += pendingReasoningDelta
+      AssistantTurnSegment.appendThought(
+        pendingReasoningDelta,
+        elapsedSeconds: elapsed,
+        to: &streamingBuffer.segments
+      )
       pendingReasoningDelta = ""
+    }
+    if !pendingTextDelta.isEmpty {
+      // Transitioning from thought/tool into text resets thought timer for any later thinking phase
+      if case .text = streamingBuffer.segments.last {
+        // continue existing text segment
+      } else {
+        currentThoughtStartedAt = nil
+        if !streamingBuffer.text.isEmpty && !streamingBuffer.text.hasSuffix("\n\n") {
+          streamingBuffer.text += "\n\n"
+        }
+      }
+      streamingBuffer.text += pendingTextDelta
+      AssistantTurnSegment.appendText(pendingTextDelta, to: &streamingBuffer.segments)
+      pendingTextDelta = ""
     }
   }
 
   private func appendAssistantTool(id: String, tool: ToolCallRecord) {
     guard streamingBuffer.isActive, streamingBuffer.messageID == id else { return }
     flushStreamingDeltasNow()
+    currentThoughtStartedAt = nil
     streamingBuffer.toolCalls.append(tool)
+    AssistantTurnSegment.appendTool(tool, to: &streamingBuffer.segments)
     contextUsage.totalRawToolBytes += tool.rawBytes
     contextUsage.totalCompactedToolBytes += tool.compactedBytes
   }
@@ -1551,9 +1626,11 @@ public final class AppViewModel {
       statusBanner = nil
       activeStreamTask = nil
       activeSteeringInbox = nil
+      currentThoughtStartedAt = nil
       return
     }
     flushStreamingDeltasNow()
+    let elapsedMs = max(0, Int(Date().timeIntervalSince(streamingBuffer.timestamp) * 1000))
     let finalized = ChatMessage(
       id: streamingBuffer.messageID,
       role: .assistant,
@@ -1561,9 +1638,13 @@ public final class AppViewModel {
       reasoning: streamingBuffer.reasoning.isEmpty ? nil : streamingBuffer.reasoning,
       model: streamingBuffer.model,
       toolCalls: streamingBuffer.toolCalls,
+      segments: streamingBuffer.segments,
+      durationMs: elapsedMs,
+      wasInterrupted: false,
       timestamp: streamingBuffer.timestamp,
       isStreaming: false
     )
+    currentThoughtStartedAt = nil
     streamingBuffer.reset()
     messages.append(finalized)
 
