@@ -2,6 +2,7 @@ import SwiftUI
 import ZCodeCore
 
 struct TokenTelemetryView: View {
+  @Environment(\.colorScheme) private var colorScheme
   @Bindable var viewModel: AppViewModel
 
   var body: some View {
@@ -132,7 +133,7 @@ struct TokenTelemetryView: View {
       }
       .padding(24)
     }
-    .background(Color(nsColor: .textBackgroundColor))
+    .background(ZCodeTheme.canvasBackground(colorScheme))
   }
 
   private func kpiCard(title: String, value: String, detail: String, accent: Color) -> some View {

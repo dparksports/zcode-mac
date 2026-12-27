@@ -10,6 +10,7 @@ private final class MemoryEditorState {
 }
 
 struct InAppSettingsView: View {
+  @Environment(\.colorScheme) private var colorScheme
   @Bindable var viewModel: AppViewModel
   private let memoryEditor = MemoryEditorState()
 
@@ -44,7 +45,7 @@ struct InAppSettingsView: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .background(Color(nsColor: .textBackgroundColor))
+    .background(ZCodeTheme.canvasBackground(colorScheme))
   }
 
   @ViewBuilder
