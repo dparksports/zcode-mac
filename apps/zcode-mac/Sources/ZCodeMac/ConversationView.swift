@@ -9,6 +9,13 @@ struct ConversationView: View {
   var body: some View {
     VStack(spacing: 0) {
       MessageTimelineView(viewModel: viewModel, streamingBuffer: viewModel.streamingBuffer)
+      if !viewModel.subagentRuns.isEmpty {
+        Divider()
+        SubagentRunsPanel(
+          runs: viewModel.subagentRuns,
+          onResume: { viewModel.resumeSubagent($0) }
+        )
+      }
       Divider()
       ComposerBarView(viewModel: viewModel, draft: viewModel.composerDraft)
     }
@@ -1119,6 +1126,18 @@ private struct ToolCallDisclosureCard: View {
         .frame(maxHeight: 220)
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+
+        HStack {
+          Spacer()
+          Button {
+            card.isExpanded = false
+          } label: {
+            Label("Collapse", systemImage: "chevron.up")
+              .font(.system(size: 11, weight: .medium))
+          }
+          .buttonStyle(.plain)
+          .foregroundStyle(.secondary)
+        }
       }
       .padding(.top, 4)
     } label: {
@@ -1169,7 +1188,202 @@ private struct ToolCallDisclosureCard: View {
     case "Grep": return "magnifyingglass"
     case "Edit": return "pencil.line"
     case "Write": return "square.and.pencil"
+    case "Agent": return "cpu"
     default: return "terminal"
+    }
+  }
+}
+
+// MARK: - Concurrent Subagent Runs Panel
+
+@MainActor
+@Observable
+private final class SubagentPanelState {
+  var isExpanded = true
+  var expandedRunIDs: Set<String> = []
+}
+
+private struct SubagentRunsPanel: View {
+  let runs: [SubagentRunRecord]
+  let onResume: (SubagentRunRecord) -> Void
+  private let state = SubagentPanelState()
+
+  var body: some View {
+    @Bindable var panel = state
+    let runningCount = runs.filter { $0.status == .running || $0.status == .queued }.count
+    let interruptedCount = runs.filter { $0.status.canResume }.count
+
+    VStack(alignment: .leading, spacing: 6) {
+      Button {
+        panel.isExpanded.toggle()
+      } label: {
+        HStack(spacing: 8) {
+          Image(systemName: "cpu")
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(runningCount > 0 ? Color.accentColor : Color.secondary)
+          Text("Subagents (\(runs.count))")
+            .font(.system(size: 12, weight: .semibold))
+          if runningCount > 0 {
+            HStack(spacing: 4) {
+              ProgressView().controlSize(.mini)
+              Text("\(runningCount) running")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.accentColor)
+            }
+          } else if interruptedCount > 0 {
+            Text("\(interruptedCount) resumable")
+              .font(.system(size: 11))
+              .foregroundStyle(.orange)
+          }
+          Spacer()
+          Image(systemName: panel.isExpanded ? "chevron.down" : "chevron.right")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.tertiary)
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+
+      if panel.isExpanded {
+        ScrollView {
+          VStack(alignment: .leading, spacing: 6) {
+            ForEach(runs) { run in
+              SubagentDisclosureRow(
+                run: run,
+                isExpanded: panel.expandedRunIDs.contains(run.id),
+                onToggle: {
+                  if panel.expandedRunIDs.contains(run.id) {
+                    panel.expandedRunIDs.remove(run.id)
+                  } else {
+                    panel.expandedRunIDs.insert(run.id)
+                  }
+                },
+                onResume: { onResume(run) }
+              )
+            }
+          }
+        }
+        .frame(maxHeight: 200)
+      }
+    }
+    .padding(.horizontal, 18)
+    .padding(.vertical, 8)
+    .background(Color.primary.opacity(0.02))
+  }
+}
+
+private struct SubagentDisclosureRow: View {
+  let run: SubagentRunRecord
+  let isExpanded: Bool
+  let onToggle: () -> Void
+  let onResume: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 8) {
+        Button(action: onToggle) {
+          HStack(spacing: 7) {
+            statusBadge
+            Text(run.subagentType)
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(.secondary)
+            Text(run.title)
+              .font(.system(size: 12, weight: .medium))
+              .lineLimit(1)
+            Text(run.model)
+              .font(.system(size: 10, design: .monospaced))
+              .foregroundStyle(.tertiary)
+              .padding(.horizontal, 5)
+              .padding(.vertical, 1)
+              .background(Capsule().fill(Color.primary.opacity(0.06)))
+            if !run.toolCalls.isEmpty {
+              Text("\(run.toolCalls.count) tools")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+            }
+            Spacer()
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+
+        if run.status.canResume {
+          Button("Resume") {
+            onResume()
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
+        }
+      }
+
+      if isExpanded {
+        VStack(alignment: .leading, spacing: 6) {
+          if let err = run.errorMessage, !err.isEmpty {
+            Text(err)
+              .font(.system(size: 11.5))
+              .foregroundStyle(.red)
+          }
+          if let summary = run.summary, !summary.isEmpty {
+            Text(summary)
+              .font(.system(size: 11.5))
+              .foregroundStyle(.secondary)
+              .textSelection(.enabled)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          if !run.toolCalls.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+              ForEach(run.toolCalls) { tool in
+                ToolCallDisclosureCard(tool: tool)
+              }
+            }
+          }
+          HStack {
+            Spacer()
+            Button {
+              onToggle()
+            } label: {
+              Label("Collapse", systemImage: "chevron.up")
+                .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+          }
+        }
+        .padding(.top, 2)
+      }
+    }
+    .padding(8)
+    .background(
+      RoundedRectangle(cornerRadius: 8)
+        .fill(Color(nsColor: .controlBackgroundColor))
+        .overlay(
+          RoundedRectangle(cornerRadius: 8)
+            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    )
+  }
+
+  private var statusBadge: some View {
+    HStack(spacing: 4) {
+      if run.status == .running || run.status == .queued {
+        ProgressView().controlSize(.mini)
+      } else {
+        Circle()
+          .fill(statusColor)
+          .frame(width: 6, height: 6)
+      }
+      Text(run.status.displayName)
+        .font(.system(size: 10.5, weight: .semibold))
+        .foregroundStyle(statusColor)
+    }
+  }
+
+  private var statusColor: Color {
+    switch run.status {
+    case .queued, .running: return .accentColor
+    case .completed: return .green
+    case .failed: return .red
+    case .interrupted: return .orange
     }
   }
 }

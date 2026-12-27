@@ -209,9 +209,264 @@ public enum NativeAgentEvent: Sendable {
   case toolResult(ToolCallRecord)
   case usage(input: Int, output: Int, cacheRead: Int, cacheWrite: Int)
   case microcompacted(bytesReclaimed: Int)
+  case subagentUpdated(SubagentRunRecord)
   case turnLimitReached(turns: Int)
   case loopDetected(toolName: String, repeats: Int)
   case finished(turns: Int, toolCalls: Int)
+}
+
+/// Async path lock preventing concurrent write-capable subagents from mutating the same file simultaneously.
+public actor WorkspacePathLock {
+  private var lockedPaths = Set<String>()
+  private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+  public init() {}
+
+  public func withLock<T: Sendable>(
+    path: String,
+    operation: @Sendable () async throws -> T
+  ) async rethrows -> T {
+    let key = URL(fileURLWithPath: path).standardizedFileURL.path
+    if lockedPaths.contains(key) {
+      await withCheckedContinuation { continuation in
+        waiters[key, default: []].append(continuation)
+      }
+    } else {
+      lockedPaths.insert(key)
+    }
+    defer {
+      if var queue = waiters[key], !queue.isEmpty {
+        let next = queue.removeFirst()
+        if queue.isEmpty { waiters.removeValue(forKey: key) } else { waiters[key] = queue }
+        next.resume()
+      } else {
+        lockedPaths.remove(key)
+      }
+    }
+    return try await operation()
+  }
+}
+
+/// Caps the number of concurrent child subagent loops to avoid provider rate-limit bursts.
+public actor AsyncConcurrencyLimiter {
+  private let maxConcurrent: Int
+  private var activeCount = 0
+  private var waiters: [CheckedContinuation<Void, Never>] = []
+
+  public init(maxConcurrent: Int = 4) {
+    self.maxConcurrent = max(1, maxConcurrent)
+  }
+
+  public func withPermit<T: Sendable>(
+    operation: @Sendable () async throws -> T
+  ) async rethrows -> T {
+    if activeCount >= maxConcurrent {
+      await withCheckedContinuation { continuation in
+        waiters.append(continuation)
+      }
+    } else {
+      activeCount += 1
+    }
+    defer {
+      if !waiters.isEmpty {
+        let next = waiters.removeFirst()
+        next.resume()
+      } else {
+        activeCount = max(0, activeCount - 1)
+      }
+    }
+    return try await operation()
+  }
+}
+
+/// Default coordinator executing child `Agent` calls with persistence, strict terminal state
+/// transitions (`running` → `completed` / `failed` / `interrupted`), concurrency capping, and path locking.
+public enum SubagentCoordinator {
+  public static let defaultMaxConcurrent = 4
+
+  public static func executeSubagent(
+    request: ToolCallRequest,
+    parentSessionID: String,
+    parentConfig: DirectLLMConfig,
+    workspacePath: String,
+    workspaceSnapshot: WorkspaceSnapshot?,
+    interactionMode: AgentInteractionMode,
+    tokenMode: TokenOptimizationMode,
+    profiles: [SubagentProfile]? = nil,
+    sessionStore: NativeSessionStore? = nil,
+    pathLock: WorkspacePathLock = WorkspacePathLock(),
+    limiter: AsyncConcurrencyLimiter = AsyncConcurrencyLimiter(maxConcurrent: defaultMaxConcurrent),
+    maxTurns: Int? = 24,
+    streamTurn: @escaping LLMStreamTurnProvider,
+    onUpdate: (@Sendable (SubagentRunRecord) -> Void)? = nil
+  ) async -> NativeToolExecutionResult {
+    let args = request.parsedArguments
+    let prompt = ((args["prompt"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let started = Date()
+    guard !prompt.isEmpty else {
+      let record = ToolCallRecord(
+        toolName: "Agent",
+        summary: "Missing prompt",
+        rawOutput: "Agent tool requires a non-empty 'prompt' parameter.",
+        compactedOutput: "Agent tool requires a non-empty 'prompt' parameter.",
+        exitCode: 1
+      )
+      return NativeToolExecutionResult(record: record, isError: true)
+    }
+
+    let profile = NativeCapabilitiesStore.resolveSubagentProfile(
+      named: args["subagent_type"] as? String,
+      profiles: profiles
+    )
+    let explicitModel = (args["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let chosenModel = (explicitModel?.isEmpty == false ? explicitModel! : nil) ?? profile.model ?? parentConfig.model
+    let rawTitle = (args["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let title = (rawTitle?.isEmpty == false ? rawTitle! : nil) ?? String(prompt.prefix(48))
+
+    let childConfig: DirectLLMConfig = {
+      var cfg = parentConfig
+      cfg.model = chosenModel
+      return cfg
+    }()
+
+    let childMode: AgentInteractionMode = profile.isReadOnly ? .plan : interactionMode
+    let allowedTools: Set<String>? = profile.allowedTools.map(Set.init) ?? (profile.isReadOnly ? SubagentProfile.readOnlyToolNames : nil)
+
+    let initialRunRecord = SubagentRunRecord(
+      id: "subagent_\(request.id.isEmpty ? UUID().uuidString : request.id)_\(UUID().uuidString.prefix(6))",
+      parentSessionID: parentSessionID,
+      workspacePath: workspacePath,
+      subagentType: profile.name,
+      title: title,
+      prompt: prompt,
+      model: chosenModel,
+      status: .queued,
+      isReadOnly: profile.isReadOnly,
+      startedAt: started
+    )
+    let initialMessages = [ChatMessage(role: .user, text: prompt)]
+    try? sessionStore?.saveSubagent(initialRunRecord, messages: initialMessages)
+    onUpdate?(initialRunRecord)
+
+    return await limiter.withPermit {
+      var runRecord = initialRunRecord
+      runRecord.status = .running
+      try? sessionStore?.saveSubagent(runRecord, messages: initialMessages)
+      onUpdate?(runRecord)
+
+      var childText = ""
+      var childTools: [ToolCallRecord] = []
+
+      do {
+        let stream = NativeAgentEngine.runAgentLoop(
+          config: childConfig,
+          workspacePath: workspacePath,
+          workspaceSnapshot: workspaceSnapshot,
+          history: initialMessages,
+          tokenMode: tokenMode,
+          interactionMode: childMode,
+          maxTurns: maxTurns,
+          parentSessionID: parentSessionID,
+          allowSubagentSpawn: false,
+          extraSystemPrompt: profile.systemPrompt,
+          allowedToolNames: allowedTools,
+          pathLock: pathLock,
+          streamTurn: streamTurn
+        )
+        for try await event in stream {
+          try Task.checkCancellation()
+          switch event {
+          case .textDelta(let delta):
+            childText += delta
+          case .toolResult(let tool):
+            childTools.append(tool)
+            runRecord.toolCalls = childTools
+            onUpdate?(runRecord)
+          default:
+            break
+          }
+        }
+
+        let summary = childText.trimmingCharacters(in: .whitespacesAndNewlines)
+        runRecord.status = .completed
+        runRecord.endedAt = Date()
+        runRecord.toolCalls = childTools
+        runRecord.summary = summary.isEmpty ? "Completed with \(childTools.count) tool call\(childTools.count == 1 ? "" : "s")." : summary
+
+        let persistedMessages: [ChatMessage] = [
+          ChatMessage(role: .user, text: prompt),
+          ChatMessage(
+            role: .assistant,
+            text: runRecord.summary ?? "",
+            model: chosenModel,
+            toolCalls: childTools,
+            durationMs: Int(Date().timeIntervalSince(started) * 1000)
+          ),
+        ]
+        try? sessionStore?.saveSubagent(runRecord, messages: persistedMessages)
+        onUpdate?(runRecord)
+
+        let rendered = "[\(profile.name) · \(chosenModel) · completed]\n\(runRecord.summary ?? "")"
+        let record = ToolCallRecord(
+          toolName: "Agent",
+          summary: "\(profile.name): \(title)",
+          rawOutput: rendered,
+          compactedOutput: rendered,
+          exitCode: 0,
+          durationMs: Int(Date().timeIntervalSince(started) * 1000)
+        )
+        return NativeToolExecutionResult(record: record, isError: false)
+      } catch is CancellationError {
+        runRecord.status = .interrupted
+        runRecord.endedAt = Date()
+        runRecord.toolCalls = childTools
+        runRecord.errorMessage = "Interrupted before completion."
+        let persistedMessages: [ChatMessage] = [
+          ChatMessage(role: .user, text: prompt),
+          ChatMessage(
+            role: .assistant,
+            text: childText,
+            model: chosenModel,
+            toolCalls: childTools,
+            durationMs: Int(Date().timeIntervalSince(started) * 1000),
+            wasInterrupted: true
+          ),
+        ]
+        try? sessionStore?.saveSubagent(runRecord, messages: persistedMessages)
+        onUpdate?(runRecord)
+
+        let msg = "Subagent \(profile.name) (\(title)) was interrupted before completing."
+        return NativeToolExecutionResult(
+          record: ToolCallRecord(toolName: "Agent", summary: "\(profile.name): \(title)", rawOutput: msg, compactedOutput: msg, exitCode: 130, durationMs: Int(Date().timeIntervalSince(started) * 1000)),
+          isError: true
+        )
+      } catch {
+        runRecord.status = .failed
+        runRecord.endedAt = Date()
+        runRecord.toolCalls = childTools
+        runRecord.errorMessage = error.localizedDescription
+        let persistedMessages: [ChatMessage] = [
+          ChatMessage(role: .user, text: prompt),
+          ChatMessage(
+            role: .assistant,
+            text: childText,
+            model: chosenModel,
+            toolCalls: childTools,
+            durationMs: Int(Date().timeIntervalSince(started) * 1000),
+            wasInterrupted: true
+          ),
+        ]
+        try? sessionStore?.saveSubagent(runRecord, messages: persistedMessages)
+        onUpdate?(runRecord)
+
+        let msg = "Subagent \(profile.name) (\(title)) failed: \(error.localizedDescription)"
+        return NativeToolExecutionResult(
+          record: ToolCallRecord(toolName: "Agent", summary: "\(profile.name): \(title)", rawOutput: msg, compactedOutput: msg, exitCode: 1, durationMs: Int(Date().timeIntervalSince(started) * 1000)),
+          isError: true
+        )
+      }
+    }
+  }
 }
 
 /// Rolling in-loop compactor that prevents `O(T²)` input-token explosion during multi-turn tool loops
@@ -356,6 +611,14 @@ public enum NativeAgentEngine {
     tokenMode: TokenOptimizationMode,
     interactionMode: AgentInteractionMode,
     maxTurns: Int? = 64,
+    parentSessionID: String? = nil,
+    allowSubagentSpawn: Bool = false,
+    maxConcurrentSubagents: Int = SubagentCoordinator.defaultMaxConcurrent,
+    subagentProfiles: [SubagentProfile]? = nil,
+    sessionStore: NativeSessionStore? = nil,
+    extraSystemPrompt: String? = nil,
+    allowedToolNames: Set<String>? = nil,
+    pathLock: WorkspacePathLock? = nil,
     streamTurn: @escaping LLMStreamTurnProvider = { cfg, sys, msgs, tools in
       DirectLLMClient.streamTurn(config: cfg, systemPrompt: sys, messages: msgs, tools: tools)
     }
@@ -363,7 +626,7 @@ public enum NativeAgentEngine {
     AsyncThrowingStream { continuation in
       let task = Task {
         do {
-          let systemPrompt = NativePromptBuilder.buildSystemPrompt(
+          var systemPrompt = NativePromptBuilder.buildSystemPrompt(
             workspacePath: workspacePath,
             workspaceSnapshot: workspaceSnapshot,
             tokenMode: tokenMode,
@@ -372,7 +635,19 @@ public enum NativeAgentEngine {
             activePluginInstructions: activePluginInstructions,
             memories: memories
           )
-          let tools = NativeWorkspaceTools.definitions(for: interactionMode)
+          if let extra = extraSystemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !extra.isEmpty {
+            systemPrompt += "\n\n# roleInstructions\n\(extra)"
+          }
+          if allowSubagentSpawn {
+            systemPrompt += "\n\n# concurrentSubagents\nYou have the `Agent` tool to delegate independent subtasks (up to \(maxConcurrentSubagents) concurrently). Read-only profiles (`Explore`, `Code Search`) run in parallel within a single turn."
+          }
+          let tools = NativeWorkspaceTools.definitions(
+            for: interactionMode,
+            includeAgentTool: allowSubagentSpawn,
+            allowedToolNames: allowedToolNames
+          )
+          let sharedPathLock = pathLock ?? WorkspacePathLock()
+          let subagentLimiter = AsyncConcurrencyLimiter(maxConcurrent: maxConcurrentSubagents)
 
           var wireMessages: [AgentWireMessage] = history.compactMap { msg in
             switch msg.role {
@@ -502,6 +777,35 @@ public enum NativeAgentEngine {
                     record: ToolCallRecord(toolName: call.toolName, summary: "", rawOutput: "Missing tool request", compactedOutput: "Missing tool request", exitCode: 1),
                     isError: true
                   )
+                }
+                if req.name == "Agent", allowSubagentSpawn {
+                  return await SubagentCoordinator.executeSubagent(
+                    request: req,
+                    parentSessionID: parentSessionID ?? "native_session",
+                    parentConfig: config,
+                    workspacePath: workspacePath,
+                    workspaceSnapshot: workspaceSnapshot,
+                    interactionMode: interactionMode,
+                    tokenMode: tokenMode,
+                    profiles: subagentProfiles,
+                    sessionStore: sessionStore,
+                    pathLock: sharedPathLock,
+                    limiter: subagentLimiter,
+                    streamTurn: streamTurn,
+                    onUpdate: { record in
+                      continuation.yield(.subagentUpdated(record))
+                    }
+                  )
+                }
+                if (req.name == "Edit" || req.name == "Write"), let lockKey = call.mutationResourceKey {
+                  return await sharedPathLock.withLock(path: lockKey) {
+                    await NativeWorkspaceTools.execute(
+                      request: req,
+                      workspacePath: workspacePath,
+                      interactionMode: interactionMode,
+                      tokenMode: tokenMode
+                    )
+                  }
                 }
                 return await NativeWorkspaceTools.execute(
                   request: req,

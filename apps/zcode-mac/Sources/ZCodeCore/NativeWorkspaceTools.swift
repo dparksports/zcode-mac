@@ -200,7 +200,11 @@ public enum NativeWorkspaceTools {
   ]
 
   /// Returns tool definitions permitted for the active interaction mode.
-  public static func definitions(for mode: AgentInteractionMode) -> [NativeToolDefinition] {
+  public static func definitions(
+    for mode: AgentInteractionMode,
+    includeAgentTool: Bool = false,
+    allowedToolNames: Set<String>? = nil
+  ) -> [NativeToolDefinition] {
     let readOnlyTools: [NativeToolDefinition] = [
       NativeToolDefinition(
         name: "Read",
@@ -307,12 +311,36 @@ public enum NativeWorkspaceTools {
       ),
     ]
 
+    let agentTool = NativeToolDefinition(
+      name: "Agent",
+      description: "Spawn a focused subagent to handle a subtask concurrently. Multiple read-only Agent calls (e.g. Explore, Code Search) run in parallel in a single wave. Each subagent persists its history and reports back only when finished.",
+      parametersSchema: [
+        "type": .string("object"),
+        "properties": .object([
+          "prompt": .object(["type": .string("string"), "description": .string("Clear task description for the subagent, including what to return.")]),
+          "description": .object(["type": .string("string"), "description": .string("Short 2-6 word title for the subagent run.")]),
+          "subagent_type": .object(["type": .string("string"), "description": .string("Subagent profile name (e.g. 'Explore', 'Code Search', 'general-purpose', or a profile from ~/.zcode/cli/agents).")]),
+          "model": .object(["type": .string("string"), "description": .string("Optional model override. Omit to inherit the profile or parent model.")]),
+        ]),
+        "required": .array([.string("prompt")]),
+      ],
+      isReadOnly: false
+    )
+
+    var result: [NativeToolDefinition]
     switch mode {
     case .plan:
-      return readOnlyTools + [bashTool]
+      result = readOnlyTools + [bashTool]
     case .askBeforeChanges, .autonomous, .fullAccess:
-      return readOnlyTools + mutationTools + [bashTool]
+      result = readOnlyTools + mutationTools + [bashTool]
     }
+    if let allowedToolNames {
+      result = result.filter { allowedToolNames.contains($0.name) }
+    }
+    if includeAgentTool {
+      result.append(agentTool)
+    }
+    return result
   }
 
   /// Classifies the risk level of a tool call for mode-based approval gating.
@@ -324,6 +352,9 @@ public enum NativeWorkspaceTools {
     switch request.name {
     case "Read", "Outline", "Glob", "Grep":
       return .readOnly
+    case "Agent":
+      let profile = NativeCapabilitiesStore.resolveSubagentProfile(named: args["subagent_type"] as? String)
+      return profile.isReadOnly ? .readOnly : .workspaceMutation
     case "Edit", "Write":
       let rawPath = (args["path"] as? String) ?? ""
       if (try? resolveWorkspacePath(rawPath, workspacePath: workspacePath)) == nil {
@@ -408,6 +439,9 @@ public enum NativeWorkspaceTools {
     switch request.name {
     case "Read", "Outline", "Glob", "Grep":
       return ScheduledToolCall(id: request.id, toolName: request.name, isReadOnly: true)
+    case "Agent":
+      let profile = NativeCapabilitiesStore.resolveSubagentProfile(named: args["subagent_type"] as? String)
+      return ScheduledToolCall(id: request.id, toolName: request.name, isReadOnly: profile.isReadOnly)
     case "Edit", "Write":
       let rawPath = (args["path"] as? String) ?? ""
       let resolved = (try? resolveWorkspacePath(rawPath, workspacePath: workspacePath))?.path
