@@ -6,15 +6,13 @@ A streamlined, token-efficient **ZCode** fork combining:
 2. **Native `Token Saver` Runtime** — built-in output compaction, structural outlining, disjoint-path parallel scheduling, workspace layout snapshotting, and cache-TTL-aligned `microcompact`.
 3. **`zcode-fast` Official Plugin & `cli-token-benchmark`** — opt-in batching MCP tools and offline `model-io-*.jsonl` token/cache telemetry.
 
-Licensed under **Apache License 2.0** ([LICENSE](LICENSE)) · Releases: [v2026.12.26](https://github.com/dparksports/ZCode/releases/tag/v2026.12.26)
+Licensed under **Apache License 2.0** ([LICENSE](LICENSE)) · Releases: [v2026.12.26](https://github.com/dparksports/ZCode-Native/releases/tag/v2026.12.26)
 
 ---
 
 ## Resource Efficiency & Speed (`ZCode Native`)
 
-<p align="center">
-  <img src="docs/assets/native-swift-efficiency.svg" alt="ZCode Native Swift 6 Resource and Speed Efficiency" width="100%" />
-</p>
+![ZCode Native Swift 6 Resource and Speed Efficiency](docs/assets/native-swift-efficiency.png)
 
 By replacing Electron (`240 MB` Chromium + 4 helper processes), `app.asar` (`371 MB` of hoisted Node dependencies), and pre-bundled plugin payloads (`56 MB`) with native Apple system frameworks (**SwiftUI**, **AppKit**, **Foundation**, **Security**, **SQLite3**, **Darwin `forkpty`**):
 
@@ -29,17 +27,13 @@ By replacing Electron (`240 MB` Chromium + 4 helper processes), `app.asar` (`371
 
 ## Architecture Overview
 
-<p align="center">
-  <img src="docs/assets/token-saver-architecture.svg" alt="ZCode Token Saver and zcode-fast Architecture" width="100%" />
-</p>
+![ZCode Token Saver and zcode-fast Architecture](docs/assets/token-saver-architecture.png)
 
 ---
 
 ## How It Reduces Token Usage
 
-<p align="center">
-  <img src="docs/assets/token-optimization-pipeline.svg" alt="Standard vs. Token Saver Optimization Pipeline" width="100%" />
-</p>
+![Standard vs. Token Saver Optimization Pipeline](docs/assets/token-optimization-pipeline.png)
 
 Switch **Token Optimization Mode** between `Standard` and `Token Saver` in **Settings → Agent Behavior** (Electron/Web) or **Settings (`⌘,`) → Token Saver** (`ZCode Native`):
 
@@ -67,7 +61,7 @@ Switch **Token Optimization Mode** between `Standard` and `Token Saver` in **Set
 
 ### Install `ZCode Native` (macOS Apple Silicon)
 
-Download **`ZCode-Native-2026.12.26-mac-arm64.dmg`** (`1.66 MB`) from [Releases](https://github.com/dparksports/ZCode/releases/tag/v2026.12.26), or build and test locally:
+Download **`ZCode-Native-2026.12.26-mac-arm64.dmg`** (`1.66 MB`) from [Releases](https://github.com/dparksports/ZCode-Native/releases/tag/v2026.12.26), or build and test locally:
 
 ```bash
 # Run Swift unit tests (9/9 in ~0.01s)
