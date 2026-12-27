@@ -1119,6 +1119,18 @@ private struct ToolCallDisclosureCard: View {
         .frame(maxHeight: 220)
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+
+        HStack {
+          Spacer()
+          Button {
+            card.isExpanded = false
+          } label: {
+            Label("Collapse", systemImage: "chevron.up")
+              .font(.system(size: 11, weight: .medium))
+          }
+          .buttonStyle(.plain)
+          .foregroundStyle(.secondary)
+        }
       }
       .padding(.top, 4)
     } label: {

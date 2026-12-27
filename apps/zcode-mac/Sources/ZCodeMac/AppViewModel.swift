@@ -170,6 +170,7 @@ public final class AppViewModel {
 
   // Workspaces & tasks (native sessions + RO ~/.zcode/v2/tasks-index.sqlite)
   public var projects: [WorkspaceProject] = []
+  public var removedProjects: [WorkspaceProject] = []
   public var selectedWorkspacePath: String = ""
   public var tasks: [TaskRecord] = []
   public var tasksByWorkspace: [String: [TaskRecord]] = [:]
@@ -703,6 +704,7 @@ public final class AppViewModel {
   public func reloadFromDisk() {
     preferences = settingsStore.load()
     let hiddenPaths = nativeSessionStore.loadHiddenProjectPaths()
+    removedProjects = nativeSessionStore.loadRemovedProjects()
     let nativeProjects = nativeSessionStore.loadProjects()
     var loadedProjects: [WorkspaceProject] = []
     var seenPaths = Set<String>()
@@ -939,12 +941,30 @@ public final class AppViewModel {
   }
 
   public func removeProjectFromSidebar(_ project: WorkspaceProject) {
+    if selectedWorkspacePath == project.rootPath {
+      ptySession.stop()
+    }
     nativeSessionStore.removeProject(rootPath: project.rootPath, name: project.name)
     projects.removeAll { $0.rootPath == project.rootPath }
     expandedProjectPaths.remove(project.rootPath)
+    removedProjects = nativeSessionStore.loadRemovedProjects()
     if selectedWorkspacePath == project.rootPath, let next = projects.first {
       selectWorkspace(next.rootPath)
     }
+  }
+
+  public func restoreProject(_ project: WorkspaceProject) {
+    nativeSessionStore.restoreProject(rootPath: project.rootPath, name: project.name)
+    reloadFromDisk()
+  }
+
+  public func permanentlyDeleteProject(_ project: WorkspaceProject) {
+    if selectedWorkspacePath == project.rootPath {
+      ptySession.stop()
+    }
+    nativeSessionStore.permanentlyDeleteProject(rootPath: project.rootPath)
+    removedProjects = nativeSessionStore.loadRemovedProjects()
+    reloadTasksForWorkspace(project.rootPath)
   }
 
   public func revealInFinder(_ path: String) {
