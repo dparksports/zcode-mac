@@ -485,6 +485,22 @@ struct ZCodeCoreTests {
 
     store.deleteSession(sessionID: "native_1")
     #expect(store.loadSessions(workspacePath: "/tmp/proj").isEmpty)
+
+    // Native projects CRUD, pin, hide, and re-add unhide
+    try store.upsertProject(name: "Alpha", rootPath: "/tmp/alpha", pinned: false)
+    try store.upsertProject(name: "Beta", rootPath: "/tmp/beta", pinned: true)
+    let projects = store.loadProjects()
+    #expect(projects.map(\.name) == ["Beta", "Alpha"])
+    #expect(projects[0].pinned == true)
+
+    store.removeProject(rootPath: "/tmp/alpha", name: "Alpha")
+    #expect(store.loadProjects().map(\.name) == ["Beta"])
+    #expect(store.loadHiddenProjectPaths().contains("/tmp/alpha"))
+
+    // Re-adding a hidden project makes it visible again
+    try store.upsertProject(name: "Alpha", rootPath: "/tmp/alpha", pinned: false)
+    #expect(store.loadProjects().count == 2)
+    #expect(!store.loadHiddenProjectPaths().contains("/tmp/alpha"))
   }
 
   @Test("ZCodeCLIBridge prefers direct mise Node binary over mise shim")
@@ -553,5 +569,68 @@ struct ZCodeCoreTests {
     #expect(DirectProviderKind.contextWindow(forModel: "GLM-5.4") == 200_000)
     #expect(DirectProviderKind.contextWindow(forModel: "gpt-4.1") == 1_000_000)
     #expect(DirectProviderKind.contextWindow(forModel: "glm-4-plus") == 128_000)
+  }
+
+  @Test("CodingPlanQuotaClient parses 5-hour, Weekly, and ZCode MCP limits with remaining inversion")
+  func codingPlanQuotaParser() throws {
+    let payload = """
+    {
+      "data": {
+        "limits": [
+          { "type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 1, "nextResetTime": 1798353000000 },
+          { "type": "TOKENS_LIMIT", "unit": 6, "number": 1, "percentage": 44, "nextResetTime": 1798790400000 },
+          { "type": "TIME_LIMIT", "unit": 5, "number": 1, "percentage": 0, "nextResetTime": 1798416000000 }
+        ]
+      }
+    }
+    """
+    let snap = try CodingPlanQuotaClient.parseQuotaResponse(Data(payload.utf8))
+    #expect(snap.fiveHours?.remainingPercentage == 99)
+    #expect(snap.weekly?.remainingPercentage == 56)
+    #expect(snap.mcp?.remainingPercentage == 100)
+    #expect(abs(snap.minimumRemainingRatio - 0.56) < 0.001)
+    #expect(snap.fiveHours?.nextResetTime != nil)
+  }
+
+  @Test("DirectLLMClient encodes ReasoningEffort and image attachments for Anthropic and OpenAI")
+  func directLLMRequestReasoningAndImages() throws {
+    let img = AttachedImagePayload(mimeType: "image/png", base64Data: "iVBORw0KGgo=")
+
+    // Anthropic Messages API
+    let anthCfg = DirectLLMConfig(provider: .zaiCodingPlan, model: "GLM-5.4", apiKey: "k", reasoningEffort: .high)
+    let anthReq = try DirectLLMClient.buildRequest(
+      url: URL(string: anthCfg.endpointURL)!,
+      config: anthCfg,
+      apiKey: "k",
+      systemPrompt: "sys",
+      messages: [.user("Inspect screenshot", images: [img])],
+      tools: []
+    )
+    let anthRawBody = try #require(anthReq.httpBody)
+    let anthBody = try #require(try JSONSerialization.jsonObject(with: anthRawBody) as? [String: Any])
+    let thinking = try #require(anthBody["thinking"] as? [String: Any])
+    #expect(thinking["type"] as? String == "enabled")
+    #expect(thinking["budget_tokens"] as? Int == 12_288)
+    #expect((anthBody["max_tokens"] as? Int ?? 0) >= 12_288 + 4096)
+    let anthMsgs = try #require(anthBody["messages"] as? [[String: Any]])
+    let anthBlocks = try #require(anthMsgs.first?["content"] as? [[String: Any]])
+    #expect(anthBlocks.first?["type"] as? String == "image")
+
+    // OpenAI Chat Completions API
+    let oaiCfg = DirectLLMConfig(provider: .openAICompatible, model: "o4-mini", apiKey: "k", reasoningEffort: .medium)
+    let oaiReq = try DirectLLMClient.buildRequest(
+      url: URL(string: oaiCfg.endpointURL)!,
+      config: oaiCfg,
+      apiKey: "k",
+      systemPrompt: "sys",
+      messages: [.user("Inspect screenshot", images: [img])],
+      tools: []
+    )
+    let oaiRawBody = try #require(oaiReq.httpBody)
+    let oaiBody = try #require(try JSONSerialization.jsonObject(with: oaiRawBody) as? [String: Any])
+    #expect(oaiBody["reasoning_effort"] as? String == "medium")
+    let oaiMsgs = try #require(oaiBody["messages"] as? [[String: Any]])
+    let oaiUserParts = try #require(oaiMsgs.last?["content"] as? [[String: Any]])
+    #expect(oaiUserParts.contains { ($0["type"] as? String) == "image_url" })
   }
 }

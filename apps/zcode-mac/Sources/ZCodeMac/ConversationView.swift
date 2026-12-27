@@ -148,8 +148,43 @@ struct ConversationView: View {
       }
 
       VStack(spacing: 8) {
+        if !viewModel.pendingAttachments.isEmpty {
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+              ForEach(viewModel.pendingAttachments) { item in
+                HStack(spacing: 5) {
+                  Image(systemName: item.isImage ? "photo" : "doc.text")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                  Text(item.displayName)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                  Text(ByteFormatter.format(item.byteCount))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+                  Button {
+                    viewModel.removeAttachment(id: item.id)
+                  } label: {
+                    Image(systemName: "xmark.circle.fill")
+                      .font(.system(size: 11))
+                      .foregroundStyle(.secondary)
+                  }
+                  .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                  Capsule()
+                    .fill(Color.primary.opacity(0.06))
+                )
+              }
+            }
+          }
+        }
+
         TextField(
-          "Ask ZCode… or type /snapshot, /outline <file>, /benchmark, /compact, or !<cmd>",
+          "Ask ZCode… or type /model, /snapshot, /outline <file>, /compact, or !<cmd>",
           text: $viewModel.composerText,
           axis: .vertical
         )
@@ -161,6 +196,19 @@ struct ConversationView: View {
         }
 
         HStack(spacing: 10) {
+          Button {
+            viewModel.attachFilesPanel()
+          } label: {
+            Image(systemName: "plus")
+              .font(.system(size: 13, weight: .medium))
+              .foregroundStyle(.secondary)
+              .frame(width: 24, height: 24)
+              .background(Circle().fill(Color.primary.opacity(0.05)))
+          }
+          .buttonStyle(.plain)
+          .disabled(viewModel.isGenerating)
+          .help("Attach files or images")
+
           Picker("Mode", selection: $viewModel.interactionMode) {
             ForEach(AgentInteractionMode.allCases) { mode in
               Label(mode.displayName, systemImage: mode.symbolName).tag(mode)
@@ -199,8 +247,53 @@ struct ConversationView: View {
 
           Spacer()
 
+          // Coding Plan Usage Remaining Ring & Popover
+          Button {
+            viewModel.showQuotaPopover.toggle()
+            if viewModel.showQuotaPopover {
+              viewModel.refreshCodingPlanQuota(force: false)
+            }
+          } label: {
+            ZStack {
+              Circle()
+                .stroke(Color.primary.opacity(0.14), lineWidth: 2)
+                .frame(width: 15, height: 15)
+              if let snap = viewModel.quotaSnapshot {
+                Circle()
+                  .trim(from: 0, to: snap.minimumRemainingRatio)
+                  .stroke(
+                    snap.minimumRemainingRatio < 0.2 ? Color.orange : Color.accentColor,
+                    style: StrokeStyle(lineWidth: 2, lineCap: .round)
+                  )
+                  .rotationEffect(.degrees(-90))
+                  .frame(width: 15, height: 15)
+              }
+            }
+            .frame(width: 24, height: 24)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+          }
+          .buttonStyle(.plain)
+          .help("Coding Plan Usage Remaining")
+          .popover(isPresented: $viewModel.showQuotaPopover, arrowEdge: .top) {
+            UsageRemainingPopoverView(viewModel: viewModel)
+          }
+
           if viewModel.engineMode == .nativeSwiftDirect {
             Menu {
+              Section("Reasoning Effort") {
+                ForEach(ReasoningEffort.allCases) { effort in
+                  Button {
+                    viewModel.setReasoningEffort(effort)
+                  } label: {
+                    if viewModel.reasoningEffort == effort {
+                      Label(effort.displayName, systemImage: "checkmark")
+                    } else {
+                      Text(effort.displayName)
+                    }
+                  }
+                }
+              }
+              Divider()
               ForEach(viewModel.availableModelGroups, id: \.provider) { group in
                 Section(group.provider.displayName) {
                   ForEach(group.models, id: \.self) { model in
@@ -227,6 +320,11 @@ struct ConversationView: View {
                 Text(viewModel.directModel)
                   .font(.system(size: 11, weight: .medium))
                   .lineLimit(1)
+                if viewModel.reasoningEffort != .off {
+                  Text(viewModel.reasoningEffort.displayName)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+                }
                 Image(systemName: "chevron.up.chevron.down")
                   .font(.system(size: 9))
               }
@@ -238,7 +336,7 @@ struct ConversationView: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
             .disabled(viewModel.isGenerating)
-            .help("Switch model for next turn (or type /model <id>)")
+            .help("Switch model or reasoning effort for next turn (or type /model <id>)")
           } else {
             Text(viewModel.composerEngineLabel)
               .font(.system(size: 11))
@@ -258,19 +356,17 @@ struct ConversationView: View {
             .keyboardShortcut(.escape, modifiers: [])
             .help("Stop (Esc)")
           } else {
+            let canSend = !viewModel.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              || !viewModel.pendingAttachments.isEmpty
             Button {
               viewModel.sendComposerPrompt()
             } label: {
               Image(systemName: "arrow.up.circle.fill")
                 .font(.system(size: 20))
-                .foregroundStyle(
-                  viewModel.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? Color.secondary.opacity(0.4)
-                    : Color.accentColor
-                )
+                .foregroundStyle(canSend ? Color.accentColor : Color.secondary.opacity(0.4))
             }
             .buttonStyle(.plain)
-            .disabled(viewModel.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(!canSend)
             .keyboardShortcut(.return, modifiers: .command)
             .help("Send (⌘↩)")
           }
@@ -603,5 +699,102 @@ private struct ContextUsagePopoverView: View {
     }
     .padding(14)
     .frame(width: 280)
+  }
+}
+
+private struct UsageRemainingPopoverView: View {
+  @Bindable var viewModel: AppViewModel
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack {
+        Text("Usage remaining")
+          .font(.system(size: 13.5, weight: .semibold))
+        Spacer()
+        if viewModel.isLoadingQuota {
+          ProgressView().controlSize(.mini)
+        } else {
+          Button {
+            viewModel.refreshCodingPlanQuota(force: true)
+          } label: {
+            Image(systemName: "arrow.clockwise")
+              .font(.system(size: 11))
+              .foregroundStyle(.secondary)
+          }
+          .buttonStyle(.plain)
+          .help("Refresh quota")
+        }
+      }
+
+      if let snap = viewModel.quotaSnapshot,
+        (snap.fiveHours != nil || snap.weekly != nil || snap.mcp != nil)
+      {
+        HStack(alignment: .top, spacing: 14) {
+          if let five = snap.fiveHours {
+            quotaColumn(bucket: five, color: .blue, timeOnly: true)
+          }
+          if let weekly = snap.weekly {
+            quotaColumn(bucket: weekly, color: .green, timeOnly: false)
+          }
+          if let mcp = snap.mcp {
+            quotaColumn(bucket: mcp, color: .orange, timeOnly: false)
+          }
+        }
+      } else if let err = viewModel.quotaError {
+        Text(err)
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      } else if viewModel.isLoadingQuota {
+        Text("Loading Coding Plan quota…")
+          .font(.system(size: 12))
+          .foregroundStyle(.secondary)
+      } else {
+        Text("No Coding Plan quota data available.")
+          .font(.system(size: 12))
+          .foregroundStyle(.secondary)
+      }
+    }
+    .padding(14)
+    .frame(minWidth: 320, maxWidth: 380)
+  }
+
+  private func quotaColumn(bucket: CodingPlanQuotaBucket, color: Color, timeOnly: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(bucket.title)
+        .font(.system(size: 11.5))
+        .foregroundStyle(.secondary)
+
+      HStack(spacing: 4) {
+        Text("\(Int(bucket.remainingPercentage.rounded()))%")
+          .font(.system(size: 12.5, weight: .semibold))
+          .monospacedDigit()
+        if let reset = bucket.nextResetTime {
+          Text("· \(formatReset(reset, timeOnly: timeOnly))")
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+        }
+      }
+
+      GeometryReader { geo in
+        ZStack(alignment: .leading) {
+          Capsule()
+            .fill(Color.primary.opacity(0.12))
+            .frame(height: 5)
+          Capsule()
+            .fill(color)
+            .frame(width: max(0, geo.size.width * CGFloat(bucket.remainingPercentage / 100.0)), height: 5)
+        }
+      }
+      .frame(height: 5)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private func formatReset(_ date: Date, timeOnly: Bool) -> String {
+    let formatter = DateFormatter()
+    formatter.dateFormat = timeOnly ? "HH:mm" : "MMM d"
+    return formatter.string(from: date)
   }
 }

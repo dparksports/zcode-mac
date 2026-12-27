@@ -508,7 +508,135 @@ public struct NativeSessionStore: Sendable {
       let stmt
     else { return }
     defer { sqlite3_finalize(stmt) }
-    sqlite3_bind_text(stmt, 1, sessionID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    sqlite3_bind_text(stmt, 1, sessionID, -1, transient)
+    _ = sqlite3_step(stmt)
+  }
+
+  // MARK: - Native Projects Persistence
+
+  public func upsertProject(
+    id: String? = nil,
+    name: String,
+    rootPath: String,
+    pinned: Bool = false
+  ) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+    let db = try openWritableDB()
+    defer { sqlite3_close(db) }
+
+    let normalizedPath = URL(fileURLWithPath: rootPath).standardizedFileURL.path
+    let projectID = id ?? "native:\(normalizedPath)"
+    let now = Date().timeIntervalSince1970
+
+    let sql = """
+      INSERT INTO native_projects (id, name, root_path, pinned, hidden, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 0, ?, ?)
+      ON CONFLICT(root_path) DO UPDATE SET
+        name = excluded.name,
+        pinned = excluded.pinned,
+        hidden = 0,
+        updated_at = excluded.updated_at;
+      """
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+      throw NSError(domain: "NativeSessionStore", code: 4, userInfo: [NSLocalizedDescriptionKey: "Failed to prepare project upsert."])
+    }
+    defer { sqlite3_finalize(stmt) }
+
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    sqlite3_bind_text(stmt, 1, projectID, -1, transient)
+    sqlite3_bind_text(stmt, 2, name, -1, transient)
+    sqlite3_bind_text(stmt, 3, normalizedPath, -1, transient)
+    sqlite3_bind_int(stmt, 4, pinned ? 1 : 0)
+    sqlite3_bind_double(stmt, 5, now)
+    sqlite3_bind_double(stmt, 6, now)
+
+    guard sqlite3_step(stmt) == SQLITE_DONE else {
+      throw NSError(domain: "NativeSessionStore", code: 5, userInfo: [NSLocalizedDescriptionKey: "Failed to execute project upsert."])
+    }
+  }
+
+  public func loadProjects() -> [WorkspaceProject] {
+    guard FileManager.default.fileExists(atPath: databaseURL.path) else { return [] }
+    guard let db = try? openWritableDB() else { return [] }
+    defer { sqlite3_close(db) }
+
+    let sql = """
+      SELECT id, name, root_path, pinned
+      FROM native_projects
+      WHERE hidden = 0
+      ORDER BY pinned DESC, updated_at DESC;
+      """
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+    defer { sqlite3_finalize(stmt) }
+
+    var projects: [WorkspaceProject] = []
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      let id = Self.columnText(stmt, 0) ?? UUID().uuidString
+      let name = Self.columnText(stmt, 1) ?? "Project"
+      let path = Self.columnText(stmt, 2) ?? ""
+      let pinned = sqlite3_column_int(stmt, 3) != 0
+      guard !path.isEmpty else { continue }
+      projects.append(WorkspaceProject(id: id, name: name, rootPath: path, pinned: pinned))
+    }
+    return projects
+  }
+
+  public func loadHiddenProjectPaths() -> Set<String> {
+    guard FileManager.default.fileExists(atPath: databaseURL.path) else { return [] }
+    guard let db = try? openWritableDB() else { return [] }
+    defer { sqlite3_close(db) }
+
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, "SELECT root_path FROM native_projects WHERE hidden = 1;", -1, &stmt, nil) == SQLITE_OK,
+      let stmt
+    else { return [] }
+    defer { sqlite3_finalize(stmt) }
+
+    var hidden = Set<String>()
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      if let path = Self.columnText(stmt, 0), !path.isEmpty {
+        hidden.insert(path)
+      }
+    }
+    return hidden
+  }
+
+  public func setProjectPinned(rootPath: String, name: String, pinned: Bool) {
+    try? upsertProject(name: name, rootPath: rootPath, pinned: pinned)
+  }
+
+  /// Marks a project as hidden from ZCode Native's sidebar without modifying files on disk or Electron's DB.
+  public func removeProject(rootPath: String, name: String) {
+    let fm = FileManager.default
+    try? fm.createDirectory(at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    guard let db = try? openWritableDB() else { return }
+    defer { sqlite3_close(db) }
+
+    let normalizedPath = URL(fileURLWithPath: rootPath).standardizedFileURL.path
+    let now = Date().timeIntervalSince1970
+    let sql = """
+      INSERT INTO native_projects (id, name, root_path, pinned, hidden, created_at, updated_at)
+      VALUES (?, ?, ?, 0, 1, ?, ?)
+      ON CONFLICT(root_path) DO UPDATE SET
+        hidden = 1,
+        pinned = 0,
+        updated_at = excluded.updated_at;
+      """
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+    defer { sqlite3_finalize(stmt) }
+
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    sqlite3_bind_text(stmt, 1, "native:\(normalizedPath)", -1, transient)
+    sqlite3_bind_text(stmt, 2, name, -1, transient)
+    sqlite3_bind_text(stmt, 3, normalizedPath, -1, transient)
+    sqlite3_bind_double(stmt, 4, now)
+    sqlite3_bind_double(stmt, 5, now)
     _ = sqlite3_step(stmt)
   }
 
@@ -535,6 +663,15 @@ public struct NativeSessionStore: Sendable {
       );
       CREATE INDEX IF NOT EXISTS idx_native_sessions_workspace_updated
         ON native_sessions(workspace_path, updated_at DESC);
+      CREATE TABLE IF NOT EXISTS native_projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        root_path TEXT NOT NULL UNIQUE,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        hidden INTEGER NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+      );
       """
     _ = sqlite3_exec(db, schema, nil, nil, nil)
     return db
