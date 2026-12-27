@@ -683,24 +683,40 @@ public struct NativeSessionStore: Sendable {
   }
 }
 
-/// Native macOS Keychain storage via Security.framework (replaces @napi-rs/keyring).
-public enum KeychainSecretStore {
-  private static let service = "com.dparksports.zcode.mac"
+/// Single-item JSON credential vault stored under `com.dparksports.zcode.mac` / `vault_v1`.
+/// Consolidating all secrets into one Keychain item + caching in process memory reduces macOS Keychain
+/// authorization prompts to at most 1 per build (and 0 across SwiftUI renders / quota checks / turns).
+public struct NativeCredentialVault: Codable, Sendable, Equatable {
+  public var entries: [String: String]
 
-  public static func save(secret: String, account: String) -> Bool {
-    guard let data = secret.data(using: .utf8) else { return false }
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: account,
-    ]
-    SecItemDelete(query as CFDictionary)
-    var insert = query
-    insert[kSecValueData as String] = data
-    return SecItemAdd(insert as CFDictionary, nil) == errSecSuccess
+  public init(entries: [String: String] = [:]) {
+    self.entries = entries
   }
 
-  public static func load(account: String) -> String? {
+  public subscript(account: String) -> String? {
+    get { entries[account] }
+    set {
+      if let newValue, !newValue.isEmpty {
+        entries[account] = newValue
+      } else {
+        entries.removeValue(forKey: account)
+      }
+    }
+  }
+}
+
+/// Injectable backing store so unit tests can verify vault caching without touching real macOS Keychain.
+public protocol KeychainVaultBackend: Sendable {
+  func readRaw(service: String, account: String) -> (data: Data?, status: OSStatus)
+  func itemExistsNoPrompt(service: String, account: String) -> Bool
+  func writeRaw(service: String, account: String, label: String, data: Data) -> Bool
+  func deleteRaw(service: String, account: String)
+}
+
+public struct SystemKeychainVaultBackend: KeychainVaultBackend, Sendable {
+  public init() {}
+
+  public func readRaw(service: String, account: String) -> (data: Data?, status: OSStatus) {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
@@ -710,16 +726,220 @@ public enum KeychainSecretStore {
     ]
     var result: AnyObject?
     let status = SecItemCopyMatching(query as CFDictionary, &result)
-    guard status == errSecSuccess, let data = result as? Data else { return nil }
-    return String(data: data, encoding: .utf8)
+    guard status == errSecSuccess, let data = result as? Data else {
+      return (nil, status)
+    }
+    return (data, status)
   }
 
-  public static func delete(account: String) {
+  /// Checks whether a Keychain item exists using attributes-only query (`kSecReturnAttributes`),
+  /// which NEVER triggers a macOS Keychain password prompt.
+  public func itemExistsNoPrompt(service: String, account: String) -> Bool {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+      kSecReturnAttributes as String: true,
+      kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var result: AnyObject?
+    return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
+  }
+
+  public func writeRaw(service: String, account: String, label: String, data: Data) -> Bool {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
       kSecAttrAccount as String: account,
     ]
     SecItemDelete(query as CFDictionary)
+    var insert = query
+    insert[kSecAttrLabel as String] = label
+    insert[kSecValueData as String] = data
+    return SecItemAdd(insert as CFDictionary, nil) == errSecSuccess
+  }
+
+  public func deleteRaw(service: String, account: String) {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+    ]
+    SecItemDelete(query as CFDictionary)
+  }
+}
+
+/// Thread-safe, process-cached single-item macOS Keychain vault store.
+/// 修复原因：此前把 OAuth token、account profile、JWT 和 4 个 provider API Key 拆成 ~9 个独立
+/// Keychain 条目，且 SwiftUI 计算属性（hasActiveCredentials / activeAuthSummary / availableModelGroups）
+/// 每次渲染都会直接调用 SecItemCopyMatching，导致启动时反复弹出多次系统 Keychain 密码框。
+/// 现合并为单一 `vault_v1` 条目并做进程级内存缓存（含拒绝授权的负缓存），单次启动最多触发一次。
+public final class CachedKeychainVaultStore: @unchecked Sendable {
+  public static let service = "com.dparksports.zcode.mac"
+  public static let vaultAccount = "vault_v1"
+  public static let vaultLabel = "ZCode Native Credential Vault"
+
+  private static let legacyAccountsToMigrate: [String] = [
+    "oauth_access_token_zai",
+    "oauth_access_token_bigmodel",
+    "oauth_zcode_jwt",
+    "direct_api_key_zaiCodingPlan",
+    "direct_api_key_bigmodelCodingPlan",
+    "direct_api_key_anthropic",
+    "direct_api_key_openAICompatible",
+  ]
+
+  private let lock = NSLock()
+  private let backend: any KeychainVaultBackend
+  private var cachedVault: NativeCredentialVault?
+  private var cachedStatus: OSStatus = errSecSuccess
+  private var hasAttemptedLoad = false
+
+  public init(backend: any KeychainVaultBackend = SystemKeychainVaultBackend()) {
+    self.backend = backend
+  }
+
+  /// Loads the single Keychain vault at most once per process (caches both success and ACL denial).
+  public func loadVault() -> (vault: NativeCredentialVault, status: OSStatus) {
+    lock.lock()
+    if hasAttemptedLoad {
+      let result = (cachedVault ?? NativeCredentialVault(), cachedStatus)
+      lock.unlock()
+      return result
+    }
+    lock.unlock()
+
+    // Perform Keychain I/O outside the lock so UI threads never deadlock if macOS shows an auth dialog.
+    let loaded = fetchOrMigrateVault()
+
+    lock.lock()
+    if !hasAttemptedLoad {
+      cachedVault = loaded.vault
+      cachedStatus = loaded.status
+      hasAttemptedLoad = true
+    }
+    let finalResult = (cachedVault ?? NativeCredentialVault(), cachedStatus)
+    lock.unlock()
+    return finalResult
+  }
+
+  public func loadWithStatus(account: String) -> (value: String?, status: OSStatus) {
+    let (vault, status) = loadVault()
+    if let value = vault[account] {
+      return (value, errSecSuccess)
+    }
+    if status != errSecSuccess && status != errSecItemNotFound {
+      return (nil, status)
+    }
+    return (nil, errSecItemNotFound)
+  }
+
+  public func updateVault(_ mutate: (inout NativeCredentialVault) -> Void) -> Bool {
+    let current = loadVault().vault
+    var next = current
+    mutate(&next)
+    guard let data = try? JSONEncoder().encode(next) else { return false }
+    let ok = backend.writeRaw(
+      service: Self.service,
+      account: Self.vaultAccount,
+      label: Self.vaultLabel,
+      data: data
+    )
+    if ok {
+      lock.lock()
+      cachedVault = next
+      cachedStatus = errSecSuccess
+      hasAttemptedLoad = true
+      lock.unlock()
+    }
+    return ok
+  }
+
+  /// Explicitly clears the session cache (e.g. when the user clicks Probe / Sign In after unlocking Keychain).
+  public func resetCache() {
+    lock.lock()
+    cachedVault = nil
+    cachedStatus = errSecSuccess
+    hasAttemptedLoad = false
+    lock.unlock()
+  }
+
+  private func fetchOrMigrateVault() -> (vault: NativeCredentialVault, status: OSStatus) {
+    let raw = backend.readRaw(service: Self.service, account: Self.vaultAccount)
+    if raw.status == errSecSuccess, let data = raw.data,
+      let decoded = try? JSONDecoder().decode(NativeCredentialVault.self, from: data)
+    {
+      return (decoded, errSecSuccess)
+    }
+    if raw.status != errSecItemNotFound {
+      // ACL denied / user canceled / Keychain locked — cache denial so background views stop prompting.
+      return (NativeCredentialVault(), raw.status)
+    }
+
+    // One-time silent discovery (`kSecReturnAttributes` never prompts!) of any legacy per-key items.
+    var migrated = NativeCredentialVault()
+    var migratedAccounts: [String] = []
+    for legacy in Self.legacyAccountsToMigrate {
+      guard backend.itemExistsNoPrompt(service: Self.service, account: legacy) else { continue }
+      let item = backend.readRaw(service: Self.service, account: legacy)
+      if item.status == errSecSuccess, let data = item.data,
+        let str = String(data: data, encoding: .utf8), !str.isEmpty
+      {
+        migrated[legacy] = str
+        migratedAccounts.append(legacy)
+      } else if item.status != errSecItemNotFound {
+        // User denied migration prompt — stop immediately and cache denial to prevent a cascade of prompts.
+        return (migrated, item.status)
+      }
+    }
+
+    if !migratedAccounts.isEmpty, let encoded = try? JSONEncoder().encode(migrated) {
+      if backend.writeRaw(
+        service: Self.service,
+        account: Self.vaultAccount,
+        label: Self.vaultLabel,
+        data: encoded
+      ) {
+        for legacy in migratedAccounts {
+          backend.deleteRaw(service: Self.service, account: legacy)
+        }
+      }
+      return (migrated, errSecSuccess)
+    }
+
+    return (NativeCredentialVault(), errSecItemNotFound)
+  }
+}
+
+/// Native macOS Keychain storage facade backed by the single-item process-cached `vault_v1` store.
+public enum KeychainSecretStore {
+  public static let shared = CachedKeychainVaultStore()
+
+  public static func save(secret: String, account: String) -> Bool {
+    shared.updateVault { vault in
+      vault[account] = secret
+    }
+  }
+
+  public static func updateBatch(_ mutate: (inout NativeCredentialVault) -> Void) -> Bool {
+    shared.updateVault(mutate)
+  }
+
+  public static func loadWithStatus(account: String) -> (value: String?, status: OSStatus) {
+    shared.loadWithStatus(account: account)
+  }
+
+  public static func load(account: String) -> String? {
+    shared.loadWithStatus(account: account).value
+  }
+
+  public static func delete(account: String) {
+    _ = shared.updateVault { vault in
+      vault[account] = nil
+    }
+  }
+
+  public static func resetCache() {
+    shared.resetCache()
   }
 }

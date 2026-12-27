@@ -249,6 +249,7 @@ public struct ImportedZCodeCredentials: Sendable, Equatable {
   public var zaiAccessToken: String?
   public var bigmodelAccount: ZCodeOAuthAccount?
   public var bigmodelAccessToken: String?
+  public var zcodeJwtToken: String?
   public var apiKeysByProvider: [DirectProviderKind: String]
   public var decryptedCount: Int
   public var failedCount: Int
@@ -259,6 +260,7 @@ public struct ImportedZCodeCredentials: Sendable, Equatable {
     zaiAccessToken: String? = nil,
     bigmodelAccount: ZCodeOAuthAccount? = nil,
     bigmodelAccessToken: String? = nil,
+    zcodeJwtToken: String? = nil,
     apiKeysByProvider: [DirectProviderKind: String] = [:],
     decryptedCount: Int = 0,
     failedCount: Int = 0
@@ -268,6 +270,7 @@ public struct ImportedZCodeCredentials: Sendable, Equatable {
     self.zaiAccessToken = zaiAccessToken
     self.bigmodelAccount = bigmodelAccount
     self.bigmodelAccessToken = bigmodelAccessToken
+    self.zcodeJwtToken = zcodeJwtToken
     self.apiKeysByProvider = apiKeysByProvider
     self.decryptedCount = decryptedCount
     self.failedCount = failedCount
@@ -335,6 +338,10 @@ public enum ZCodeSharedCredentialImporter {
       result.bigmodelAccessToken = bmToken
       let bmInfo = decrypted["oauth:bigmodel:user_info"] ?? decrypted["oauth:zai_cn:user_info"]
       result.bigmodelAccount = parseUserInfo(bmInfo, provider: .bigmodel)
+    }
+
+    if let jwt = decrypted["zcodejwttoken"]?.trimmingCharacters(in: .whitespacesAndNewlines), !jwt.isEmpty {
+      result.zcodeJwtToken = jwt
     }
 
     // Best-effort scan for manually stored API keys across ZCode's provider key conventions.
@@ -845,25 +852,79 @@ public actor CodingPlanPATResolver {
 // MARK: - Native Keychain Auth Store (Single Owner for ZCode Native Auth)
 
 public enum ZCodeNativeAuthStore {
-  public static func saveOAuthSession(account: ZCodeOAuthAccount, accessToken: String) -> Bool {
-    let tokenSaved = KeychainSecretStore.save(
-      secret: accessToken,
-      account: "oauth_access_token_\(account.provider.rawValue)"
-    )
-    if let data = try? JSONEncoder().encode(account), let str = String(data: data, encoding: .utf8) {
-      _ = KeychainSecretStore.save(secret: str, account: "oauth_account_\(account.provider.rawValue)")
+  private static func profileDefaults() -> UserDefaults {
+    if Bundle.main.bundleIdentifier == "com.dparksports.zcode.mac" {
+      return .standard
     }
-    return tokenSaved
+    return UserDefaults(suiteName: "com.dparksports.zcode.mac") ?? .standard
   }
 
-  public static func loadOAuthAccount(provider: ZCodeOAuthProvider) -> ZCodeOAuthAccount? {
-    guard let raw = KeychainSecretStore.load(account: "oauth_account_\(provider.rawValue)"),
-      let data = raw.data(using: .utf8),
-      let account = try? JSONDecoder().decode(ZCodeOAuthAccount.self, from: data)
-    else {
-      return nil
+  private static func profileDefaultsKey(_ provider: ZCodeOAuthProvider) -> String {
+    "zcode.mac.oauth_profile_\(provider.rawValue)"
+  }
+
+  /// Persists OAuth token + optional ZCode JWT in ONE single Keychain vault write,
+  /// and keeps non-secret account metadata (`name`/`email`/`userID`) in `UserDefaults`.
+  public static func saveOAuthSession(
+    account: ZCodeOAuthAccount,
+    accessToken: String,
+    jwtToken: String? = nil
+  ) -> Bool {
+    if let data = try? JSONEncoder().encode(account) {
+      profileDefaults().set(data, forKey: profileDefaultsKey(account.provider))
     }
-    return account
+    return KeychainSecretStore.updateBatch { vault in
+      vault["oauth_access_token_\(account.provider.rawValue)"] = accessToken
+      if let jwtToken = jwtToken?.trimmingCharacters(in: .whitespacesAndNewlines), !jwtToken.isEmpty {
+        vault["oauth_zcode_jwt"] = jwtToken
+      }
+    }
+  }
+
+  /// Saves all imported OAuth tokens, JWT, and API keys in ONE atomic Keychain write.
+  public static func saveImportedCredentials(_ imported: ImportedZCodeCredentials) -> Bool {
+    if let acct = imported.zaiAccount, let data = try? JSONEncoder().encode(acct) {
+      profileDefaults().set(data, forKey: profileDefaultsKey(.zai))
+    }
+    if let acct = imported.bigmodelAccount, let data = try? JSONEncoder().encode(acct) {
+      profileDefaults().set(data, forKey: profileDefaultsKey(.bigmodel))
+    }
+    return KeychainSecretStore.updateBatch { vault in
+      if let zaiToken = imported.zaiAccessToken {
+        vault["oauth_access_token_zai"] = zaiToken
+      }
+      if let bmToken = imported.bigmodelAccessToken {
+        vault["oauth_access_token_bigmodel"] = bmToken
+      }
+      if let jwt = imported.zcodeJwtToken {
+        vault["oauth_zcode_jwt"] = jwt
+      }
+      for (provider, key) in imported.apiKeysByProvider {
+        vault["direct_api_key_\(provider.rawValue)"] = key
+      }
+    }
+  }
+
+  public static func saveZCodeJWT(_ jwt: String) -> Bool {
+    KeychainSecretStore.save(secret: jwt, account: "oauth_zcode_jwt")
+  }
+
+  public static func loadZCodeJWT() -> String? {
+    KeychainSecretStore.load(account: "oauth_zcode_jwt")
+  }
+
+  public static func deleteZCodeJWT() {
+    KeychainSecretStore.delete(account: "oauth_zcode_jwt")
+  }
+
+  /// Reads non-secret OAuth profile info from `UserDefaults` — never touches macOS Keychain.
+  public static func loadOAuthAccount(provider: ZCodeOAuthProvider) -> ZCodeOAuthAccount? {
+    if let data = profileDefaults().data(forKey: profileDefaultsKey(provider)),
+      let account = try? JSONDecoder().decode(ZCodeOAuthAccount.self, from: data)
+    {
+      return account
+    }
+    return nil
   }
 
   public static func loadOAuthAccessToken(provider: ZCodeOAuthProvider) -> String? {
@@ -871,8 +932,10 @@ public enum ZCodeNativeAuthStore {
   }
 
   public static func deleteOAuthSession(provider: ZCodeOAuthProvider) {
-    KeychainSecretStore.delete(account: "oauth_access_token_\(provider.rawValue)")
-    KeychainSecretStore.delete(account: "oauth_account_\(provider.rawValue)")
+    profileDefaults().removeObject(forKey: profileDefaultsKey(provider))
+    _ = KeychainSecretStore.updateBatch { vault in
+      vault["oauth_access_token_\(provider.rawValue)"] = nil
+    }
   }
 
   public static func resolveEnvAPIKey(
@@ -888,69 +951,250 @@ public enum ZCodeNativeAuthStore {
   }
 }
 
-// MARK: - Coding Plan Usage Remaining Quota Client
+// MARK: - Coding Plan Usage Remaining Quota Client (5h, Weekly, Team, & ZCode MCP)
 
 public enum CodingPlanQuotaError: Error, LocalizedError, Equatable {
   case unsupportedProvider
-  case httpStatus(Int)
-  case invalidResponse
+  case httpStatus(Int, String)
+  case apiError(code: Int, message: String)
+  case invalidResponse(String)
 
   public var errorDescription: String? {
     switch self {
     case .unsupportedProvider:
       return "Usage Remaining is available for Z.AI and BigModel Coding Plan accounts."
-    case .httpStatus(let code):
-      return "Quota check failed (HTTP \(code))."
-    case .invalidResponse:
-      return "Unexpected response from Coding Plan quota endpoint."
+    case .httpStatus(let code, let detail):
+      return detail.isEmpty ? "Quota check failed (HTTP \(code))." : "Quota check failed (HTTP \(code)): \(detail)"
+    case .apiError(let code, let message):
+      return "Coding Plan quota (\(code)): \(message)"
+    case .invalidResponse(let detail):
+      return "Unexpected quota response: \(detail)"
     }
   }
 }
 
-/// Pure Swift client for `GET {origin}/api/monitor/usage/quota/limit`
-/// (bare `Authorization: <PAT or API Key>`, no `Bearer` prefix).
+public struct CustomerProjectSummary: Sendable, Equatable {
+  public let organizationID: String
+  public let organizationName: String?
+  public let projectID: String
+  public let projectName: String?
+  public let isTeam: Bool
+
+  public init(
+    organizationID: String,
+    organizationName: String?,
+    projectID: String,
+    projectName: String?,
+    isTeam: Bool
+  ) {
+    self.organizationID = organizationID
+    self.organizationName = organizationName
+    self.projectID = projectID
+    self.projectName = projectName
+    self.isTeam = isTeam
+  }
+}
+
+/// Pure Swift client matching ZCode's `bigmodelUsageQuotaProvider.ts` and `zcodeMcpQuotaProvider.ts`:
+/// - `GET {origin}/api/monitor/usage/quota/limit` (bare `Authorization: <PAT or API Key>`, no `Bearer` prefix;
+///   supports both `TOKENS_LIMIT` and `CREDIT_LIMIT`, plus Team Plan `?type=2` + org/project headers)
+/// - `GET https://zcode.z.ai/api/v1/mcp/usage` (`Authorization: Bearer <zcodeJwt>`,
+///   `X-Bigmodel-Authorization: Bearer <loginToken>`, `Bigmodel-Target-Type: PERSONAL|TEAM`)
 public enum CodingPlanQuotaClient {
+  public static let zcodeMcpUsageURL = "https://zcode.z.ai/api/v1/mcp/usage"
+
   public static func fetchQuota(
     provider: ZCodeOAuthProvider,
     apiKey: String,
+    teamContext: (organizationID: String, projectID: String)? = nil,
     session: URLSession = .shared
   ) async throws -> CodingPlanQuotaSnapshot {
     let cleaned = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
       .replacingOccurrences(of: "^Bearer\\s+", with: "", options: [.regularExpression, .caseInsensitive])
-    guard let url = URL(string: "\(provider.apiOrigin)/api/monitor/usage/quota/limit") else {
-      throw CodingPlanQuotaError.invalidResponse
+    let host = provider == .bigmodel ? "https://bigmodel.cn" : provider.apiOrigin
+    let suffix = teamContext != nil ? "?type=2" : ""
+    guard let url = URL(string: "\(host)/api/monitor/usage/quota/limit\(suffix)") else {
+      throw CodingPlanQuotaError.invalidResponse("invalid quota URL")
     }
 
     var request = URLRequest(url: url)
     request.httpMethod = "GET"
     request.timeoutInterval = 15
-    // ZCode quota API expects the bare Coding Plan API key / PAT with NO "Bearer " prefix.
+    // ZCode monitor API expects the bare Coding Plan PAT or API Key with NO "Bearer " prefix.
     request.setValue(cleaned, forHTTPHeaderField: "Authorization")
     request.setValue("application/json", forHTTPHeaderField: "Accept")
+    if let team = teamContext {
+      request.setValue(team.organizationID, forHTTPHeaderField: "bigmodel-organization")
+      request.setValue(team.projectID, forHTTPHeaderField: "bigmodel-project")
+    }
 
     let (body, response) = try await session.data(for: request)
     guard let http = response as? HTTPURLResponse else {
-      throw CodingPlanQuotaError.invalidResponse
+      throw CodingPlanQuotaError.invalidResponse("non-HTTP response")
     }
     guard (200...299).contains(http.statusCode) else {
-      throw CodingPlanQuotaError.httpStatus(http.statusCode)
+      let msg = extractEnvelopeMessage(body)
+      throw CodingPlanQuotaError.httpStatus(http.statusCode, msg)
     }
-    return try parseQuotaResponse(body)
+    return try parseQuotaResponse(body, scopeLabel: teamContext == nil ? "Personal" : "Team")
+  }
+
+  /// Fetches daily ZCode Official Server MCP quota from `GET https://zcode.z.ai/api/v1/mcp/usage`.
+  public static func fetchMcpUsage(
+    zcodeJwt: String,
+    codingPlanLoginToken: String,
+    teamContext: (organizationID: String, projectID: String)? = nil,
+    session: URLSession = .shared
+  ) async -> CodingPlanQuotaBucket? {
+    let cleanJwt = zcodeJwt.trimmingCharacters(in: .whitespacesAndNewlines)
+      .replacingOccurrences(of: "^Bearer\\s+", with: "", options: [.regularExpression, .caseInsensitive])
+    let cleanLogin = codingPlanLoginToken.trimmingCharacters(in: .whitespacesAndNewlines)
+      .replacingOccurrences(of: "^Bearer\\s+", with: "", options: [.regularExpression, .caseInsensitive])
+    guard !cleanJwt.isEmpty, !cleanLogin.isEmpty, let url = URL(string: zcodeMcpUsageURL) else {
+      return nil
+    }
+
+    var request = URLRequest(url: url)
+    request.httpMethod = "GET"
+    request.timeoutInterval = 15
+    request.setValue("Bearer \(cleanJwt)", forHTTPHeaderField: "Authorization")
+    request.setValue("Bearer \(cleanLogin)", forHTTPHeaderField: "X-Bigmodel-Authorization")
+    request.setValue(teamContext == nil ? "PERSONAL" : "TEAM", forHTTPHeaderField: "Bigmodel-Target-Type")
+    if let team = teamContext {
+      request.setValue(team.organizationID, forHTTPHeaderField: "Bigmodel-Organization")
+      request.setValue(team.projectID, forHTTPHeaderField: "Bigmodel-Project")
+    }
+
+    guard let (body, response) = try? await session.data(for: request),
+      let http = response as? HTTPURLResponse,
+      (200...299).contains(http.statusCode)
+    else {
+      return nil
+    }
+    return parseMcpUsageResponse(body)
+  }
+
+  /// Parses `GET /api/v1/mcp/usage` response into the `ZCode MCP` remaining bucket.
+  public static func parseMcpUsageResponse(_ data: Data) -> CodingPlanQuotaBucket? {
+    guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return nil
+    }
+    if let code = (root["code"] as? NSNumber)?.intValue, code != 0 && code != 200 {
+      return nil
+    }
+    guard let payload = root["data"] as? [String: Any],
+      let total = payload["total_usage"] as? [String: Any],
+      let limit = (total["limit"] as? NSNumber)?.doubleValue,
+      limit > 0,
+      let remaining = (total["remaining"] as? NSNumber)?.doubleValue
+    else {
+      return nil
+    }
+
+    let clampedRemaining = min(max(0, remaining), limit)
+    let remainingPct = max(0, min(100, (clampedRemaining / limit) * 100.0))
+    var resetDate: Date?
+    if let rawReset = (payload["next_refresh_at"] as? NSNumber)?.doubleValue, rawReset > 0 {
+      let sec = rawReset > 10_000_000_000 ? rawReset / 1000.0 : rawReset
+      resetDate = Date(timeIntervalSince1970: sec)
+    }
+
+    return CodingPlanQuotaBucket(
+      id: "mcp",
+      title: "ZCode MCP",
+      remainingPercentage: remainingPct,
+      nextResetTime: resetDate
+    )
+  }
+
+  /// Fetches non-sensitive organization/project metadata via `getCustomerInfo` for login diagnostics & Team Plan fallback.
+  public static func fetchCustomerProjects(
+    provider: ZCodeOAuthProvider,
+    loginToken: String,
+    session: URLSession = .shared
+  ) async -> [CustomerProjectSummary] {
+    let clean = loginToken.trimmingCharacters(in: .whitespacesAndNewlines)
+      .replacingOccurrences(of: "^Bearer\\s+", with: "", options: [.regularExpression, .caseInsensitive])
+    guard !clean.isEmpty, let url = URL(string: "\(provider.apiOrigin)/api/biz/customer/getCustomerInfo") else {
+      return []
+    }
+    var req = URLRequest(url: url)
+    req.httpMethod = "GET"
+    req.timeoutInterval = 15
+    req.setValue(clean, forHTTPHeaderField: "Authorization")
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+    guard let (body, resp) = try? await session.data(for: req),
+      let http = resp as? HTTPURLResponse,
+      (200...299).contains(http.statusCode),
+      let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+      let data = root["data"] as? [String: Any],
+      let orgs = data["organizations"] as? [[String: Any]]
+    else {
+      return []
+    }
+
+    var results: [CustomerProjectSummary] = []
+    for org in orgs {
+      guard let orgID = org["organizationId"] as? String, !orgID.isEmpty else { continue }
+      let orgName = org["organizationName"] as? String
+      for proj in (org["projects"] as? [[String: Any]]) ?? [] {
+        guard let projID = proj["projectId"] as? String, !projID.isEmpty else { continue }
+        let projName = proj["projectName"] as? String
+        let rawType = proj["projectType"]
+        let isTeam = "\(rawType ?? "")".trimmingCharacters(in: .whitespacesAndNewlines) == "2"
+        results.append(
+          CustomerProjectSummary(
+            organizationID: orgID,
+            organizationName: orgName,
+            projectID: projID,
+            projectName: projName,
+            isTeam: isTeam
+          )
+        )
+      }
+    }
+    return results
   }
 
   /// Parses Z.AI / BigModel Coding Plan quota response JSON into the 3 UI buckets.
-  public static func parseQuotaResponse(_ data: Data, now: Date = Date()) throws -> CodingPlanQuotaSnapshot {
+  /// Supports both `TOKENS_LIMIT` and `CREDIT_LIMIT`, validates envelope `code`/`success`/`msg`,
+  /// and produces a non-sensitive diagnostic summary (never contains tokens).
+  public static func parseQuotaResponse(
+    _ data: Data,
+    scopeLabel: String = "Personal",
+    now: Date = Date()
+  ) throws -> CodingPlanQuotaSnapshot {
     guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-      throw CodingPlanQuotaError.invalidResponse
+      throw CodingPlanQuotaError.invalidResponse("response body is not JSON")
     }
+
+    let envelopeCode = (root["code"] as? NSNumber)?.intValue
+    let envelopeSuccess = root["success"] as? Bool
+    let envelopeMsg = ((root["msg"] as? String) ?? (root["message"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+
+    if envelopeSuccess == false || (envelopeCode != nil && envelopeCode != 0 && envelopeCode != 200) {
+      throw CodingPlanQuotaError.apiError(
+        code: envelopeCode ?? -1,
+        message: envelopeMsg.isEmpty ? "Quota unavailable for this account." : envelopeMsg
+      )
+    }
+
     let container = (root["data"] as? [String: Any]) ?? root
     guard let limits = container["limits"] as? [[String: Any]] else {
-      throw CodingPlanQuotaError.invalidResponse
+      throw CodingPlanQuotaError.invalidResponse(
+        envelopeMsg.isEmpty ? "missing data.limits array" : envelopeMsg
+      )
     }
+
+    let level = (container["level"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let normalizedLevel = (level?.isEmpty == false) ? level : nil
 
     var fiveHours: CodingPlanQuotaBucket?
     var weekly: CodingPlanQuotaBucket?
     var mcp: CodingPlanQuotaBucket?
+    var rawSummaryParts: [String] = []
 
     for item in limits {
       let type = (item["type"] as? String) ?? ""
@@ -959,20 +1203,23 @@ public enum CodingPlanQuotaClient {
       let usedPct = (item["percentage"] as? NSNumber)?.doubleValue ?? 0
       let remainingPct = max(0, min(100, 100.0 - usedPct))
 
+      rawSummaryParts.append("\(type)(u\(unit.map(String.init) ?? "?")/n\(number.map(String.init) ?? "?"))=\(Int(usedPct.rounded()))%used")
+
       var resetDate: Date?
       if let rawReset = (item["nextResetTime"] as? NSNumber)?.doubleValue, rawReset > 0 {
         let sec = rawReset > 10_000_000_000 ? rawReset / 1000.0 : rawReset
         resetDate = Date(timeIntervalSince1970: sec)
       }
 
-      if type == "TOKENS_LIMIT" && unit == 3 && number == 5 {
+      let isTokenLimit = (type == "TOKENS_LIMIT" || type == "CREDIT_LIMIT")
+      if isTokenLimit && unit == 3 && number == 5 {
         fiveHours = CodingPlanQuotaBucket(
           id: "fiveHours",
           title: "5 hours",
           remainingPercentage: remainingPct,
           nextResetTime: resetDate
         )
-      } else if type == "TOKENS_LIMIT" && unit == 6 {
+      } else if isTokenLimit && unit == 6 {
         weekly = CodingPlanQuotaBucket(
           id: "weekly",
           title: "Weekly",
@@ -989,11 +1236,244 @@ public enum CodingPlanQuotaClient {
       }
     }
 
+    let diag = "scope=\(scopeLabel) level=\(normalizedLevel ?? "none") limits=[\(rawSummaryParts.joined(separator: ", "))]"
     return CodingPlanQuotaSnapshot(
+      planLevel: normalizedLevel,
+      scopeLabel: scopeLabel,
       fiveHours: fiveHours,
       weekly: weekly,
       mcp: mcp,
+      diagnosticSummary: diag,
       fetchedAt: now
+    )
+  }
+
+  /// End-to-end quota fetch matching Electron's behavior:
+  /// 1. Queries Personal `/api/monitor/usage/quota/limit` (and falls back to Team `?type=2` if Personal fails/empty).
+  /// 2. Queries `GET https://zcode.z.ai/api/v1/mcp/usage` in parallel when `zcodeJwt` + `loginToken` are available.
+  public static func fetchCompleteQuota(
+    provider: ZCodeOAuthProvider,
+    codingPlanAPIKey: String,
+    loginToken: String? = nil,
+    zcodeJwt: String? = nil,
+    session: URLSession = .shared
+  ) async throws -> CodingPlanQuotaSnapshot {
+    var baseSnapshot: CodingPlanQuotaSnapshot?
+    var personalError: Error?
+    var activeTeamContext: (organizationID: String, projectID: String)?
+
+    do {
+      baseSnapshot = try await fetchQuota(provider: provider, apiKey: codingPlanAPIKey, teamContext: nil, session: session)
+    } catch {
+      personalError = error
+    }
+
+    // If Personal quota had no buckets (or returned no-plan) and we have an OAuth loginToken, probe Team projects.
+    if (baseSnapshot == nil || baseSnapshot?.hasAnyBucket == false), let loginToken, !loginToken.isEmpty {
+      let customerProjects = await fetchCustomerProjects(provider: provider, loginToken: loginToken, session: session)
+      for proj in customerProjects where proj.isTeam {
+        let team = (organizationID: proj.organizationID, projectID: proj.projectID)
+        if let teamSnap = try? await fetchQuota(provider: provider, apiKey: codingPlanAPIKey, teamContext: team, session: session),
+          teamSnap.hasAnyBucket
+        {
+          baseSnapshot = teamSnap
+          activeTeamContext = team
+          personalError = nil
+          break
+        }
+      }
+    }
+
+    // Query official ZCode MCP daily quota when JWT + login token are present.
+    var officialMcpBucket: CodingPlanQuotaBucket?
+    if let zcodeJwt, !zcodeJwt.isEmpty, let loginToken, !loginToken.isEmpty {
+      officialMcpBucket = await fetchMcpUsage(
+        zcodeJwt: zcodeJwt,
+        codingPlanLoginToken: loginToken,
+        teamContext: activeTeamContext,
+        session: session
+      )
+    }
+
+    if let snap = baseSnapshot {
+      let mergedMcp = officialMcpBucket ?? snap.mcp
+      return CodingPlanQuotaSnapshot(
+        planLevel: snap.planLevel,
+        scopeLabel: snap.scopeLabel,
+        fiveHours: snap.fiveHours,
+        weekly: snap.weekly,
+        mcp: mergedMcp,
+        diagnosticSummary: snap.diagnosticSummary,
+        fetchedAt: snap.fetchedAt
+      )
+    }
+
+    if let officialMcpBucket {
+      return CodingPlanQuotaSnapshot(
+        planLevel: nil,
+        scopeLabel: activeTeamContext == nil ? "Personal" : "Team",
+        fiveHours: nil,
+        weekly: nil,
+        mcp: officialMcpBucket,
+        diagnosticSummary: "mcp-only (\(personalError?.localizedDescription ?? "quota unavailable"))"
+      )
+    }
+
+    throw personalError ?? CodingPlanQuotaError.invalidResponse("no quota returned")
+  }
+
+  private static func extractEnvelopeMessage(_ data: Data) -> String {
+    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "" }
+    return ((obj["msg"] as? String) ?? (obj["message"] as? String) ?? (obj["error"] as? String) ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+}
+
+// MARK: - Non-Sensitive Login & Quota Read-Only Probe
+
+public struct LoginProbeReport: Sendable, Equatable {
+  public let provider: DirectProviderKind
+  public let authSource: String
+  public let accountLabel: String?
+  public let hasZCodeJWT: Bool
+  public let projects: [CustomerProjectSummary]
+  public let quota: CodingPlanQuotaSnapshot?
+  public let errorSummary: String?
+
+  public var formattedSummary: String {
+    var lines: [String] = []
+    lines.append("Provider: \(provider.displayName) · Auth: \(authSource)")
+    if let accountLabel {
+      lines.append("Account: \(accountLabel) · ZCode JWT: \(hasZCodeJWT ? "present" : "missing")")
+    }
+    if !projects.isEmpty {
+      let desc = projects.map { "\($0.organizationName ?? $0.organizationID)/\($0.projectName ?? $0.projectID)\($0.isTeam ? " [team]" : "")" }
+      lines.append("Projects: \(desc.joined(separator: ", "))")
+    }
+    if let q = quota {
+      var parts: [String] = []
+      if let lvl = q.planLevel { parts.append("plan=\(lvl)") }
+      if let five = q.fiveHours { parts.append("5h=\(Int(five.remainingPercentage.rounded()))%") }
+      if let wk = q.weekly { parts.append("weekly=\(Int(wk.remainingPercentage.rounded()))%") }
+      if let mcp = q.mcp { parts.append("mcp=\(Int(mcp.remainingPercentage.rounded()))%") }
+      lines.append("Quota: " + (parts.isEmpty ? "empty (\(q.diagnosticSummary ?? "no limits"))" : parts.joined(separator: " · ")))
+    } else if let err = errorSummary {
+      lines.append("Quota error: \(err)")
+    }
+    return lines.joined(separator: "\n")
+  }
+}
+
+public enum ZCodeLoginProber {
+  /// Runs a strictly read-only probe of current login state, customer projects, and Coding Plan quota.
+  /// Never logs or returns raw tokens, API keys, or JWTs.
+  public static func runReadOnlyProbe(
+    provider: DirectProviderKind,
+    manualAPIKey: String? = nil,
+    patResolver: CodingPlanPATResolver = CodingPlanPATResolver(),
+    session: URLSession = .shared
+  ) async -> LoginProbeReport {
+    let cleanManual = (manualAPIKey ?? KeychainSecretStore.load(account: "direct_api_key_\(provider.rawValue)") ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let zcodeJwt = ZCodeNativeAuthStore.loadZCodeJWT()
+
+    guard let oauth = provider.oauthProvider else {
+      let envKey = ZCodeNativeAuthStore.resolveEnvAPIKey(for: provider)
+      let source = !cleanManual.isEmpty ? "Keychain API key" : (envKey != nil ? "Environment API key" : "Not configured")
+      return LoginProbeReport(
+        provider: provider,
+        authSource: source,
+        accountLabel: nil,
+        hasZCodeJWT: zcodeJwt != nil,
+        projects: [],
+        quota: nil,
+        errorSummary: CodingPlanQuotaError.unsupportedProvider.localizedDescription
+      )
+    }
+
+    let account = ZCodeNativeAuthStore.loadOAuthAccount(provider: oauth)
+    let tokenLookup = KeychainSecretStore.loadWithStatus(account: "oauth_access_token_\(oauth.rawValue)")
+    let loginToken = tokenLookup.value
+    let envKey = ZCodeNativeAuthStore.resolveEnvAPIKey(for: provider)
+
+    let authSource: String
+    var resolvedAPIKey: String?
+    var probeError: String?
+
+    if !cleanManual.isEmpty {
+      authSource = "Keychain API key"
+      resolvedAPIKey = cleanManual
+    } else if let loginToken, !loginToken.isEmpty {
+      authSource = "OAuth Coding Plan PAT"
+      do {
+        resolvedAPIKey = try await patResolver.resolvePAT(provider: oauth, loginToken: loginToken, forceRefresh: false)
+      } catch {
+        probeError = error.localizedDescription
+      }
+    } else if let envKey {
+      authSource = "Environment API key"
+      resolvedAPIKey = envKey
+    } else if tokenLookup.status != errSecItemNotFound && tokenLookup.status != errSecSuccess {
+      authSource = "Keychain ACL blocked (OSStatus \(tokenLookup.status))"
+      probeError = "Saved \(oauth.displayName) Keychain item exists, but macOS denied access (OSStatus \(tokenLookup.status)) — usually after an ad-hoc rebuild changed the binary signature. Click Sign In again in Settings."
+    } else {
+      authSource = "Not signed in"
+      probeError = "No Coding Plan credentials saved."
+    }
+
+    let projects: [CustomerProjectSummary]
+    if let loginToken, !loginToken.isEmpty {
+      projects = await CodingPlanQuotaClient.fetchCustomerProjects(
+        provider: oauth,
+        loginToken: loginToken,
+        session: session
+      )
+    } else {
+      projects = []
+    }
+
+    var quota: CodingPlanQuotaSnapshot?
+    if let key = resolvedAPIKey {
+      do {
+        quota = try await CodingPlanQuotaClient.fetchCompleteQuota(
+          provider: oauth,
+          codingPlanAPIKey: key,
+          loginToken: loginToken,
+          zcodeJwt: zcodeJwt,
+          session: session
+        )
+      } catch CodingPlanQuotaError.httpStatus(let code, _) where (code == 401 || code == 403) && loginToken != nil && cleanManual.isEmpty {
+        // Retry once with a freshly minted PAT
+        if let loginToken,
+          let refreshed = try? await patResolver.resolvePAT(provider: oauth, loginToken: loginToken, forceRefresh: true)
+        {
+          do {
+            quota = try await CodingPlanQuotaClient.fetchCompleteQuota(
+              provider: oauth,
+              codingPlanAPIKey: refreshed,
+              loginToken: loginToken,
+              zcodeJwt: zcodeJwt,
+              session: session
+            )
+          } catch {
+            probeError = error.localizedDescription
+          }
+        } else {
+          probeError = "Quota check failed (HTTP \(code))."
+        }
+      } catch {
+        probeError = error.localizedDescription
+      }
+    }
+
+    return LoginProbeReport(
+      provider: provider,
+      authSource: authSource,
+      accountLabel: account?.displayLabel,
+      hasZCodeJWT: zcodeJwt != nil,
+      projects: projects,
+      quota: quota,
+      errorSummary: probeError
     )
   }
 }

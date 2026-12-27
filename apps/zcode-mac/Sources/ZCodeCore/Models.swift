@@ -194,21 +194,34 @@ public struct CodingPlanQuotaBucket: Sendable, Equatable, Identifiable {
 }
 
 public struct CodingPlanQuotaSnapshot: Sendable, Equatable {
+  public let planLevel: String?
+  public let scopeLabel: String?
   public let fiveHours: CodingPlanQuotaBucket?
   public let weekly: CodingPlanQuotaBucket?
   public let mcp: CodingPlanQuotaBucket?
+  public let diagnosticSummary: String?
   public let fetchedAt: Date
 
   public init(
+    planLevel: String? = nil,
+    scopeLabel: String? = nil,
     fiveHours: CodingPlanQuotaBucket? = nil,
     weekly: CodingPlanQuotaBucket? = nil,
     mcp: CodingPlanQuotaBucket? = nil,
+    diagnosticSummary: String? = nil,
     fetchedAt: Date = Date()
   ) {
+    self.planLevel = planLevel
+    self.scopeLabel = scopeLabel
     self.fiveHours = fiveHours
     self.weekly = weekly
     self.mcp = mcp
+    self.diagnosticSummary = diagnosticSummary
     self.fetchedAt = fetchedAt
+  }
+
+  public var hasAnyBucket: Bool {
+    fiveHours != nil || weekly != nil || mcp != nil
   }
 
   public var minimumRemainingRatio: Double {

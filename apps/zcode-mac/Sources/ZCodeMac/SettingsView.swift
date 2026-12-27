@@ -37,7 +37,20 @@ struct SettingsView: View {
             Label("Import Existing ~/.zcode Credentials (Read-Only)", systemImage: "square.and.arrow.down")
           }
           .controlSize(.small)
+          Button {
+            viewModel.refreshCodingPlanQuota(force: true)
+          } label: {
+            Label("Probe Account & Quota", systemImage: "stethoscope")
+          }
+          .controlSize(.small)
           Spacer()
+        }
+
+        if let probe = viewModel.lastLoginProbe {
+          Text(probe.formattedSummary)
+            .font(.system(size: 11, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
         }
 
         if let status = viewModel.authStatusMessage {
@@ -90,6 +103,9 @@ struct SettingsView: View {
           Spacer()
           Button("Save Settings") {
             viewModel.persistDirectAPISettings()
+            if viewModel.directProvider.oauthProvider != nil {
+              viewModel.refreshCodingPlanQuota(force: true)
+            }
           }
           .buttonStyle(.borderedProminent)
           .controlSize(.small)

@@ -70,15 +70,36 @@ struct ZCodeSwiftCLI {
       }
       await runPureSwiftAsk(prompt: prompt)
 
+    case "probe":
+      await runReadOnlyLoginAndQuotaProbe()
+
     default:
       printUsage()
       exit(1)
     }
   }
 
+  static func resolvedAppDefaults() -> UserDefaults {
+    if Bundle.main.bundleIdentifier == "com.dparksports.zcode.mac" {
+      return .standard
+    }
+    return UserDefaults(suiteName: "com.dparksports.zcode.mac") ?? .standard
+  }
+
+  static func runReadOnlyLoginAndQuotaProbe() async {
+    let defaults = resolvedAppDefaults()
+    let provider = defaults.string(forKey: "zcode.mac.directProvider")
+      .flatMap(DirectProviderKind.init(rawValue:)) ?? .zaiCodingPlan
+    let report = await ZCodeLoginProber.runReadOnlyProbe(provider: provider)
+    print(report.formattedSummary)
+    if let diag = report.quota?.diagnosticSummary {
+      print("Raw diagnostics: \(diag)")
+    }
+  }
+
   static func runPureSwiftAsk(prompt: String) async {
     let workspace = FileManager.default.currentDirectoryPath
-    let defaults = UserDefaults(suiteName: "com.dparksports.zcode.mac") ?? .standard
+    let defaults = resolvedAppDefaults()
     let provider = defaults.string(forKey: "zcode.mac.directProvider")
       .flatMap(DirectProviderKind.init(rawValue:)) ?? .zaiCodingPlan
     let endpoint = defaults.string(forKey: "zcode.mac.directEndpoint") ?? provider.defaultEndpoint
@@ -136,6 +157,7 @@ struct ZCodeSwiftCLI {
 
       Commands:
         ask <prompt>          Run Pure Swift agent loop (zero Node) in current workspace
+        probe                 Read-only probe of saved login state & Coding Plan quota (no secrets printed)
         outline <file>        Extract structural symbols and line ranges
         snapshot [dir]        Generate ≤1 KB 2-level workspace layout & scripts snapshot
         compact [--fail]      Compact stdin command output (ANSI/spinner strip + error hydration)

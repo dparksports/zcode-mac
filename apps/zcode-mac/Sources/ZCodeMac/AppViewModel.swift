@@ -50,6 +50,7 @@ public final class AppViewModel {
 
   // Coding Plan Usage Remaining Quota (Z.AI / BigModel)
   public var quotaSnapshot: CodingPlanQuotaSnapshot?
+  public var lastLoginProbe: LoginProbeReport?
   public var isLoadingQuota = false
   public var quotaError: String?
 
@@ -246,15 +247,15 @@ public final class AppViewModel {
     pendingAttachments.removeAll { $0.id == id }
   }
 
-  // MARK: - Coding Plan Usage Remaining Quota
+  // MARK: - Coding Plan Usage Remaining Quota & Read-Only Login Probe
 
   public func refreshCodingPlanQuota(force: Bool = false) {
-    if !force, let existing = quotaSnapshot, Date().timeIntervalSince(existing.fetchedAt) < 60 {
+    if !force, let existing = quotaSnapshot, existing.hasAnyBucket, Date().timeIntervalSince(existing.fetchedAt) < 60 {
       return
     }
-    guard let oauth = directProvider.oauthProvider else {
+    guard directProvider.oauthProvider != nil else {
       quotaSnapshot = nil
-      quotaError = "Switch to Z.AI or BigModel Coding Plan to view Usage Remaining."
+      quotaError = CodingPlanQuotaError.unsupportedProvider.localizedDescription
       return
     }
     let manualKey = directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -263,28 +264,19 @@ public final class AppViewModel {
     quotaError = nil
 
     Task {
-      do {
-        let key: String?
-        if !manualKey.isEmpty {
-          key = manualKey
-        } else if let loginToken = ZCodeNativeAuthStore.loadOAuthAccessToken(provider: oauth) {
-          key = try await patResolver.resolvePAT(provider: oauth, loginToken: loginToken, forceRefresh: false)
-        } else {
-          key = ZCodeNativeAuthStore.resolveEnvAPIKey(for: provider)
-        }
-
-        guard let resolvedKey = key, !resolvedKey.isEmpty else {
-          quotaSnapshot = nil
-          quotaError = "Sign in to \(oauth.displayName) in Settings to load Usage Remaining."
-          isLoadingQuota = false
-          return
-        }
-
-        let snapshot = try await CodingPlanQuotaClient.fetchQuota(provider: oauth, apiKey: resolvedKey)
-        quotaSnapshot = snapshot
+      let report = await ZCodeLoginProber.runReadOnlyProbe(
+        provider: provider,
+        manualAPIKey: manualKey,
+        patResolver: patResolver
+      )
+      lastLoginProbe = report
+      quotaSnapshot = report.quota
+      if let err = report.errorSummary {
+        quotaError = err
+      } else if let snap = report.quota, !snap.hasAnyBucket {
+        quotaError = "No recognized quota buckets returned (\(snap.diagnosticSummary ?? "empty limits"))."
+      } else {
         quotaError = nil
-      } catch {
-        quotaError = error.localizedDescription
       }
       isLoadingQuota = false
     }
@@ -589,7 +581,11 @@ public final class AppViewModel {
         authStatusMessage = "Waiting for browser authorization (\(provider.displayName))…"
 
         let completion = try await ZCodeOAuthClient.pollUntilReady(provider: provider, flow: flow)
-        _ = ZCodeNativeAuthStore.saveOAuthSession(account: completion.account, accessToken: completion.accessToken)
+        _ = ZCodeNativeAuthStore.saveOAuthSession(
+          account: completion.account,
+          accessToken: completion.accessToken,
+          jwtToken: completion.jwtToken
+        )
 
         switch provider {
         case .zai:
@@ -598,11 +594,12 @@ public final class AppViewModel {
           bigmodelAccount = completion.account
         }
 
-        // Automatically activate the signed-in Coding Plan provider in Pure Swift mode.
+        // Automatically activate the signed-in Coding Plan provider in Pure Swift mode and probe login/quota.
         engineMode = .nativeSwiftDirect
         switchDirectProvider(provider.correspondingProvider)
-        authStatusMessage = "Signed in to \(provider.displayName) as \(completion.account.displayLabel)."
+        authStatusMessage = "Signed in to \(provider.displayName) as \(completion.account.displayLabel). Probing Coding Plan quota…"
         authErrorMessage = nil
+        refreshCodingPlanQuota(force: true)
       } catch is CancellationError {
         authStatusMessage = "Sign-in cancelled."
       } catch {
@@ -640,18 +637,21 @@ public final class AppViewModel {
         let imported = try ZCodeSharedCredentialImporter.importReadOnly()
         await MainActor.run {
           var notes: [String] = []
-          if let zaiToken = imported.zaiAccessToken, let acct = imported.zaiAccount {
-            _ = ZCodeNativeAuthStore.saveOAuthSession(account: acct, accessToken: zaiToken)
+          if imported.hasAnyCredential || imported.zcodeJwtToken != nil {
+            _ = ZCodeNativeAuthStore.saveImportedCredentials(imported)
+          }
+          if imported.zcodeJwtToken != nil {
+            notes.append("ZCode JWT")
+          }
+          if let acct = imported.zaiAccount, imported.zaiAccessToken != nil {
             self.zaiAccount = acct
             notes.append("Z.AI OAuth (\(acct.displayLabel))")
           }
-          if let bmToken = imported.bigmodelAccessToken, let acct = imported.bigmodelAccount {
-            _ = ZCodeNativeAuthStore.saveOAuthSession(account: acct, accessToken: bmToken)
+          if let acct = imported.bigmodelAccount, imported.bigmodelAccessToken != nil {
             self.bigmodelAccount = acct
             notes.append("BigModel OAuth (\(acct.displayLabel))")
           }
-          for (provider, key) in imported.apiKeysByProvider {
-            _ = KeychainSecretStore.save(secret: key, account: "direct_api_key_\(provider.rawValue)")
+          for provider in imported.apiKeysByProvider.keys {
             notes.append("\(provider.displayName) API key")
           }
 
@@ -674,6 +674,7 @@ public final class AppViewModel {
             }
           } else {
             self.authStatusMessage = "Imported into ZCode Native Keychain: " + notes.joined(separator: ", ") + "."
+            self.refreshCodingPlanQuota(force: true)
           }
         }
       } catch {

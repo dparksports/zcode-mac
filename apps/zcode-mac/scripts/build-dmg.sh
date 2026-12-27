@@ -82,9 +82,35 @@ PLIST
 
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
-# Sign cleanly (Developer ID if MAC_SIGN_IDENTITY is set, otherwise valid ad-hoc signature)
-SIGN_IDENTITY="${MAC_SIGN_IDENTITY:--}"
+# Auto-detect a stable code-signing identity so macOS Keychain ACLs survive rebuilds:
+#   1. Explicit MAC_SIGN_IDENTITY env var
+#   2. Developer ID Application certificate
+#   3. Apple Development certificate
+#   4. Local self-signed "ZCode Native Dev" code-signing certificate
+#   5. Fallback to ad-hoc "-"
+detect_sign_identity() {
+  if [ -n "${MAC_SIGN_IDENTITY:-}" ]; then
+    printf '%s' "$MAC_SIGN_IDENTITY"
+    return
+  fi
+  local identities
+  identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  for pattern in "Developer ID Application:" "Apple Development:" "ZCode Native Dev"; do
+    local match
+    match="$(printf '%s\n' "$identities" | grep -F "$pattern" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+    if [ -n "$match" ]; then
+      printf '%s' "$match"
+      return
+    fi
+  done
+  printf '%s' "-"
+}
+
+SIGN_IDENTITY="$(detect_sign_identity)"
 echo "[zcode-mac] Signing $APP_BUNDLE (identity=$SIGN_IDENTITY)..."
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  echo "[zcode-mac] Note: Using ad-hoc signature. Create a local 'ZCode Native Dev' code-signing cert in Keychain Access (or set MAC_SIGN_IDENTITY) to avoid Keychain re-prompts across rebuilds."
+fi
 codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 codesign --verify --deep --strict "$APP_BUNDLE"
 echo "[zcode-mac] codesign --verify --deep --strict PASSED"
