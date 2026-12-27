@@ -13,7 +13,7 @@ APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 DMG_NAME="ZCode-Native-${VERSION}-mac-${ARCH}.dmg"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 STAGE_DIR="$DIST_DIR/dmg-stage"
-ICON_SRC="$REPO_ROOT/public/logo/icons/1024x1024.png"
+ICON_SRC="$PKG_DIR/Resources/AppIcon-1024.png"
 
 echo "[zcode-mac] Building release binaries (version=$VERSION arch=$ARCH)..."
 swift build --package-path "$PKG_DIR" -c release

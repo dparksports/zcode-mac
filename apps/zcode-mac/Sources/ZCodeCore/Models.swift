@@ -210,6 +210,16 @@ public enum DirectProviderKind: String, Codable, Sendable, CaseIterable, Identif
     case .openAICompatible: return ["OPENAI_API_KEY", "OPENROUTER_API_KEY"]
     }
   }
+
+  public static func contextWindow(forModel model: String) -> Int {
+    let lower = model.lowercased()
+    if lower.contains("gpt-4.1") { return 1_000_000 }
+    if lower.contains("gemini") { return 1_000_000 }
+    if lower.contains("glm-4") && !lower.contains("4.5") && !lower.contains("4.6") && !lower.contains("4.7") {
+      return 128_000
+    }
+    return 200_000
+  }
 }
 
 public struct ZCodeAppPreferences: Sendable, Equatable {
@@ -357,6 +367,7 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
   public let role: ChatRole
   public var text: String
   public var reasoning: String?
+  public var model: String?
   public var toolCalls: [ToolCallRecord]
   public let timestamp: Date
   public var isStreaming: Bool
@@ -367,6 +378,7 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     role: ChatRole,
     text: String,
     reasoning: String? = nil,
+    model: String? = nil,
     toolCalls: [ToolCallRecord] = [],
     timestamp: Date = Date(),
     isStreaming: Bool = false,
@@ -376,6 +388,7 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     self.role = role
     self.text = text
     self.reasoning = reasoning
+    self.model = model
     self.toolCalls = toolCalls
     self.timestamp = timestamp
     self.isStreaming = isStreaming

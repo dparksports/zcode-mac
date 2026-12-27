@@ -1,0 +1,247 @@
+import AppKit
+import SwiftUI
+import ZCodeCore
+
+struct MarkdownContentView: View {
+  let text: String
+  let workspacePath: String
+
+  var body: some View {
+    let blocks = MarkdownBlockParser.parse(text)
+    VStack(alignment: .leading, spacing: 10) {
+      ForEach(blocks) { block in
+        renderBlock(block)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  @ViewBuilder
+  private func renderBlock(_ block: MarkdownBlock) -> some View {
+    switch block {
+    case .heading(_, let level, let title):
+      inlineText(title)
+        .font(.system(size: headingSize(for: level), weight: .semibold))
+        .textSelection(.enabled)
+        .padding(.top, level <= 2 ? 4 : 2)
+
+    case .codeBlock(_, let language, let code, let isClosed):
+      CodeBlockCardView(language: language, code: code, isClosed: isClosed)
+
+    case .blockquote(_, let quote):
+      HStack(alignment: .top, spacing: 10) {
+        RoundedRectangle(cornerRadius: 2)
+          .fill(Color.accentColor.opacity(0.65))
+          .frame(width: 3)
+        inlineText(quote)
+          .font(.system(size: 13))
+          .foregroundStyle(.secondary)
+          .textSelection(.enabled)
+      }
+      .padding(.vertical, 4)
+      .padding(.horizontal, 8)
+      .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.035)))
+
+    case .list(_, let items):
+      VStack(alignment: .leading, spacing: 5) {
+        ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+          HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Text(item.marker)
+              .font(.system(size: 13, weight: .semibold))
+              .foregroundStyle(.secondary)
+              .frame(minWidth: 14, alignment: .trailing)
+            inlineText(item.text)
+              .font(.system(size: 13.5))
+              .textSelection(.enabled)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .padding(.leading, CGFloat(item.indentLevel * 16))
+        }
+      }
+
+    case .table(_, let headers, let rows):
+      MarkdownTableView(headers: headers, rows: rows)
+
+    case .image(_, let alt, let urlString):
+      MarkdownImageView(alt: alt, urlString: urlString, workspacePath: workspacePath)
+
+    case .thematicBreak:
+      Divider()
+        .padding(.vertical, 4)
+
+    case .paragraph(_, let para):
+      inlineText(para)
+        .font(.system(size: 13.5))
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
+  private func headingSize(for level: Int) -> CGFloat {
+    switch level {
+    case 1: return 19
+    case 2: return 16.5
+    case 3: return 14.5
+    default: return 13.5
+    }
+  }
+
+  private func inlineText(_ raw: String) -> Text {
+    let options = AttributedString.MarkdownParsingOptions(
+      interpretedSyntax: .inlineOnlyPreservingWhitespace
+    )
+    if let attributed = try? AttributedString(markdown: raw, options: options) {
+      return Text(attributed)
+    }
+    return Text(raw)
+  }
+}
+
+@MainActor
+@Observable
+private final class CodeBlockCopyState {
+  var copied = false
+}
+
+private struct CodeBlockCardView: View {
+  let language: String?
+  let code: String
+  let isClosed: Bool
+  private let copyState = CodeBlockCopyState()
+
+  var body: some View {
+    @Bindable var state = copyState
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 8) {
+        Text(language ?? "code")
+          .font(.system(size: 11, weight: .medium, design: .monospaced))
+          .foregroundStyle(.secondary)
+        if !isClosed {
+          ProgressView().controlSize(.mini)
+        }
+        Spacer()
+        Button {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(code, forType: .string)
+          state.copied = true
+          Task {
+            try? await Task.sleep(nanoseconds: 1_400_000_000)
+            state.copied = false
+          }
+        } label: {
+          Label(state.copied ? "Copied" : "Copy", systemImage: state.copied ? "checkmark" : "doc.on.doc")
+            .font(.system(size: 11))
+            .foregroundStyle(state.copied ? .green : .secondary)
+        }
+        .buttonStyle(.plain)
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 6)
+      .background(Color.primary.opacity(0.04))
+
+      Divider()
+
+      ScrollView(.horizontal, showsIndicators: true) {
+        Text(code)
+          .font(.system(size: 12, design: .monospaced))
+          .textSelection(.enabled)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(10)
+      }
+    }
+    .background(Color(nsColor: .textBackgroundColor))
+    .clipShape(RoundedRectangle(cornerRadius: 8))
+    .overlay(
+      RoundedRectangle(cornerRadius: 8)
+        .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
+    )
+  }
+}
+
+private struct MarkdownTableView: View {
+  let headers: [String]
+  let rows: [[String]]
+
+  var body: some View {
+    ScrollView(.horizontal, showsIndicators: true) {
+      Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+        GridRow {
+          ForEach(Array(headers.enumerated()), id: \.offset) { _, header in
+            Text(header)
+              .font(.system(size: 12, weight: .semibold))
+              .foregroundStyle(.primary)
+          }
+        }
+        Divider()
+        ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+          GridRow {
+            ForEach(0..<headers.count, id: \.self) { col in
+              let cell = col < row.count ? row[col] : ""
+              Text(cell)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            }
+          }
+        }
+      }
+      .padding(10)
+    }
+    .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
+    .overlay(
+      RoundedRectangle(cornerRadius: 8)
+        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+    )
+  }
+}
+
+private struct MarkdownImageView: View {
+  let alt: String
+  let urlString: String
+  let workspacePath: String
+
+  var body: some View {
+    if let url = URL(string: urlString), url.scheme == "http" || url.scheme == "https" {
+      AsyncImage(url: url) { phase in
+        switch phase {
+        case .success(let image):
+          image
+            .resizable()
+            .scaledToFit()
+            .frame(maxHeight: 340)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+        case .failure:
+          fallbackCaption
+        default:
+          ProgressView().controlSize(.small)
+        }
+      }
+    } else if let localImage = loadLocalImage() {
+      Image(nsImage: localImage)
+        .resizable()
+        .scaledToFit()
+        .frame(maxHeight: 340)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    } else {
+      fallbackCaption
+    }
+  }
+
+  private var fallbackCaption: some View {
+    Label(alt.isEmpty ? urlString : alt, systemImage: "photo")
+      .font(.system(size: 12))
+      .foregroundStyle(.secondary)
+  }
+
+  private func loadLocalImage() -> NSImage? {
+    let candidatePath: String
+    if urlString.hasPrefix("/") {
+      candidatePath = urlString
+    } else if !workspacePath.isEmpty {
+      candidatePath = URL(fileURLWithPath: workspacePath).appendingPathComponent(urlString).path
+    } else {
+      return nil
+    }
+    return NSImage(contentsOfFile: candidatePath)
+  }
+}

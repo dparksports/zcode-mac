@@ -106,11 +106,13 @@ public final class AppViewModel {
       .flatMap(DirectProviderKind.init(rawValue:)) ?? .zaiCodingPlan
     self.directProvider = savedProvider
     self.directEndpoint = defaults.string(forKey: "zcode.mac.directEndpoint") ?? savedProvider.defaultEndpoint
-    self.directModel = defaults.string(forKey: "zcode.mac.directModel") ?? savedProvider.defaultModel
+    let initialModel = defaults.string(forKey: "zcode.mac.directModel") ?? savedProvider.defaultModel
+    self.directModel = initialModel
     self.directAPIKey = KeychainSecretStore.load(account: "direct_api_key_\(savedProvider.rawValue)") ?? ""
 
     self.zaiAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .zai)
     self.bigmodelAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .bigmodel)
+    self.contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: initialModel)
 
     reloadFromDisk()
   }
@@ -151,6 +153,43 @@ public final class AppViewModel {
       return discoveredCLI?.label ?? "CLI Bridge (not found)"
     }
     return "\(directModel) · Pure Swift"
+  }
+
+  /// Providers that have credentials configured (plus the active provider) for mid-session model switching.
+  public var availableModelGroups: [(provider: DirectProviderKind, models: [String])] {
+    var groups: [(provider: DirectProviderKind, models: [String])] = []
+    for provider in DirectProviderKind.allCases {
+      let hasKey = !(KeychainSecretStore.load(account: "direct_api_key_\(provider.rawValue)") ?? "").isEmpty
+      let hasOAuth = provider.oauthProvider.flatMap { ZCodeNativeAuthStore.loadOAuthAccessToken(provider: $0) } != nil
+      let hasEnv = ZCodeNativeAuthStore.resolveEnvAPIKey(for: provider) != nil
+      if provider == directProvider || hasKey || hasOAuth || hasEnv {
+        var models = provider.suggestedModels
+        if provider == directProvider && !models.contains(directModel) && !directModel.isEmpty {
+          models.insert(directModel, at: 0)
+        }
+        groups.append((provider: provider, models: models))
+      }
+    }
+    return groups
+  }
+
+  /// Switches the active model (and optionally provider) mid-session without clearing conversation history.
+  public func selectSessionModel(_ model: String, provider: DirectProviderKind? = nil) {
+    let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !isGenerating else { return }
+
+    if let provider, provider != directProvider {
+      switchDirectProvider(provider)
+    }
+    directModel = trimmed
+    contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: trimmed)
+    persistDirectAPISettings()
+
+    if contextUsage.totalUsedTokens > contextUsage.contextWindow,
+      preferences.tokenOptimizationMode == .saver
+    {
+      runMicrocompactNow()
+    }
   }
 
   public var filteredTasks: [TaskRecord] {
@@ -569,6 +608,30 @@ public final class AppViewModel {
       runMicrocompactNow()
       return
     }
+    if prompt == "/model" || prompt.hasPrefix("/model ") {
+      let arg = prompt.count > 6 ? String(prompt.dropFirst(7)).trimmingCharacters(in: .whitespaces) : ""
+      if arg.isEmpty {
+        let list = availableModelGroups
+          .map { "**\($0.provider.displayName)**: \($0.models.map { "`\($0)`" }.joined(separator: ", "))" }
+          .joined(separator: "\n- ")
+        messages.append(
+          ChatMessage(
+            role: .system,
+            text: "Active model: **`\(directModel)`** (`\(directProvider.displayName)`).\nUse `/model <id>` or the composer model menu to switch:\n- \(list)"
+          )
+        )
+      } else {
+        let matchedProvider = availableModelGroups.first { $0.models.contains(arg) }?.provider
+        selectSessionModel(arg, provider: matchedProvider)
+        messages.append(
+          ChatMessage(
+            role: .system,
+            text: "Switched session model to **`\(directModel)`** (`\(directProvider.displayName)`). Next turn will use this model."
+          )
+        )
+      }
+      return
+    }
     if prompt == "/benchmark" {
       let report = TokenBenchmarkAnalyzer.analyzeDirectory()
       benchmarkReport = report
@@ -592,7 +655,15 @@ public final class AppViewModel {
     }
 
     let assistantID = UUID().uuidString
-    messages.append(ChatMessage(id: assistantID, role: .assistant, text: "", isStreaming: true))
+    messages.append(
+      ChatMessage(
+        id: assistantID,
+        role: .assistant,
+        text: "",
+        model: engineMode == .nativeSwiftDirect ? directModel : nil,
+        isStreaming: true
+      )
+    )
     isGenerating = true
 
     let workspace = selectedWorkspacePath
