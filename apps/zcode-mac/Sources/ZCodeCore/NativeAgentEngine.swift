@@ -187,7 +187,56 @@ public enum NativeAgentEvent: Sendable {
   case toolCallStarted(id: String, name: String)
   case toolResult(ToolCallRecord)
   case usage(input: Int, output: Int, cacheRead: Int, cacheWrite: Int)
+  case turnLimitReached(turns: Int)
+  case loopDetected(toolName: String, repeats: Int)
   case finished(turns: Int, toolCalls: Int)
+}
+
+/// Pure repeated-call detector that catches stuck tool loops without imposing a low hard step ceiling.
+public struct ToolLoopDetector: Sendable {
+  public enum Action: Sendable, Equatable {
+    case ok
+    case nudge(toolName: String, repeats: Int)
+    case halt(toolName: String, repeats: Int)
+  }
+
+  private var lastSignature: String?
+  private var consecutiveRepeats: Int = 0
+  public let nudgeThreshold: Int
+  public let haltThreshold: Int
+
+  public init(nudgeThreshold: Int = 3, haltThreshold: Int = 5) {
+    self.nudgeThreshold = max(2, nudgeThreshold)
+    self.haltThreshold = max(self.nudgeThreshold + 1, haltThreshold)
+  }
+
+  public mutating func recordWave(_ calls: [ToolCallRequest]) -> Action {
+    guard !calls.isEmpty else {
+      lastSignature = nil
+      consecutiveRepeats = 0
+      return .ok
+    }
+    let signature = calls
+      .map { "\($0.name)|\($0.argumentsJSON.trimmingCharacters(in: .whitespacesAndNewlines))" }
+      .sorted()
+      .joined(separator: "||")
+    let primaryTool = calls[0].name
+
+    if signature == lastSignature {
+      consecutiveRepeats += 1
+    } else {
+      lastSignature = signature
+      consecutiveRepeats = 1
+    }
+
+    if consecutiveRepeats >= haltThreshold {
+      return .halt(toolName: primaryTool, repeats: consecutiveRepeats)
+    }
+    if consecutiveRepeats == nudgeThreshold {
+      return .nudge(toolName: primaryTool, repeats: consecutiveRepeats)
+    }
+    return .ok
+  }
 }
 
 public typealias LLMStreamTurnProvider = @Sendable (
@@ -233,7 +282,7 @@ public enum NativeAgentEngine {
     approvalHandler: ToolApprovalHandler? = nil,
     tokenMode: TokenOptimizationMode,
     interactionMode: AgentInteractionMode,
-    maxTurns: Int = 16,
+    maxTurns: Int? = 64,
     streamTurn: @escaping LLMStreamTurnProvider = { cfg, sys, msgs, tools in
       DirectLLMClient.streamTurn(config: cfg, systemPrompt: sys, messages: msgs, tools: tools)
     }
@@ -271,8 +320,9 @@ public enum NativeAgentEngine {
           var totalTurns = 0
           var totalToolsExecuted = 0
           var sessionApprovedTools: Set<String> = []
+          var loopDetector = ToolLoopDetector()
 
-          while totalTurns < maxTurns {
+          while maxTurns.map({ totalTurns < $0 }) ?? true {
             try Task.checkCancellation()
             totalTurns += 1
             continuation.yield(.status(totalTurns == 1 ? "Thinking…" : "Step \(totalTurns)…"))
@@ -406,18 +456,32 @@ public enum NativeAgentEngine {
             }
 
             wireMessages.append(.toolResults(toolResults))
+
+            switch loopDetector.recordWave(turnToolCalls) {
+            case .ok:
+              break
+            case .nudge(let toolName, let repeats):
+              wireMessages.append(
+                .user(
+                  "System note: You invoked \(toolName) with identical arguments \(repeats) times in a row. Change strategy, inspect a different target, or summarize your findings for the user."
+                )
+              )
+            case .halt(let toolName, let repeats):
+              continuation.yield(.loopDetected(toolName: toolName, repeats: repeats))
+              continuation.yield(.finished(turns: totalTurns, toolCalls: totalToolsExecuted))
+              continuation.finish()
+              return
+            }
+
             if let steeringInbox {
               let steered = await steeringInbox.drain()
               for note in steered {
                 wireMessages.append(.user(note))
               }
             }
-            if !turnText.isEmpty && !turnText.hasSuffix("\n") {
-              continuation.yield(.textDelta("\n\n"))
-            }
           }
 
-          continuation.yield(.textDelta("\n\n_(Reached \(maxTurns)-step turn limit.)_"))
+          continuation.yield(.turnLimitReached(turns: totalTurns))
           continuation.yield(.finished(turns: totalTurns, toolCalls: totalToolsExecuted))
           continuation.finish()
         } catch {

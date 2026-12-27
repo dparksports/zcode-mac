@@ -129,7 +129,15 @@ struct SettingsView: View {
               .foregroundStyle(.secondary)
           }
         } else {
-          Text("Runs natively in Swift 6 with Read, Outline, Glob, Grep, Edit, Write, and Bash tools — zero Node.js required.")
+          Picker("Max Agent Steps", selection: Binding(
+            get: { viewModel.maxAgentSteps },
+            set: { viewModel.setMaxAgentSteps($0) }
+          )) {
+            ForEach(AgentStepLimit.allCases) { limit in
+              Text(limit.displayName).tag(limit)
+            }
+          }
+          Text("Runs natively in Swift 6 with Read, Outline, Glob, Grep, Edit, Write, and Bash tools plus automatic repeated-call loop detection — zero Node.js required.")
             .font(.system(size: 11.5))
             .foregroundStyle(.secondary)
         }

@@ -139,6 +139,10 @@ struct ZCodeSwiftCLI {
           fflush(stdout)
         case .toolResult(let tool):
           fputs("\n[\(tool.toolName)] \(tool.summary) (\(tool.durationMs)ms)\n", stderr)
+        case .turnLimitReached(let turns):
+          fputs("\n[zcode-swift] Reached \(turns)-step turn limit.\n", stderr)
+        case .loopDetected(let toolName, let repeats):
+          fputs("\n[zcode-swift] Stopped repeated \(toolName) loop (\(repeats)x).\n", stderr)
         case .status, .reasoningDelta, .toolCallStarted, .usage, .finished:
           break
         }
