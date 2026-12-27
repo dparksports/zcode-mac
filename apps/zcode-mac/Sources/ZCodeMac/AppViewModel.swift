@@ -1182,6 +1182,7 @@ public final class AppViewModel {
       keepRecentMessages: 2
     )
     messages = result.messages
+    contextUsage.microcompactedBytesSaved += result.reclaimedBytes
     let note = result.trimmedToolCallCount > 0
       ? "Compacted \(result.trimmedToolCallCount) older tool outputs, reclaiming \(ByteFormatter.format(result.reclaimedBytes))."
       : "Context is already compact — no stale tool outputs to trim."
@@ -1527,6 +1528,7 @@ public final class AppViewModel {
       let mc = Microcompactor.compact(messages: messages, mode: .saver)
       if mc.trimmedToolCallCount > 0 {
         messages = mc.messages
+        contextUsage.microcompactedBytesSaved += mc.reclaimedBytes
       }
     }
 
@@ -1732,6 +1734,8 @@ public final class AppViewModel {
         contextUsage.outputTokens += output
         contextUsage.cacheReadTokens += cacheRead
         contextUsage.cacheWriteTokens += cacheWrite
+      case .microcompacted(let bytesReclaimed):
+        contextUsage.microcompactedBytesSaved += bytesReclaimed
       case .turnLimitReached(let turns):
         turnLimitReachedTurns = turns
       case .loopDetected(let toolName, let repeats):

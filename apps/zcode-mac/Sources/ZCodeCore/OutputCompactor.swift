@@ -29,6 +29,7 @@ public struct CompactedCommandOutput: Sendable, Equatable {
 
 public enum OutputCompactor {
   public static let maxInlineBytes = 8_192
+  public static let saverInlineBytes = 4_096
   private static let maxHydratedSites = 3
 
   /// Strips ANSI CSI/OSC escape codes and resolves `\r` progress-bar spinner overwrites.
@@ -96,9 +97,13 @@ public enum OutputCompactor {
       kept.append(line)
     }
 
+    let foldedResult = foldRepetitiveLines(kept)
+    kept = foldedResult.lines
+    foldedPassCount += foldedResult.foldedCount
+
     var body = kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     if foldedPassCount > 0 {
-      let note = "[\(foldedPassCount) passing/progress lines folded]"
+      let note = "[\(foldedPassCount) passing/progress/repetitive lines folded]"
       body = body.isEmpty ? note : "\(note)\n\(body)"
     }
 
@@ -121,6 +126,122 @@ public enum OutputCompactor {
       foldedPassLines: foldedPassCount,
       hydratedErrorSites: hydratedSites
     )
+  }
+
+  /// Groups `Grep` `file:line: content` hits under shared file headers in Token Saver mode
+  /// to eliminate repeated path prefixes and trim verbose line tails.
+  public static func compactGrepOutput(
+    hits: [String],
+    limit: Int,
+    pattern: String,
+    mode: TokenOptimizationMode
+  ) -> (raw: String, compacted: String) {
+    guard !hits.isEmpty else {
+      let msg = "No matches for '\(pattern)'."
+      return (msg, msg)
+    }
+    let raw = hits.joined(separator: "\n") + (hits.count >= limit ? "\n… (truncated at \(limit) matches)" : "")
+    guard mode == .saver else { return (raw, raw) }
+
+    var out: [String] = []
+    var currentFile: String?
+    for hit in hits {
+      if let firstColon = hit.firstIndex(of: ":") {
+        let file = String(hit[..<firstColon])
+        let rest = String(hit[hit.index(after: firstColon)...])
+        if file != currentFile {
+          currentFile = file
+          out.append("# \(file)")
+        }
+        let trimmedRest = rest.count > 140 ? String(rest.prefix(140)) + "…" : rest
+        out.append("  \(trimmedRest)")
+      } else {
+        out.append(hit.count > 140 ? String(hit.prefix(140)) + "…" : hit)
+      }
+    }
+    if hits.count >= limit {
+      out.append("… (truncated at \(limit) matches)")
+    }
+    let compacted = out.joined(separator: "\n")
+    return (raw, compacted.utf8.count < raw.utf8.count ? compacted : raw)
+  }
+
+  /// Groups `Glob` paths by parent directory in Token Saver mode to avoid repeating long directory prefixes.
+  public static func compactGlobOutput(
+    matches: [String],
+    limit: Int,
+    pattern: String,
+    mode: TokenOptimizationMode
+  ) -> (raw: String, compacted: String) {
+    guard !matches.isEmpty else {
+      let msg = "No files matched '\(pattern)'."
+      return (msg, msg)
+    }
+    let raw = matches.joined(separator: "\n") + (matches.count >= limit ? "\n… (truncated at \(limit) files)" : "")
+    guard mode == .saver, matches.count >= 4 else { return (raw, raw) }
+
+    var grouped: [(dir: String, files: [String])] = []
+    var dirIndex: [String: Int] = [:]
+    for path in matches {
+      let url = URL(fileURLWithPath: path)
+      let dir = url.deletingLastPathComponent().path
+      let normalizedDir = (dir == "/" || dir == "." || dir.isEmpty) ? "." : (dir.hasPrefix("/") ? String(dir.dropFirst()) : dir)
+      let file = url.lastPathComponent
+      if let idx = dirIndex[normalizedDir] {
+        grouped[idx].files.append(file)
+      } else {
+        dirIndex[normalizedDir] = grouped.count
+        grouped.append((dir: normalizedDir, files: [file]))
+      }
+    }
+    var out: [String] = grouped.map { entry in
+      "\(entry.dir)/: \(entry.files.joined(separator: ", "))"
+    }
+    if matches.count >= limit {
+      out.append("… (truncated at \(limit) files)")
+    }
+    let compacted = out.joined(separator: "\n")
+    return (raw, compacted.utf8.count < raw.utf8.count ? compacted : raw)
+  }
+
+  /// Folds runs of ≥6 consecutive structurally similar non-error lines (keeping first 2 and last 2).
+  private static func foldRepetitiveLines(_ lines: [String]) -> (lines: [String], foldedCount: Int) {
+    guard lines.count >= 8 else { return (lines, 0) }
+    var result: [String] = []
+    var folded = 0
+    var i = 0
+    while i < lines.count {
+      let shape = lineShape(lines[i])
+      var j = i + 1
+      while j < lines.count && !shape.isEmpty && lineShape(lines[j]) == shape {
+        j += 1
+      }
+      let runLen = j - i
+      if runLen >= 6 {
+        result.append(lines[i])
+        result.append(lines[i + 1])
+        let omitted = runLen - 4
+        folded += omitted
+        result.append("  … [\(omitted) similar lines folded]")
+        result.append(lines[j - 2])
+        result.append(lines[j - 1])
+      } else {
+        result.append(contentsOf: lines[i..<j])
+      }
+      i = j
+    }
+    return (result, folded)
+  }
+
+  private static func lineShape(_ line: String) -> String {
+    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    guard !trimmed.isEmpty, !looksLikeFailureLine(trimmed) else { return "" }
+    // Group lines sharing the same leading token/prefix structure (e.g. `-rw-r--r--`, `[INFO]`, `compiling`, etc.)
+    let firstToken = trimmed.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? ""
+    if firstToken.count >= 2 && firstToken.count <= 16 {
+      return firstToken
+    }
+    return ""
   }
 
   private static func stripANSI(_ input: String) -> String {
