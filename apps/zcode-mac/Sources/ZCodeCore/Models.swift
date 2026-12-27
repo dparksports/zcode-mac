@@ -1084,10 +1084,24 @@ public struct NativePluginItem: Identifiable, Codable, Hashable, Sendable {
   public var instructions: String
   public var tryPrompt: String
   public var sourcePath: String?
+  public var iconURL: String?
   public var downloadURL: String?
   public var sha256: String?
   public var isInstalled: Bool
   public var isEnabled: Bool
+
+  public var slug: String {
+    if let first = id.split(separator: "@").first, id.contains("@") {
+      return String(first).lowercased()
+    }
+    if id.hasPrefix("builtin.") {
+      return String(id.dropFirst("builtin.".count)).lowercased()
+    }
+    if id.hasPrefix("personal.") {
+      return String(id.dropFirst("personal.".count)).lowercased()
+    }
+    return name.lowercased()
+  }
 
   public init(
     id: String,
@@ -1101,6 +1115,7 @@ public struct NativePluginItem: Identifiable, Codable, Hashable, Sendable {
     instructions: String,
     tryPrompt: String,
     sourcePath: String? = nil,
+    iconURL: String? = nil,
     downloadURL: String? = nil,
     sha256: String? = nil,
     isInstalled: Bool = true,
@@ -1117,6 +1132,7 @@ public struct NativePluginItem: Identifiable, Codable, Hashable, Sendable {
     self.instructions = instructions
     self.tryPrompt = tryPrompt
     self.sourcePath = sourcePath
+    self.iconURL = iconURL
     self.downloadURL = downloadURL
     self.sha256 = sha256
     self.isInstalled = isInstalled

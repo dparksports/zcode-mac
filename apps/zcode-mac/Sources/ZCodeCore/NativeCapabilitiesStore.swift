@@ -342,6 +342,15 @@ public struct NativeCapabilitiesStore: Sendable {
       let sourceDict = entry["source"] as? [String: Any]
       let downloadURL = sourceDict?["url"] as? String
       let sha256 = sourceDict?["sha256"] as? String
+      let listingDict = entry["listing"] as? [String: Any]
+      let rawIconURL = (listingDict?["icon"] as? String) ?? (entry["icon"] as? String)
+      let iconURL: String? = {
+        guard let rawIconURL,
+          let parsed = URL(string: rawIconURL),
+          parsed.scheme?.lowercased() == "https"
+        else { return nil }
+        return rawIconURL
+      }()
 
       let installedDir = installedDirs[slug]
       let isBuiltInApp = ["pdf", "presentations", "spreadsheets", "documents"].contains(slug)
@@ -364,6 +373,7 @@ public struct NativeCapabilitiesStore: Sendable {
           instructions: String(instructions.prefix(2_400)),
           tryPrompt: "Use the \(displayName) plugin to help with this workspace.",
           sourcePath: installedDir?.path,
+          iconURL: iconURL,
           downloadURL: downloadURL,
           sha256: sha256,
           isInstalled: isInstalled,

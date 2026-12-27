@@ -1207,6 +1207,7 @@ struct ZCodeCoreTests {
           "version": "1.0.2",
           "category": "developer-tools",
           "publisherType": "community",
+          "icon": "https://cdn-zcode.z.ai/zcode/official-plugin/assets/apify/icon.png",
           "description": "Run ready-made Actors from Apify.",
           "source": { "url": "https://cdn-zcode.z.ai/apify.zip", "sha256": "def456" }
         }
@@ -1224,12 +1225,14 @@ struct ZCodeCoreTests {
     let pdf = try #require(items.first { $0.id == "pdf@zcode-plugins-official" })
     #expect(pdf.category == "App plugins")
     #expect(pdf.scope == .publicCatalog)
+    #expect(pdf.slug == "pdf")
     #expect(pdf.isInstalled)
     #expect(pdf.isEnabled)
 
     let apify = try #require(items.first { $0.id == "apify@zcode-plugins-official" })
     #expect(apify.category == "Developer Tools")
     #expect(apify.scope == .community)
+    #expect(apify.iconURL == "https://cdn-zcode.z.ai/zcode/official-plugin/assets/apify/icon.png")
     #expect(apify.downloadURL == "https://cdn-zcode.z.ai/apify.zip")
     #expect(apify.sha256 == "def456")
   }

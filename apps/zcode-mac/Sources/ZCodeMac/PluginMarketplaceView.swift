@@ -1,3 +1,5 @@
+import AppKit
+import CryptoKit
 import Observation
 import SwiftUI
 import ZCodeCore
@@ -285,14 +287,7 @@ struct PluginMarketplaceView: View {
   private func pluginCard(_ plugin: NativePluginItem) -> some View {
     let isInstalling = viewModel.installingPluginIDs.contains(plugin.id)
     return HStack(spacing: 12) {
-      Image(systemName: plugin.symbolName)
-        .font(.system(size: 17, weight: .semibold))
-        .foregroundStyle(.white)
-        .frame(width: 40, height: 40)
-        .background(
-          RoundedRectangle(cornerRadius: 10)
-            .fill(pluginAccentColor(plugin.accentColorName))
-        )
+      PluginIconView(plugin: plugin)
 
       VStack(alignment: .leading, spacing: 3) {
         HStack(spacing: 5) {
@@ -357,6 +352,110 @@ struct PluginMarketplaceView: View {
     case "purple": return Color.purple.opacity(0.85)
     case "indigo": return Color.indigo.opacity(0.85)
     default: return Color.accentColor
+    }
+  }
+}
+
+/// Process + disk cache for bundled core plugin PNGs and remote CDN plugin icons (`~/.zcode/native/plugin-icons/`).
+@MainActor
+private final class PluginIconMemoryCache {
+  static let shared = PluginIconMemoryCache()
+  private var memory: [String: NSImage] = [:]
+
+  private static let cacheDirURL: URL = ZCodeStoragePaths.nativeSessionsURL
+    .deletingLastPathComponent()
+    .appendingPathComponent("plugin-icons", isDirectory: true)
+
+  func bundledIcon(slug: String) -> NSImage? {
+    let key = "bundled:\(slug)"
+    if let hit = memory[key] { return hit }
+    let candidateURLs: [URL?] = [
+      Bundle.main.url(forResource: slug, withExtension: "png", subdirectory: "PluginIcons"),
+      Bundle.module.url(forResource: slug, withExtension: "png", subdirectory: "PluginIcons"),
+    ]
+    for url in candidateURLs.compactMap({ $0 }) {
+      if let img = NSImage(contentsOf: url) {
+        memory[key] = img
+        return img
+      }
+    }
+    return nil
+  }
+
+  func cachedRemoteIcon(urlString: String) -> NSImage? {
+    if let hit = memory[urlString] { return hit }
+    let fileURL = diskURL(for: urlString)
+    if let img = NSImage(contentsOf: fileURL) {
+      memory[urlString] = img
+      return img
+    }
+    return nil
+  }
+
+  func loadRemoteIcon(urlString: String) async -> NSImage? {
+    if let cached = cachedRemoteIcon(urlString: urlString) { return cached }
+    guard let url = URL(string: urlString) else { return nil }
+    var req = URLRequest(url: url)
+    req.timeoutInterval = 12
+    guard let (data, resp) = try? await DirectLLMClient.sharedSession.data(for: req),
+      let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+      let img = NSImage(data: data)
+    else { return nil }
+    try? FileManager.default.createDirectory(at: Self.cacheDirURL, withIntermediateDirectories: true)
+    try? data.write(to: diskURL(for: urlString), options: .atomic)
+    memory[urlString] = img
+    return img
+  }
+
+  private func diskURL(for urlString: String) -> URL {
+    let hash = SHA256.hash(data: Data(urlString.utf8)).map { String(format: "%02x", $0) }.joined()
+    return Self.cacheDirURL.appendingPathComponent("\(hash).png")
+  }
+}
+
+@MainActor
+@Observable
+private final class PluginIconLoaderState {
+  var image: NSImage?
+  var loadedKey: String = ""
+}
+
+private struct PluginIconView: View {
+  let plugin: NativePluginItem
+  private let loader = PluginIconLoaderState()
+
+  var body: some View {
+    let bundled = PluginIconMemoryCache.shared.bundledIcon(slug: plugin.slug)
+    let syncRemote = plugin.iconURL.flatMap { PluginIconMemoryCache.shared.cachedRemoteIcon(urlString: $0) }
+    let displayImage = bundled ?? syncRemote ?? loader.image
+
+    ZStack {
+      RoundedRectangle(cornerRadius: 10)
+        .fill(Color.primary.opacity(0.06))
+        .overlay(
+          RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+        )
+
+      if let displayImage {
+        Image(nsImage: displayImage)
+          .resizable()
+          .interpolation(.high)
+          .aspectRatio(contentMode: .fit)
+          .frame(width: 28, height: 28)
+          .clipShape(RoundedRectangle(cornerRadius: 6))
+      } else {
+        Image(systemName: plugin.symbolName)
+          .font(.system(size: 17, weight: .medium))
+          .foregroundStyle(.secondary)
+      }
+    }
+    .frame(width: 40, height: 40)
+    .task(id: plugin.iconURL ?? plugin.id) {
+      guard bundled == nil, syncRemote == nil, let urlStr = plugin.iconURL else { return }
+      if loader.loadedKey == urlStr { return }
+      loader.loadedKey = urlStr
+      loader.image = await PluginIconMemoryCache.shared.loadRemoteIcon(urlString: urlStr)
     }
   }
 }

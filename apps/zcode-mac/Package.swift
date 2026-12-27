@@ -25,7 +25,10 @@ let package = Package(
     ),
     .executableTarget(
       name: "ZCodeMac",
-      dependencies: ["ZCodeCore"]
+      dependencies: ["ZCodeCore"],
+      resources: [
+        .copy("Resources/PluginIcons"),
+      ]
     ),
     .testTarget(
       name: "ZCodeCoreTests",
