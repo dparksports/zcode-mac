@@ -1077,11 +1077,16 @@ public struct NativePluginItem: Identifiable, Codable, Hashable, Sendable {
   public var name: String
   public var summary: String
   public var scope: PluginScope
+  public var category: String
+  public var version: String?
   public var symbolName: String
   public var accentColorName: String
   public var instructions: String
   public var tryPrompt: String
   public var sourcePath: String?
+  public var downloadURL: String?
+  public var sha256: String?
+  public var isInstalled: Bool
   public var isEnabled: Bool
 
   public init(
@@ -1089,22 +1094,32 @@ public struct NativePluginItem: Identifiable, Codable, Hashable, Sendable {
     name: String,
     summary: String,
     scope: PluginScope,
+    category: String = "App plugins",
+    version: String? = nil,
     symbolName: String,
     accentColorName: String,
     instructions: String,
     tryPrompt: String,
     sourcePath: String? = nil,
+    downloadURL: String? = nil,
+    sha256: String? = nil,
+    isInstalled: Bool = true,
     isEnabled: Bool = false
   ) {
     self.id = id
     self.name = name
     self.summary = summary
     self.scope = scope
+    self.category = category
+    self.version = version
     self.symbolName = symbolName
     self.accentColorName = accentColorName
     self.instructions = instructions
     self.tryPrompt = tryPrompt
     self.sourcePath = sourcePath
+    self.downloadURL = downloadURL
+    self.sha256 = sha256
+    self.isInstalled = isInstalled
     self.isEnabled = isEnabled
   }
 }

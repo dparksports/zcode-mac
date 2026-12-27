@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 import SQLite3
@@ -28,6 +29,14 @@ public enum ZCodeStoragePaths {
 
   public static var nativeSessionsURL: URL {
     zcodeHome.appendingPathComponent("native/sessions.sqlite")
+  }
+
+  public static var nativeVaultURL: URL {
+    zcodeHome.appendingPathComponent("native/vault.enc")
+  }
+
+  public static var nativeVaultKeyURL: URL {
+    zcodeHome.appendingPathComponent("native/vault.key")
   }
 
   public static var rolloutDirURL: URL {
@@ -911,9 +920,83 @@ public final class CachedKeychainVaultStore: @unchecked Sendable {
   }
 }
 
-/// Native macOS Keychain storage facade backed by the single-item process-cached `vault_v1` store.
+/// Zero-prompt owner-only (`0600`) AES-256-GCM local file vault backend (`~/.zcode/native/vault.enc`).
+/// Avoids macOS Keychain CDHash re-prompts across ad-hoc rebuilds and DMG upgrades while keeping
+/// all OAuth tokens, JWTs, and API keys authenticated-encrypted and strictly user-private on disk.
+public struct EncryptedFileVaultBackend: KeychainVaultBackend, Sendable {
+  public let vaultURL: URL
+  public let keyURL: URL
+
+  public init(
+    vaultURL: URL = ZCodeStoragePaths.nativeVaultURL,
+    keyURL: URL = ZCodeStoragePaths.nativeVaultKeyURL
+  ) {
+    self.vaultURL = vaultURL
+    self.keyURL = keyURL
+  }
+
+  public func readRaw(service: String, account: String) -> (data: Data?, status: OSStatus) {
+    guard account == CachedKeychainVaultStore.vaultAccount else {
+      return (nil, errSecItemNotFound)
+    }
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: vaultURL.path) else {
+      return (nil, errSecItemNotFound)
+    }
+    guard let keyData = try? Data(contentsOf: keyURL), keyData.count == 32,
+      let combined = try? Data(contentsOf: vaultURL),
+      let box = try? AES.GCM.SealedBox(combined: combined),
+      let plaintext = try? AES.GCM.open(box, using: SymmetricKey(data: keyData))
+    else {
+      return (nil, errSecDecode)
+    }
+    return (plaintext, errSecSuccess)
+  }
+
+  public func itemExistsNoPrompt(service: String, account: String) -> Bool {
+    account == CachedKeychainVaultStore.vaultAccount
+      && FileManager.default.fileExists(atPath: vaultURL.path)
+  }
+
+  public func writeRaw(service: String, account: String, label: String, data: Data) -> Bool {
+    guard account == CachedKeychainVaultStore.vaultAccount else { return false }
+    let fm = FileManager.default
+    let dir = vaultURL.deletingLastPathComponent()
+    do {
+      try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      let keyData = try loadOrCreateKey()
+      let sealed = try AES.GCM.seal(data, using: SymmetricKey(data: keyData))
+      guard let combined = sealed.combined else { return false }
+      try combined.write(to: vaultURL, options: .atomic)
+      try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultURL.path)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  public func deleteRaw(service: String, account: String) {
+    guard account == CachedKeychainVaultStore.vaultAccount else { return }
+    try? FileManager.default.removeItem(at: vaultURL)
+  }
+
+  private func loadOrCreateKey() throws -> Data {
+    let fm = FileManager.default
+    if let existing = try? Data(contentsOf: keyURL), existing.count == 32 {
+      try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
+      return existing
+    }
+    let key = SymmetricKey(size: .bits256)
+    let raw = key.withUnsafeBytes { Data($0) }
+    try raw.write(to: keyURL, options: .atomic)
+    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
+    return raw
+  }
+}
+
+/// Native credential storage facade backed by the zero-prompt owner-only (`0600`) AES-256-GCM local vault.
 public enum KeychainSecretStore {
-  public static let shared = CachedKeychainVaultStore()
+  public static let shared = CachedKeychainVaultStore(backend: EncryptedFileVaultBackend())
 
   public static func save(secret: String, account: String) -> Bool {
     shared.updateVault { vault in

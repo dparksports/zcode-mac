@@ -6,6 +6,7 @@ import ZCodeCore
 @Observable
 private final class PluginMarketplaceFilterState {
   var selectedScope: PluginScope = .publicCatalog
+  var selectedCategory: String = "All"
   var searchQuery: String = ""
   var showManageOnly: Bool = false
 }
@@ -16,13 +17,40 @@ struct PluginMarketplaceView: View {
 
   var body: some View {
     @Bindable var filter = filterState
-    let filtered = viewModel.plugins.filter { plugin in
-      if filter.showManageOnly && !plugin.isEnabled { return false }
-      if !filter.showManageOnly && plugin.scope != filter.selectedScope { return false }
+    let scopeFiltered = viewModel.plugins.filter { plugin in
+      if filter.showManageOnly { return plugin.isEnabled || plugin.isInstalled }
+      return plugin.scope == filter.selectedScope
+    }
+
+    let availableCategories: [String] = {
+      let present = Set(scopeFiltered.map(\.category))
+      let ordered = NativeCapabilitiesStore.categoryDisplayOrder.filter { present.contains($0) }
+      let extras = present.subtracting(ordered).sorted()
+      return ["All"] + ordered + extras
+    }()
+
+    let effectiveCategory = availableCategories.contains(filter.selectedCategory) ? filter.selectedCategory : "All"
+
+    let filtered = scopeFiltered.filter { plugin in
+      if effectiveCategory != "All" && plugin.category != effectiveCategory { return false }
       let q = filter.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       if q.isEmpty { return true }
-      return plugin.name.lowercased().contains(q) || plugin.summary.lowercased().contains(q)
+      return plugin.name.lowercased().contains(q)
+        || plugin.summary.lowercased().contains(q)
+        || plugin.category.lowercased().contains(q)
     }
+
+    let groupedSections: [(category: String, items: [NativePluginItem])] = {
+      var byCat: [String: [NativePluginItem]] = [:]
+      for item in filtered {
+        byCat[item.category, default: []].append(item)
+      }
+      let orderedKeys = NativeCapabilitiesStore.categoryDisplayOrder.filter { byCat[$0] != nil }
+      let extraKeys = byCat.keys.filter { !orderedKeys.contains($0) }.sorted()
+      return (orderedKeys + extraKeys).compactMap { key in
+        byCat[key].map { (category: key, items: $0) }
+      }
+    }()
 
     VStack(alignment: .leading, spacing: 0) {
       // Header Bar
@@ -30,24 +58,43 @@ struct PluginMarketplaceView: View {
         Text("Plugin Marketplace")
           .font(.system(size: 20, weight: .semibold))
 
+        Text("\(viewModel.plugins.count)")
+          .font(.system(size: 11.5, weight: .semibold))
+          .monospacedDigit()
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 7)
+          .padding(.vertical, 2)
+          .background(Capsule().fill(Color.primary.opacity(0.08)))
+
         Spacer()
 
         Button {
-          viewModel.reloadCapabilities()
+          viewModel.refreshMarketplaceOnline(silent: false)
         } label: {
-          Image(systemName: "arrow.clockwise")
-            .font(.system(size: 12.5))
-            .frame(width: 28, height: 28)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.06)))
+          Group {
+            if viewModel.isRefreshingMarketplace {
+              ProgressView().controlSize(.mini)
+            } else {
+              Image(systemName: "arrow.clockwise")
+                .font(.system(size: 12.5))
+            }
+          }
+          .frame(width: 28, height: 28)
+          .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.06)))
         }
         .buttonStyle(.plain)
-        .help("Refresh installed plugins")
+        .help("Sync official & community plugin catalogs")
 
         Menu {
           Button {
             viewModel.importLocalPluginPanel()
           } label: {
             Label("Import Local Plugin Folder…", systemImage: "folder.badge.plus")
+          }
+          Button {
+            viewModel.refreshMarketplaceOnline(silent: false)
+          } label: {
+            Label("Refresh Online Catalogs", systemImage: "arrow.clockwise")
           }
           Button {
             viewModel.openInAppSettings(.skills)
@@ -70,6 +117,7 @@ struct PluginMarketplaceView: View {
 
         Button {
           filter.showManageOnly.toggle()
+          filter.selectedCategory = "All"
         } label: {
           Text(filter.showManageOnly ? "Browse all" : "Manage plugins")
             .font(.system(size: 12.5, weight: .semibold))
@@ -85,25 +133,33 @@ struct PluginMarketplaceView: View {
       }
       .padding(.horizontal, 24)
       .padding(.top, 20)
-      .padding(.bottom, 14)
+      .padding(.bottom, 12)
 
       // Scope Tabs & Search Bar
       HStack(spacing: 8) {
         ForEach(PluginScope.allCases) { scope in
           let active = !filter.showManageOnly && filter.selectedScope == scope
+          let count = viewModel.plugins.filter { $0.scope == scope }.count
           Button {
             filter.showManageOnly = false
             filter.selectedScope = scope
+            filter.selectedCategory = "All"
           } label: {
-            Text(scope.displayName)
-              .font(.system(size: 13, weight: active ? .semibold : .medium))
-              .foregroundStyle(active ? .primary : .secondary)
-              .padding(.horizontal, 12)
-              .padding(.vertical, 6)
-              .background(
-                Capsule()
-                  .fill(active ? Color.primary.opacity(0.12) : Color.clear)
-              )
+            HStack(spacing: 5) {
+              Text(scope.displayName)
+                .font(.system(size: 13, weight: active ? .semibold : .medium))
+              Text("\(count)")
+                .font(.system(size: 10.5))
+                .monospacedDigit()
+                .foregroundStyle(.tertiary)
+            }
+            .foregroundStyle(active ? .primary : .secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+              Capsule()
+                .fill(active ? Color.primary.opacity(0.12) : Color.clear)
+            )
           }
           .buttonStyle(.plain)
         }
@@ -138,14 +194,46 @@ struct PluginMarketplaceView: View {
         )
       }
       .padding(.horizontal, 24)
-      .padding(.bottom, 16)
+      .padding(.bottom, 10)
+
+      // Category Chips
+      if availableCategories.count > 2 {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 6) {
+            ForEach(availableCategories, id: \.self) { cat in
+              let selected = effectiveCategory == cat
+              Button {
+                filter.selectedCategory = cat
+              } label: {
+                Text(cat)
+                  .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                  .foregroundStyle(selected ? .primary : .secondary)
+                  .padding(.horizontal, 10)
+                  .padding(.vertical, 4)
+                  .background(
+                    Capsule()
+                      .fill(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05))
+                  )
+              }
+              .buttonStyle(.plain)
+            }
+          }
+          .padding(.horizontal, 24)
+        }
+        .padding(.bottom, 10)
+      }
+
+      if let status = viewModel.marketplaceStatusMessage {
+        Text(status)
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 24)
+          .padding(.bottom, 8)
+      }
 
       ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-          Text(filter.showManageOnly ? "Enabled plugins" : (filter.selectedScope == .publicCatalog ? "App plugins" : "\(filter.selectedScope.displayName) plugins"))
-            .font(.system(size: 15, weight: .semibold))
-
-          if filtered.isEmpty {
+        VStack(alignment: .leading, spacing: 22) {
+          if groupedSections.isEmpty {
             VStack(spacing: 10) {
               Image(systemName: "puzzlepiece.extension")
                 .font(.system(size: 28, weight: .light))
@@ -153,56 +241,93 @@ struct PluginMarketplaceView: View {
               Text("No plugins found in this view.")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
-              Button("Import Local Plugin Folder…") {
-                viewModel.importLocalPluginPanel()
+              HStack(spacing: 10) {
+                Button("Sync Online Catalogs") {
+                  viewModel.refreshMarketplaceOnline(silent: false)
+                }
+                .controlSize(.small)
+                Button("Import Local Plugin Folder…") {
+                  viewModel.importLocalPluginPanel()
+                }
+                .controlSize(.small)
               }
-              .controlSize(.small)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 48)
           } else {
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)], spacing: 16) {
-              ForEach(filtered) { plugin in
-                pluginCard(plugin)
+            ForEach(groupedSections, id: \.category) { group in
+              VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 6) {
+                  Text(group.category)
+                    .font(.system(size: 15, weight: .semibold))
+                  Text("\(group.items.count)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+                }
+
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
+                  ForEach(group.items) { plugin in
+                    pluginCard(plugin)
+                  }
+                }
               }
             }
           }
         }
         .padding(.horizontal, 24)
-        .padding(.bottom, 24)
+        .padding(.bottom, 28)
       }
     }
     .background(Color(nsColor: .textBackgroundColor))
   }
 
   private func pluginCard(_ plugin: NativePluginItem) -> some View {
-    HStack(spacing: 12) {
+    let isInstalling = viewModel.installingPluginIDs.contains(plugin.id)
+    return HStack(spacing: 12) {
       Image(systemName: plugin.symbolName)
-        .font(.system(size: 18, weight: .semibold))
+        .font(.system(size: 17, weight: .semibold))
         .foregroundStyle(.white)
-        .frame(width: 42, height: 42)
+        .frame(width: 40, height: 40)
         .background(
           RoundedRectangle(cornerRadius: 10)
             .fill(pluginAccentColor(plugin.accentColorName))
         )
 
       VStack(alignment: .leading, spacing: 3) {
-        Text(plugin.name)
-          .font(.system(size: 14, weight: .semibold))
-          .lineLimit(1)
+        HStack(spacing: 5) {
+          Text(plugin.name)
+            .font(.system(size: 13.5, weight: .semibold))
+            .lineLimit(1)
+          if let ver = plugin.version, !ver.isEmpty {
+            Text("v\(ver)")
+              .font(.system(size: 9.5, design: .monospaced))
+              .foregroundStyle(.tertiary)
+          }
+        }
         Text(plugin.summary)
-          .font(.system(size: 12))
+          .font(.system(size: 11.5))
           .foregroundStyle(.secondary)
           .lineLimit(2)
       }
 
-      Spacer(minLength: 8)
+      Spacer(minLength: 6)
 
-      Button("Open") {
-        viewModel.openPluginQuickTask(id: plugin.id)
+      if isInstalling {
+        ProgressView().controlSize(.small)
+      } else if plugin.isInstalled {
+        Button("Open") {
+          viewModel.openPluginQuickTask(id: plugin.id)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+      } else {
+        Button("Install") {
+          viewModel.installAndEnablePlugin(id: plugin.id)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
       }
-      .buttonStyle(.bordered)
-      .controlSize(.small)
 
       Toggle("", isOn: Binding(
         get: { plugin.isEnabled },
@@ -210,8 +335,9 @@ struct PluginMarketplaceView: View {
       ))
       .toggleStyle(.switch)
       .labelsHidden()
+      .disabled(isInstalling)
     }
-    .padding(14)
+    .padding(13)
     .background(
       RoundedRectangle(cornerRadius: 12)
         .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))

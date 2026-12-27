@@ -93,7 +93,7 @@ struct SettingsView: View {
           .frame(width: 86)
         }
 
-        SecureField("Optional API Key Override (macOS Keychain)", text: $viewModel.directAPIKey)
+        SecureField("Optional API Key Override (Encrypted Local Vault)", text: $viewModel.directAPIKey)
           .onSubmit { viewModel.persistDirectAPISettings() }
 
         HStack {
