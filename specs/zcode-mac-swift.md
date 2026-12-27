@@ -28,7 +28,8 @@
 | Rollout telemetry trajectories                                                                       | ZCode CLI / `ZCodeCore`                                 | `~/.zcode/cli/rollout/model-io-*.jsonl`                         | Read-only streaming analyzer (`TokenBenchmarkAnalyzer`)                                    |
 | Native OAuth tokens & provider API keys                                                              | `ZCodeAuthStore` (`KeychainSecretStore`)                | `~/.zcode/native/vault.enc` + `~/.zcode/native/vault.key` (`0600` AES-256-GCM) | Zero-prompt owner-only encrypted local vault loaded once into process memory (no macOS Keychain CDHash re-prompts across ad-hoc rebuilds); non-secret OAuth profile metadata (`name`/`email`/`userID`) stored in `UserDefaults` |
 | Existing ZCode Electron/CLI encrypted credentials (optional import)                                  | ZCode Electron/CLI (read by `ZCodeCredentialCipher`)    | `~/.zcode/v2/credentials.json` + Keychain / `credential-secret` | Read-only `CryptoKit` AES-256-GCM decryption (`enc:v2:os:`, `enc:v2:env:`, `enc:v1:`)      |
-| Native macOS UI preferences (provider preset, base URL, model, engine mode)                          | `UserDefaults` (`com.dparksports.zcode.mac`)            | macOS standard defaults                                         | Local UI config; default `engineMode` is `nativeSwiftDirect` (Pure Swift Agent)            |
+| Native macOS UI preferences (provider preset, base URL, model, engine mode, remote control mode/read-only/relay URL) | `UserDefaults` (`com.dparksports.zcode.mac`)            | macOS standard defaults                                         | Local UI config; default `engineMode` is `nativeSwiftDirect`, default `remoteControlMode` is `cloudRelay` (disabled by default until started) |
+| Remote control pairing token                                                                         | `KeychainSecretStore` (`remote_control_token`)          | `~/.zcode/native/vault.enc` + `~/.zcode/native/vault.key` (`0600` AES-256-GCM) | Random 256-bit hex pairing token; revocable/rotatable in Settings → Remote Devices |
 
 ---
 
@@ -113,6 +114,7 @@ apps/zcode-mac/
 │   │   ├── MarkdownParser.swift     # Pure Swift block Markdown parser (headings, code, lists, tables, images)
 │   │   ├── DirectLLMClient.swift      # URLSession SSE streaming + tool_use/tool_calls + retries
 │   │   ├── NativeAgentEngine.swift    # Pure Swift multi-turn tool-calling agent loop + Token Saver pipeline
+│   │   ├── RemoteControlService.swift # Dual-mode mobile remote control (Official Cloud Relay wss:// + Local LAN NWListener)
 │   │   └── ZCodeCLIBridge.swift       # Optional hardened CLI bridge (direct Node / ELECTRON_RUN_AS_NODE)
 │   ├── ZCodeCLI/                      # Standalone native CLI (`zcode-swift`)
 │   │   └── main.swift                 # Subcommands: outline, compact, snapshot, benchmark, ask

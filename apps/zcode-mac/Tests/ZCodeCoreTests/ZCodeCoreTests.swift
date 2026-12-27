@@ -1399,6 +1399,68 @@ struct ZCodeCoreTests {
     #expect(persisted.count == 2)
     #expect(persisted.allSatisfy { $0.status == .completed })
   }
+
+  @Test("RemoteControlService preserves desktop project order, subagent statuses, token security, and retry policy")
+  func remoteControlBasics() {
+    #expect(RemoteControlDefaults.cloudRelayWebSocketURL == "wss://zcode.z.ai/api/v1/remote/ws2")
+    #expect(RemoteControlDefaults.cloudRelayWebCallbackURL == "https://zcode.z.ai/remote/v4")
+    #expect(RemoteControlRetryPolicy.delaysSeconds == [1, 2, 5, 10, 15])
+    #expect(RemoteControlRetryPolicy.delay(forAttempt: 5) == nil)
+
+    let token = RemoteControlToken.generateHexToken()
+    #expect(token.count == 64)
+    #expect(RemoteControlToken.matches(token, expected: token))
+    #expect(!RemoteControlToken.matches(token, expected: token + "x"))
+    #expect(!RemoteControlToken.matches("", expected: token))
+
+    let cloudURL = RemoteControlToken.buildPairingURL(mode: .cloudRelay, token: token)
+    #expect(cloudURL.hasPrefix("https://zcode.z.ai/remote/v4?token="))
+
+    let lanURL = RemoteControlToken.buildPairingURL(
+      mode: .localLAN,
+      token: token,
+      localHost: "192.168.1.42",
+      localPort: 48721
+    )
+    #expect(lanURL.hasPrefix("http://192.168.1.42:48721/?token="))
+
+    let projects = [
+      WorkspaceProject(id: "p2", name: "Second (Pinned)", rootPath: "/tmp/second", pinned: true),
+      WorkspaceProject(id: "p1", name: "First Alpha", rootPath: "/tmp/alpha", pinned: false),
+      WorkspaceProject(id: "p3", name: "Third Zulu", rootPath: "/tmp/zulu", pinned: false),
+    ]
+    let subagents = [
+      SubagentRunRecord(
+        id: "s1",
+        parentSessionID: "parent-1",
+        workspacePath: "/tmp/second",
+        subagentType: "Explore",
+        title: "Scan files",
+        prompt: "Scan",
+        model: "GLM-5.4",
+        status: .running
+      ),
+    ]
+    let snapshot = RemoteControlSnapshot(
+      deviceName: "TestMac",
+      mode: .cloudRelay,
+      readOnly: true,
+      activeWorkspacePath: "/tmp/second",
+      activeTaskTitle: "Fix bugs",
+      isGenerating: true,
+      statusBanner: "Working…",
+      projects: projects,
+      subagents: subagents
+    )
+    #expect(snapshot.projects.map(\.id) == ["p2", "p1", "p3"])
+    #expect(snapshot.projects.map(\.displayOrder) == [0, 1, 2])
+    #expect(snapshot.subagents.first?.status == .running)
+
+    let html = RemoteControlCompanionHTML.render()
+    #expect(html.contains("visibilitychange"))
+    #expect(html.contains("addEventListener(\"online\""))
+    #expect(html.contains("a.displayOrder - b.displayOrder"))
+  }
 }
 
 private actor ActorCounter {
