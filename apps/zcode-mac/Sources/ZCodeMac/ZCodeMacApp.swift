@@ -1,0 +1,179 @@
+import AppKit
+import Observation
+import SwiftUI
+import ZCodeCore
+
+@main
+struct ZCodeMacApp: App {
+  @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+  private let viewModel = AppViewModel()
+
+  var body: some Scene {
+    WindowGroup {
+      RootWorkspaceView(viewModel: viewModel)
+        .frame(minWidth: 980, minHeight: 640)
+    }
+    .windowToolbarStyle(.unified(showsTitle: true))
+    .defaultSize(width: 1280, height: 820)
+    .commands {
+      CommandGroup(replacing: .newItem) {
+        Button("New Task") {
+          viewModel.startNewConversation()
+        }
+        .keyboardShortcut("n", modifiers: .command)
+
+        Button("Open Workspace Folder…") {
+          viewModel.openWorkspacePanel()
+        }
+        .keyboardShortcut("o", modifiers: .command)
+      }
+
+      CommandMenu("Workspace") {
+        Button(viewModel.showInspector ? "Hide Inspector" : "Show Inspector") {
+          withAnimation(.easeInOut(duration: 0.18)) {
+            viewModel.showInspector.toggle()
+          }
+        }
+        .keyboardShortcut("i", modifiers: .command)
+
+        Button(viewModel.showTerminal ? "Hide Terminal" : "Show Terminal") {
+          withAnimation(.easeInOut(duration: 0.18)) {
+            viewModel.toggleTerminal()
+          }
+        }
+        .keyboardShortcut("t", modifiers: .command)
+
+        Divider()
+
+        Button("Toggle Token Saver") {
+          let next: TokenOptimizationMode = viewModel.preferences.tokenOptimizationMode == .saver ? .standard : .saver
+          viewModel.setTokenOptimizationMode(next)
+        }
+        .keyboardShortcut("e", modifiers: [.command, .shift])
+
+        Button("Compact Context Now") {
+          viewModel.runMicrocompactNow()
+        }
+        .keyboardShortcut("k", modifiers: [.command, .shift])
+
+        Divider()
+
+        Button("Refresh Workspace & Telemetry") {
+          viewModel.reloadFromDisk()
+        }
+        .keyboardShortcut("r", modifiers: .command)
+      }
+    }
+
+    Settings {
+      SettingsView(viewModel: viewModel)
+    }
+  }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    NSApplication.shared.setActivationPolicy(.regular)
+    NSApplication.shared.activate(ignoringOtherApps: true)
+  }
+
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    false
+  }
+}
+
+@MainActor
+@Observable
+final class SplitVisibilityState {
+  var visibility: NavigationSplitViewVisibility = .all
+}
+
+struct RootWorkspaceView: View {
+  @Bindable var viewModel: AppViewModel
+  private let splitState = SplitVisibilityState()
+
+  var body: some View {
+    @Bindable var splitBindable = splitState
+    NavigationSplitView(columnVisibility: $splitBindable.visibility) {
+      SidebarView(viewModel: viewModel)
+        .navigationSplitViewColumnWidth(min: 230, ideal: 265, max: 320)
+    } detail: {
+      HSplitView {
+        VStack(spacing: 0) {
+          mainContent
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+          if viewModel.showTerminal {
+            Divider()
+            NativeTerminalDrawerView(viewModel: viewModel)
+              .frame(minHeight: 160, idealHeight: 220, maxHeight: 320)
+          }
+        }
+
+        if viewModel.showInspector {
+          WorkspaceInspectorView(viewModel: viewModel)
+            .frame(minWidth: 250, idealWidth: 280, maxWidth: 340)
+        }
+      }
+    }
+    .navigationTitle(viewModel.activeWorkspaceName)
+    .navigationSubtitle(viewModel.workspaceSnapshot?.gitBranch.map { "⎇ \($0)" } ?? viewModel.selectedWorkspacePath)
+    .toolbar {
+      ToolbarItemGroup(placement: .navigation) {
+        Picker("Section", selection: $viewModel.activeSection) {
+          ForEach(WorkspaceSection.allCases) { section in
+            Label(section.title, systemImage: section.symbolName)
+              .tag(section)
+          }
+        }
+        .pickerStyle(.segmented)
+        .help("Switch between Chat, Token Telemetry, and Code Outline")
+      }
+
+      ToolbarItemGroup(placement: .primaryAction) {
+        Button {
+          let next: TokenOptimizationMode = viewModel.preferences.tokenOptimizationMode == .saver ? .standard : .saver
+          viewModel.setTokenOptimizationMode(next)
+        } label: {
+          HStack(spacing: 5) {
+            Image(systemName: viewModel.preferences.tokenOptimizationMode == .saver ? "bolt.circle.fill" : "bolt.circle")
+              .foregroundStyle(viewModel.preferences.tokenOptimizationMode == .saver ? Color.green : Color.secondary)
+            Text(viewModel.preferences.tokenOptimizationMode.displayName)
+              .font(.system(size: 12, weight: .medium))
+          }
+        }
+        .help("Toggle Token Saver mode (synced with ~/.zcode/v2/setting.json)")
+
+        Button {
+          withAnimation(.easeInOut(duration: 0.16)) {
+            viewModel.toggleTerminal()
+          }
+        } label: {
+          Image(systemName: "terminal")
+        }
+        .help("Toggle Native PTY Terminal (⌘T)")
+
+        Button {
+          withAnimation(.easeInOut(duration: 0.16)) {
+            viewModel.showInspector.toggle()
+          }
+        } label: {
+          Image(systemName: "sidebar.right")
+        }
+        .help("Toggle Workspace Inspector (⌘I)")
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var mainContent: some View {
+    switch viewModel.activeSection {
+    case .chat:
+      ConversationView(viewModel: viewModel)
+    case .telemetry:
+      TokenTelemetryView(viewModel: viewModel)
+    case .outline:
+      OutlineExplorerView(viewModel: viewModel)
+    }
+  }
+}
