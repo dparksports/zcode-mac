@@ -47,10 +47,13 @@ struct ConversationView: View {
         .background(Circle().fill(Color.accentColor.opacity(0.1)))
 
       VStack(spacing: 6) {
-        Text("ZCode Native for macOS")
-          .font(.system(size: 22, weight: .semibold))
-        Text("Zero Electron · Native Swift 6 · Shared ~/.zcode/ State · Token Saver Ready")
-          .font(.system(size: 13))
+        Text("ZCode Native")
+          .font(.system(size: 24, weight: .semibold))
+        Text("Ludicrously fast, token-optimized ZCode — native for Apple Macs.")
+          .font(.system(size: 14, weight: .medium))
+          .foregroundStyle(.primary.opacity(0.85))
+        Text("Zero Electron · Pure Swift 6 · Shared ~/.zcode/ State · Token Saver Ready")
+          .font(.system(size: 12))
           .foregroundStyle(.secondary)
       }
 
