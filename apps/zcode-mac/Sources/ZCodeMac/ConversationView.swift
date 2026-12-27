@@ -386,12 +386,9 @@ private struct ComposerBarView: View {
 
           Spacer()
 
-          // Coding Plan Usage Remaining Ring & Popover
+          // Coding Plan Usage Remaining Ring & Hover/Click Popover
           Button {
-            viewModel.showQuotaPopover.toggle()
-            if viewModel.showQuotaPopover {
-              viewModel.refreshCodingPlanQuota(force: false)
-            }
+            viewModel.toggleQuotaPopoverPinned()
           } label: {
             ZStack {
               Circle()
@@ -412,9 +409,18 @@ private struct ComposerBarView: View {
             .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
           }
           .buttonStyle(.plain)
-          .help("Coding Plan Usage Remaining")
+          .help(viewModel.quotaTooltipSummary)
+          .onHover { hovering in
+            viewModel.setQuotaButtonHovering(hovering)
+          }
+          .onChange(of: viewModel.showQuotaPopover) { _, _ in
+            viewModel.handleQuotaPopoverDismissed()
+          }
           .popover(isPresented: $viewModel.showQuotaPopover, arrowEdge: .top) {
             UsageRemainingPopoverView(viewModel: viewModel)
+              .onHover { hovering in
+                viewModel.setQuotaPopoverHovering(hovering)
+              }
           }
 
           if viewModel.engineMode == .nativeSwiftDirect {
