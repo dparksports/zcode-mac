@@ -175,6 +175,7 @@ public final class AppViewModel {
   public var tasks: [TaskRecord] = []
   public var tasksByWorkspace: [String: [TaskRecord]] = [:]
   public var expandedProjectPaths: Set<String> = []
+  public var isTasksSectionExpanded: Bool = true
   public var selectedTaskID: String?
   public var subagentRuns: [SubagentRunRecord] = []
   private var activeNativeSessionID: String = "native_\(UUID().uuidString)"
@@ -273,6 +274,12 @@ public final class AppViewModel {
       self.interfaceZoom = savedZoom
     } else {
       self.interfaceZoom = .z100
+    }
+
+    if defaults.object(forKey: "zcode.mac.tasksSectionExpanded") != nil {
+      self.isTasksSectionExpanded = defaults.bool(forKey: "zcode.mac.tasksSectionExpanded")
+    } else {
+      self.isTasksSectionExpanded = true
     }
 
     self.zaiAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .zai)
@@ -749,7 +756,51 @@ public final class AppViewModel {
 
   public var activeWorkspaceName: String {
     guard !selectedWorkspacePath.isEmpty else { return "No Workspace" }
+    let std = URL(fileURLWithPath: selectedWorkspacePath).standardizedFileURL.path
+    let defaultStd = ZCodeStoragePaths.defaultWorkspaceURL.standardizedFileURL.path
+    let isRegisteredProject = projects.contains { $0.rootPath == std }
+    if std == defaultStd && !isRegisteredProject {
+      return "Tasks"
+    }
     return URL(fileURLWithPath: selectedWorkspacePath).lastPathComponent
+  }
+
+  /// Tasks whose `workspacePath` is not associated with any registered project (matching upstream 4.2.0 `projectId: null`).
+  public var unassignedTasks: [TaskRecord] {
+    ZCodeTaskGrouping.unassignedTasks(
+      from: tasksByWorkspace,
+      registeredProjectPaths: Set(projects.map(\.rootPath)),
+      filter: sidebarFilter
+    )
+  }
+
+  public func toggleTasksSectionExpanded() {
+    isTasksSectionExpanded.toggle()
+    defaults.set(isTasksSectionExpanded, forKey: "zcode.mac.tasksSectionExpanded")
+  }
+
+  /// Starts a fresh task under the unassigned **Tasks** category (`~/.zcode/workspace/default`)
+  /// without registering that folder as a project.
+  public func startNewUnassignedTask() {
+    cancelGeneration()
+    let defaultURL = ZCodeStoragePaths.defaultWorkspaceURL.standardizedFileURL
+    try? FileManager.default.createDirectory(at: defaultURL, withIntermediateDirectories: true)
+    let std = defaultURL.path
+    selectedWorkspacePath = std
+    isTasksSectionExpanded = true
+    defaults.set(true, forKey: "zcode.mac.tasksSectionExpanded")
+    refreshWorkspaceSnapshot()
+    refreshWorkspaceFiles()
+    selectedTaskID = nil
+    subagentRuns = []
+    activeNativeSessionID = "native_\(UUID().uuidString)"
+    messages = []
+    contextUsage = ContextUsageState(contextWindow: DirectProviderKind.contextWindow(forModel: directModel))
+    statusBanner = nil
+    activeSection = .chat
+    if showTerminal {
+      restartTerminal()
+    }
   }
 
   public func reloadFromDisk() {
