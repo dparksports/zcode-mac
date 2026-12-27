@@ -170,11 +170,13 @@ public final class AppViewModel {
 
   // Workspaces & tasks (native sessions + RO ~/.zcode/v2/tasks-index.sqlite)
   public var projects: [WorkspaceProject] = []
+  public var removedProjects: [WorkspaceProject] = []
   public var selectedWorkspacePath: String = ""
   public var tasks: [TaskRecord] = []
   public var tasksByWorkspace: [String: [TaskRecord]] = [:]
   public var expandedProjectPaths: Set<String> = []
   public var selectedTaskID: String?
+  public var subagentRuns: [SubagentRunRecord] = []
   private var activeNativeSessionID: String = "native_\(UUID().uuidString)"
 
   // New Project sheet state
@@ -263,6 +265,7 @@ public final class AppViewModel {
     self.bigmodelAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .bigmodel)
     self.contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: initialModel)
 
+    nativeSessionStore.reconcileStaleRunningSubagents()
     reloadFromDisk()
     reloadCapabilities()
     refreshMarketplaceOnline(silent: true)
@@ -703,6 +706,7 @@ public final class AppViewModel {
   public func reloadFromDisk() {
     preferences = settingsStore.load()
     let hiddenPaths = nativeSessionStore.loadHiddenProjectPaths()
+    removedProjects = nativeSessionStore.loadRemovedProjects()
     let nativeProjects = nativeSessionStore.loadProjects()
     var loadedProjects: [WorkspaceProject] = []
     var seenPaths = Set<String>()
@@ -916,6 +920,7 @@ public final class AppViewModel {
       expandedProjectPaths.insert(std)
     }
     selectedTaskID = nil
+    subagentRuns = []
     activeNativeSessionID = "native_\(UUID().uuidString)"
     messages = []
     contextUsage = ContextUsageState(contextWindow: DirectProviderKind.contextWindow(forModel: directModel))
@@ -935,16 +940,36 @@ public final class AppViewModel {
 
   public func togglePinProject(_ project: WorkspaceProject) {
     nativeSessionStore.setProjectPinned(rootPath: project.rootPath, name: project.name, pinned: !project.pinned)
+    nativeSessionStore.reconcileStaleRunningSubagents()
     reloadFromDisk()
   }
 
   public func removeProjectFromSidebar(_ project: WorkspaceProject) {
+    if selectedWorkspacePath == project.rootPath {
+      ptySession.stop()
+    }
     nativeSessionStore.removeProject(rootPath: project.rootPath, name: project.name)
     projects.removeAll { $0.rootPath == project.rootPath }
     expandedProjectPaths.remove(project.rootPath)
+    removedProjects = nativeSessionStore.loadRemovedProjects()
     if selectedWorkspacePath == project.rootPath, let next = projects.first {
       selectWorkspace(next.rootPath)
     }
+  }
+
+  public func restoreProject(_ project: WorkspaceProject) {
+    nativeSessionStore.restoreProject(rootPath: project.rootPath, name: project.name)
+    nativeSessionStore.reconcileStaleRunningSubagents()
+    reloadFromDisk()
+  }
+
+  public func permanentlyDeleteProject(_ project: WorkspaceProject) {
+    if selectedWorkspacePath == project.rootPath {
+      ptySession.stop()
+    }
+    nativeSessionStore.permanentlyDeleteProject(rootPath: project.rootPath)
+    removedProjects = nativeSessionStore.loadRemovedProjects()
+    reloadTasksForWorkspace(project.rootPath)
   }
 
   public func revealInFinder(_ path: String) {
@@ -1189,6 +1214,7 @@ public final class AppViewModel {
   public func startNewConversation() {
     cancelGeneration()
     selectedTaskID = nil
+    subagentRuns = []
     activeNativeSessionID = "native_\(UUID().uuidString)"
     messages = []
     contextUsage = ContextUsageState()
@@ -1212,9 +1238,11 @@ public final class AppViewModel {
       messages = restored.isEmpty
         ? [ChatMessage(role: .system, text: "Loaded native session **\(task.title)**.")]
         : restored
+      subagentRuns = nativeSessionStore.loadSubagents(parentSessionID: task.id)
     } else {
       // Fork into a fresh native session ID if the user sends follow-ups, keeping CLI DB read-only.
       activeNativeSessionID = "native_\(UUID().uuidString)"
+      subagentRuns = []
       let historical = taskStore.loadCLISessionMessages(sessionID: task.id)
       if historical.isEmpty {
         messages = [
@@ -1763,7 +1791,10 @@ public final class AppViewModel {
       memories: memories,
       tokenMode: tokenMode,
       interactionMode: interactionMode,
-      maxTurns: maxTurns
+      maxTurns: maxTurns,
+      parentSessionID: activeNativeSessionID,
+      allowSubagentSpawn: true,
+      sessionStore: nativeSessionStore
     )
     for try await event in stream {
       switch event {
@@ -1784,6 +1815,8 @@ public final class AppViewModel {
           }
         }
         appendAssistantTool(id: assistantID, tool: tool)
+      case .subagentUpdated(let record):
+        upsertSubagentRun(record)
       case .usage(let input, let output, let cacheRead, let cacheWrite):
         contextUsage.inputTokens += input
         contextUsage.outputTokens += output
@@ -1797,6 +1830,120 @@ public final class AppViewModel {
         loopDetectedNotice = "Paused after repeating \(toolName) \(repeats) times with identical arguments."
       case .finished:
         break
+      }
+    }
+  }
+
+  public func upsertSubagentRun(_ record: SubagentRunRecord) {
+    if let idx = subagentRuns.firstIndex(where: { $0.id == record.id }) {
+      subagentRuns[idx] = record
+    } else {
+      subagentRuns.append(record)
+    }
+  }
+
+  /// Resumes an interrupted or failed subagent from its persisted SQLite message history.
+  public func resumeSubagent(_ record: SubagentRunRecord) {
+    guard record.status.canResume else { return }
+    Task {
+      let provider = directProvider
+      let endpointURL = directEndpoint
+      let manualKey = directAPIKey
+      let effort = reasoningEffort
+      let (resolvedKey, _) = (try? await resolveRuntimeKey(
+        provider: provider,
+        manualAPIKey: manualKey,
+        forceRefreshPAT: false
+      )) ?? (nil, false)
+      guard let apiKey = resolvedKey, !apiKey.isEmpty else {
+        authErrorMessage = "No active credentials configured to resume subagent."
+        return
+      }
+      let targetModel = record.model.isEmpty ? directModel : record.model
+      let childConfig = DirectLLMConfig(
+        provider: provider,
+        endpointURL: endpointURL,
+        model: targetModel,
+        apiKey: apiKey,
+        reasoningEffort: effort
+      )
+
+      var updated = record
+      updated.status = .running
+      updated.errorMessage = nil
+      upsertSubagentRun(updated)
+
+      var history = nativeSessionStore.loadSubagentMessages(id: record.id)
+      if history.isEmpty {
+        history = [ChatMessage(role: .user, text: record.prompt)]
+      }
+      history.append(
+        ChatMessage(
+          role: .user,
+          text: "Continue where you left off and finish the task concisely."
+        )
+      )
+      try? nativeSessionStore.saveSubagent(updated, messages: history)
+
+      let profile = NativeCapabilitiesStore.resolveSubagentProfile(named: record.subagentType)
+      let childMode: AgentInteractionMode = record.isReadOnly ? .plan : interactionMode
+      let allowedTools: Set<String>? = profile.allowedTools.map(Set.init) ?? (record.isReadOnly ? SubagentProfile.readOnlyToolNames : nil)
+      var resumedText = ""
+      var childTools = record.toolCalls
+
+      do {
+        let stream = NativeAgentEngine.runAgentLoop(
+          config: childConfig,
+          workspacePath: record.workspacePath,
+          workspaceSnapshot: workspaceSnapshot,
+          history: history,
+          tokenMode: preferences.tokenOptimizationMode,
+          interactionMode: childMode,
+          maxTurns: 24,
+          parentSessionID: record.parentSessionID,
+          allowSubagentSpawn: false,
+          extraSystemPrompt: profile.systemPrompt,
+          allowedToolNames: allowedTools
+        )
+        for try await event in stream {
+          switch event {
+          case .textDelta(let delta):
+            resumedText += delta
+          case .toolResult(let tool):
+            childTools.append(tool)
+            updated.toolCalls = childTools
+            upsertSubagentRun(updated)
+          default:
+            break
+          }
+        }
+        updated.status = .completed
+        updated.endedAt = Date()
+        updated.toolCalls = childTools
+        let finalSummary = resumedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.summary = finalSummary.isEmpty ? updated.summary : finalSummary
+        history.append(
+          ChatMessage(
+            role: .assistant,
+            text: finalSummary,
+            model: childConfig.model,
+            toolCalls: childTools
+          )
+        )
+        try? nativeSessionStore.saveSubagent(updated, messages: history)
+        upsertSubagentRun(updated)
+      } catch is CancellationError {
+        updated.status = .interrupted
+        updated.endedAt = Date()
+        updated.errorMessage = "Interrupted again before completion."
+        try? nativeSessionStore.saveSubagent(updated, messages: history)
+        upsertSubagentRun(updated)
+      } catch {
+        updated.status = .failed
+        updated.endedAt = Date()
+        updated.errorMessage = error.localizedDescription
+        try? nativeSessionStore.saveSubagent(updated, messages: history)
+        upsertSubagentRun(updated)
       }
     }
   }
