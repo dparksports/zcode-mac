@@ -81,9 +81,9 @@ struct SidebarView: View {
               viewModel.selectTask(task)
             } label: {
               HStack(spacing: 8) {
-                Image(systemName: task.pinned ? "pin.fill" : "text.bubble")
+                Image(systemName: task.pinned ? "pin.fill" : (task.source == .native ? "sparkles" : "text.bubble"))
                   .font(.system(size: 11))
-                  .foregroundStyle(task.pinned ? Color.orange : .secondary)
+                  .foregroundStyle(task.pinned ? Color.orange : (task.source == .native ? Color.accentColor : .secondary))
                 VStack(alignment: .leading, spacing: 2) {
                   Text(task.title)
                     .font(.system(size: 12.5, weight: viewModel.selectedTaskID == task.id ? .semibold : .regular))

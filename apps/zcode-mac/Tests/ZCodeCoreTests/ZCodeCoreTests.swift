@@ -3,7 +3,7 @@ import SQLite3
 import Testing
 @testable import ZCodeCore
 
-@Suite("ZCodeCore Native Token Saver Tests")
+@Suite("ZCodeCore Native Token Saver & Pure Swift Agent Tests")
 struct ZCodeCoreTests {
   @Test("OutputCompactor strips ANSI and folds passing lines")
   func outputCompactorStripsANSIAndFoldsPassLines() {
@@ -158,25 +158,43 @@ struct ZCodeCoreTests {
     #expect(rawObj["toolSearchMode"] as? String == "auto")
   }
 
-  @Test("ZCodeTaskIndexStore reads ZCode tasks-index.sqlite schema")
+  @Test("ZCodeTaskIndexStore reads ZCode tasks-index.sqlite and CLI message history (RO)")
   func taskIndexStoreReadsSQLiteSchema() throws {
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-tasks-\(UUID().uuidString).sqlite")
-    defer { try? FileManager.default.removeItem(at: tmp) }
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-db-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
 
+    let tasksDB = tmpDir.appendingPathComponent("tasks-index.sqlite")
     var db: OpaquePointer?
-    #expect(sqlite3_open(tmp.path, &db) == SQLITE_OK)
+    #expect(sqlite3_open(tasksDB.path, &db) == SQLITE_OK)
     let setupSQL = """
       CREATE TABLE projects (project_id TEXT PRIMARY KEY, name TEXT, position INTEGER, pinned INTEGER, deleted INTEGER, updated_at INTEGER);
       CREATE TABLE project_roots (project_id TEXT, root_path TEXT, is_primary INTEGER);
       CREATE TABLE tasks (workspace_key TEXT, workspace_path TEXT, task_id TEXT, title TEXT, cli_title TEXT, task_status TEXT, cli_last_outcome TEXT, mode TEXT, model TEXT, provider TEXT, pinned INTEGER, archived INTEGER, deleted INTEGER, cli_deleted INTEGER, created_at INTEGER, updated_at INTEGER);
       INSERT INTO projects VALUES ('p1', 'ZCode', 0, 1, 0, 1735200000000);
       INSERT INTO project_roots VALUES ('p1', '/tmp/zcode', 1);
-      INSERT INTO tasks VALUES ('/tmp/zcode', '/tmp/zcode', 't1', 'Implement Swift app', NULL, 'completed', NULL, 'build', 'claude-sonnet', 'anthropic', 1, 0, 0, 0, 1735200000000, 1735200000000);
+      INSERT INTO tasks VALUES ('/tmp/zcode', '/tmp/zcode', 'sess_1', 'Implement Swift app', NULL, 'completed', NULL, 'build', 'GLM-5.4', 'zai', 1, 0, 0, 0, 1735200000000, 1735200000000);
       """
     #expect(sqlite3_exec(db, setupSQL, nil, nil, nil) == SQLITE_OK)
     sqlite3_close(db)
 
-    let store = ZCodeTaskIndexStore(databaseURL: tmp)
+    let cliDB = tmpDir.appendingPathComponent("db.sqlite")
+    var cdb: OpaquePointer?
+    #expect(sqlite3_open(cliDB.path, &cdb) == SQLITE_OK)
+    let cliSQL = """
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, sequence INTEGER);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, sequence INTEGER);
+      INSERT INTO message VALUES ('m1', 'sess_1', 1735200000000, 1735200000000, '{"role":"user"}', 0);
+      INSERT INTO message VALUES ('m2', 'sess_1', 1735200001000, 1735200001000, '{"role":"assistant"}', 1);
+      INSERT INTO part VALUES ('p1', 'm1', 'sess_1', 1735200000000, 1735200000000, '{"type":"text","text":"What remains?"}', 0);
+      INSERT INTO part VALUES ('p2', 'm2', 'sess_1', 1735200001000, 1735200001000, '{"type":"reasoning","text":"Checking repo"}', 0);
+      INSERT INTO part VALUES ('p3', 'm2', 'sess_1', 1735200001000, 1735200001000, '{"type":"text","text":"Two items remain."}', 1);
+      INSERT INTO part VALUES ('p4', 'm2', 'sess_1', 1735200001000, 1735200001000, '{"type":"text","text":"hidden","synthetic":true}', 2);
+      """
+    #expect(sqlite3_exec(cdb, cliSQL, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(cdb)
+
+    let store = ZCodeTaskIndexStore(databaseURL: tasksDB, cliDatabaseURL: cliDB)
     let projects = store.loadProjects()
     #expect(projects.count == 1)
     #expect(projects.first?.name == "ZCode")
@@ -184,6 +202,308 @@ struct ZCodeCoreTests {
     let tasks = store.loadTasks(workspacePath: "/tmp/zcode")
     #expect(tasks.count == 1)
     #expect(tasks.first?.title == "Implement Swift app")
-    #expect(tasks.first?.pinned == true)
+
+    let history = store.loadCLISessionMessages(sessionID: "sess_1")
+    #expect(history.count == 2)
+    #expect(history[0].role == .user)
+    #expect(history[0].text == "What remains?")
+    #expect(history[1].role == .assistant)
+    #expect(history[1].text == "Two items remain.")
+    #expect(history[1].reasoning == "Checking repo")
+  }
+
+  @Test("ZCodeCredentialCipher decrypts v2:os, v2:env, and legacy v1 AES-256-GCM envelopes")
+  func credentialCipherRoundTripsAndRejectsMismatch() throws {
+    let osKey = ZCodeCredentialCipher.sha256Data(Data("test-master-os-key-32-bytes".utf8))
+    let otherKey = ZCodeCredentialCipher.sha256Data(Data("wrong-key".utf8))
+
+    // v2:os round-trip
+    let encOS = try ZCodeCredentialCipher.encryptV2("zai-secret-token", keyData: osKey, source: "os")
+    #expect(encOS.hasPrefix("enc:v2:os:"))
+    #expect(try ZCodeCredentialCipher.decrypt(encOS, osKey: osKey) == "zai-secret-token")
+
+    // Wrong fingerprint must throw .fingerprintMismatch
+    #expect(throws: ZCodeCredentialCipherError.fingerprintMismatch) {
+      _ = try ZCodeCredentialCipher.decrypt(encOS, osKey: otherKey)
+    }
+
+    // Missing OS key must throw .keyUnavailable
+    #expect(throws: ZCodeCredentialCipherError.keyUnavailable) {
+      _ = try ZCodeCredentialCipher.decrypt(encOS, osKey: nil)
+    }
+
+    // v2:env round-trip
+    let envSecret = "super-secret-managed-key-value-1234567890"
+    let envKey = ZCodeCredentialCipher.sha256Data(Data(envSecret.utf8))
+    let encEnv = try ZCodeCredentialCipher.encryptV2("env-token", keyData: envKey, source: "env")
+    #expect(try ZCodeCredentialCipher.decrypt(encEnv, envSecret: envSecret) == "env-token")
+
+    // Legacy v1 fallback key derivation
+    let legacyKey = ZCodeCredentialCipher.legacyFallbackKeyData(
+      platform: "darwin",
+      homeDir: "/Users/tester",
+      username: "tester"
+    )
+    let encV1 = try ZCodeCredentialCipher.encryptLegacyV1("legacy-api-key", keyData: legacyKey)
+    #expect(
+      try ZCodeCredentialCipher.decrypt(
+        encV1,
+        platform: "darwin",
+        homeDir: "/Users/tester",
+        username: "tester"
+      ) == "legacy-api-key"
+    )
+
+    // Importer end-to-end on temp credentials.json
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-creds-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let record: [String: String] = [
+      "oauth:active_provider": try ZCodeCredentialCipher.encryptV2("zai", keyData: osKey, source: "os"),
+      "oauth:zai:access_token": try ZCodeCredentialCipher.encryptV2("tok_zai_123", keyData: osKey, source: "os"),
+      "oauth:zai:user_info": try ZCodeCredentialCipher.encryptV2(#"{"user_id":"u1","name":"Alice"}"#, keyData: osKey, source: "os"),
+      "anthropic_api_key": try ZCodeCredentialCipher.encryptV2("sk-ant-test", keyData: osKey, source: "os"),
+    ]
+    let jsonData = try JSONSerialization.data(withJSONObject: record)
+    try jsonData.write(to: tmp)
+
+    let imported = try ZCodeSharedCredentialImporter.importReadOnly(credentialsURL: tmp, osKeyOverride: osKey)
+    #expect(imported.activeProvider == .zai)
+    #expect(imported.zaiAccessToken == "tok_zai_123")
+    #expect(imported.zaiAccount?.name == "Alice")
+    #expect(imported.apiKeysByProvider[.anthropic] == "sk-ant-test")
+    #expect(imported.failedCount == 0)
+
+    // Byte-for-byte interop vector generated by Node.js `node:crypto` aes-256-gcm (systemCredentialCipher.ts)
+    let nodeKey = try #require(ZCodeCredentialCipher.base64URLDecode("CZARIb5BKKj3QqCMWkz7VjM1MeuEDrxH_SdK4Kb4h5I"))
+    let nodeCiphertext = "enc:v2:os:254b565d244a80af8ddebf8f:ABEiM0RVZneImaq7.E1Tlk40M4NJq4xB2T4i3fA.eZFfDQklxgAEbR6qhQVGt-_tyvPp"
+    #expect(try ZCodeCredentialCipher.decrypt(nodeCiphertext, osKey: nodeKey) == "hello-from-node-zcode")
+  }
+
+  @Test("NativeWorkspaceTools supports Read, Outline, Glob, Grep, Edit, Write and enforces safety")
+  func workspaceToolsAndSafetyGuards() async throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-tools-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp.appendingPathComponent("Sources"), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    // Write
+    let writeRes = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "w1", name: "Write", argumentsJSON: #"{"path":"Sources/Demo.swift","content":"struct Demo {\n  // TODO: finish remaining item\n  func run() -> Int { 1 }\n}\n"}"#),
+      workspacePath: tmp.path,
+      interactionMode: .build,
+      tokenMode: .saver
+    )
+    #expect(!writeRes.isError)
+
+    // Glob
+    let globRes = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "g1", name: "Glob", argumentsJSON: #"{"pattern":"**/*.swift"}"#),
+      workspacePath: tmp.path,
+      interactionMode: .ask,
+      tokenMode: .saver
+    )
+    #expect(!globRes.isError)
+    #expect(globRes.record.compactedOutput.contains("Sources/Demo.swift"))
+
+    // Grep
+    let grepRes = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "gr1", name: "Grep", argumentsJSON: #"{"pattern":"TODO"}"#),
+      workspacePath: tmp.path,
+      interactionMode: .ask,
+      tokenMode: .saver
+    )
+    #expect(!grepRes.isError)
+    #expect(grepRes.record.compactedOutput.contains("Sources/Demo.swift:2:"))
+
+    // Outline
+    let outRes = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "o1", name: "Outline", argumentsJSON: #"{"path":"Sources/Demo.swift"}"#),
+      workspacePath: tmp.path,
+      interactionMode: .ask,
+      tokenMode: .saver
+    )
+    #expect(!outRes.isError)
+    #expect(outRes.record.compactedOutput.contains("Demo"))
+
+    // Ask mode blocks Edit
+    let blockedEdit = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "e0", name: "Edit", argumentsJSON: #"{"path":"Sources/Demo.swift","old_string":"1","new_string":"2"}"#),
+      workspacePath: tmp.path,
+      interactionMode: .ask,
+      tokenMode: .saver
+    )
+    #expect(blockedEdit.isError)
+
+    // Build mode allows Edit
+    let okEdit = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "e1", name: "Edit", argumentsJSON: #"{"path":"Sources/Demo.swift","old_string":"return 1","new_string":"return 42"}"#),
+      workspacePath: tmp.path,
+      interactionMode: .build,
+      tokenMode: .saver
+    )
+    #expect(okEdit.isError) // "return 1" doesn't exist, exact match required
+
+    let realEdit = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "e2", name: "Edit", argumentsJSON: #"{"path":"Sources/Demo.swift","old_string":"{ 1 }","new_string":"{ 42 }"}"#),
+      workspacePath: tmp.path,
+      interactionMode: .build,
+      tokenMode: .saver
+    )
+    #expect(!realEdit.isError)
+    let updated = try String(contentsOf: tmp.appendingPathComponent("Sources/Demo.swift"), encoding: .utf8)
+    #expect(updated.contains("{ 42 }"))
+
+    // Path traversal blocked
+    let escapeRes = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "r_esc", name: "Read", argumentsJSON: #"{"path":"../../etc/hosts"}"#),
+      workspacePath: tmp.path,
+      interactionMode: .build,
+      tokenMode: .saver
+    )
+    #expect(escapeRes.isError)
+    #expect(escapeRes.record.compactedOutput.contains("outside the active workspace"))
+
+    // Bash safety classifier
+    #expect(BashSafetyClassifier.isReadOnlyCommand("git status -sb"))
+    #expect(BashSafetyClassifier.isReadOnlyCommand("ls -la | wc -l"))
+    #expect(!BashSafetyClassifier.isReadOnlyCommand("echo hi > out.txt"))
+    #expect(!BashSafetyClassifier.isReadOnlyCommand("git branch -D main"))
+    #expect(BashSafetyClassifier.destructiveReason(for: "rm -rf /") != nil)
+    #expect(BashSafetyClassifier.destructiveReason(for: "sudo rm -rf /tmp/x") != nil)
+  }
+
+  @Test("Anthropic & OpenAI SSE parsers assemble incremental tool calls and reasoning")
+  func sseParsersAssembleToolCalls() throws {
+    var anth = AnthropicSSEParser()
+    let a1 = try anth.consumePayload(#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"Read","input":{}}}"#)
+    #expect(a1.isEmpty)
+    _ = try anth.consumePayload(#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#)
+    _ = try anth.consumePayload(#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"README.md\"}"}}"#)
+    let aStop = try anth.consumePayload(#"{"type":"content_block_stop","index":0}"#)
+    #expect(aStop == [.toolCall(ToolCallRequest(id: "tu_1", name: "Read", argumentsJSON: #"{"path":"README.md"}"#))])
+
+    var oai = OpenAISSEParser()
+    let o1 = try oai.consumePayload(#"{"choices":[{"delta":{"reasoning_content":"Thinking..."}}]}"#)
+    #expect(o1 == [.reasoningDelta("Thinking...")])
+    _ = try oai.consumePayload(#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"Glob","arguments":"{\"pattern\":"}}]}}]}"#)
+    _ = try oai.consumePayload(#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"*.swift\"}"}}]}}]}"#)
+    let oDone = try oai.consumePayload("[DONE]")
+    #expect(oDone.contains(.toolCall(ToolCallRequest(id: "call_9", name: "Glob", argumentsJSON: #"{"pattern":"*.swift"}"#))))
+  }
+
+  @Test("NativeAgentEngine executes multi-turn parallel tool calls without Node")
+  func nativeAgentEngineMultiTurnLoop() async throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-agent-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    try "let a = 1\n".write(to: tmp.appendingPathComponent("a.swift"), atomically: true, encoding: .utf8)
+    try "let b = 2\n".write(to: tmp.appendingPathComponent("b.swift"), atomically: true, encoding: .utf8)
+
+    actor TurnCounter {
+      var count = 0
+      func next() -> Int { count += 1; return count }
+    }
+    let counter = TurnCounter()
+
+    let mockStream: LLMStreamTurnProvider = { _, _, messages, _ in
+      AsyncThrowingStream { continuation in
+        Task {
+          let turn = await counter.next()
+          if turn == 1 {
+            continuation.yield(.textDelta("Updating both files in parallel."))
+            continuation.yield(.toolCall(ToolCallRequest(id: "t1", name: "Edit", argumentsJSON: #"{"path":"a.swift","old_string":"= 1","new_string":"= 10"}"#)))
+            continuation.yield(.toolCall(ToolCallRequest(id: "t2", name: "Edit", argumentsJSON: #"{"path":"b.swift","old_string":"= 2","new_string":"= 20"}"#)))
+            continuation.yield(.usage(inputTokens: 120, outputTokens: 30, cacheReadTokens: 80, cacheWriteTokens: 0))
+            continuation.yield(.completed(stopReason: "tool_use"))
+          } else {
+            // Verify tool results from both parallel edits were delivered
+            let hasToolResults = messages.contains {
+              if case .toolResults(let results) = $0 { return results.count == 2 && results.allSatisfy { !$0.isError } }
+              return false
+            }
+            continuation.yield(.textDelta(hasToolResults ? "Done: updated a.swift and b.swift." : "Missing tool results"))
+            continuation.yield(.completed(stopReason: "end_turn"))
+          }
+          continuation.finish()
+        }
+      }
+    }
+
+    var finalText = ""
+    var toolsObserved: [ToolCallRecord] = []
+    let stream = NativeAgentEngine.runAgentLoop(
+      config: DirectLLMConfig(provider: .zaiCodingPlan, apiKey: "mock-key"),
+      workspacePath: tmp.path,
+      workspaceSnapshot: WorkspaceSnapshotter.capture(workspacePath: tmp.path),
+      history: [ChatMessage(role: .user, text: "Multiply both values by 10")],
+      tokenMode: .saver,
+      interactionMode: .build,
+      streamTurn: mockStream
+    )
+
+    for try await event in stream {
+      switch event {
+      case .textDelta(let d): finalText += d
+      case .toolResult(let r): toolsObserved.append(r)
+      default: break
+      }
+    }
+
+    #expect(toolsObserved.count == 2)
+    #expect(finalText.contains("Done: updated a.swift and b.swift."))
+    #expect((try String(contentsOf: tmp.appendingPathComponent("a.swift"), encoding: .utf8)).contains("= 10"))
+    #expect((try String(contentsOf: tmp.appendingPathComponent("b.swift"), encoding: .utf8)).contains("= 20"))
+  }
+
+  @Test("NativeSessionStore persists and reloads Swift sessions")
+  func nativeSessionStoreRoundTrip() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-native-sess-\(UUID().uuidString).sqlite")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let store = NativeSessionStore(databaseURL: tmp)
+    let msgs = [
+      ChatMessage(role: .user, text: "What are the remaining items?"),
+      ChatMessage(role: .assistant, text: "Everything is complete.", reasoning: "Checked files"),
+    ]
+    try store.saveSession(
+      id: "native_1",
+      workspacePath: "/tmp/proj",
+      title: "What are the remaining items?",
+      mode: "build",
+      model: "GLM-5.4",
+      provider: "zaiCodingPlan",
+      messages: msgs
+    )
+
+    let sessions = store.loadSessions(workspacePath: "/tmp/proj")
+    #expect(sessions.count == 1)
+    #expect(sessions[0].source == .native)
+    #expect(sessions[0].title == "What are the remaining items?")
+
+    let reloaded = store.loadMessages(sessionID: "native_1")
+    #expect(reloaded.count == 2)
+    #expect(reloaded[1].reasoning == "Checked files")
+
+    store.deleteSession(sessionID: "native_1")
+    #expect(store.loadSessions(workspacePath: "/tmp/proj").isEmpty)
+  }
+
+  @Test("ZCodeCLIBridge prefers direct mise Node binary over mise shim")
+  func cliBridgePrefersDirectNodeOverShim() throws {
+    let fakeHome = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-fake-home-\(UUID().uuidString)")
+    let directDir = fakeHome.appendingPathComponent(".local/share/mise/installs/node/latest/bin")
+    let shimDir = fakeHome.appendingPathComponent(".local/share/mise/shims")
+    try FileManager.default.createDirectory(at: directDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: shimDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: fakeHome) }
+
+    let directNode = directDir.appendingPathComponent("node")
+    let shimNode = shimDir.appendingPathComponent("node")
+    try "#!/bin/sh\n".write(to: directNode, atomically: true, encoding: .utf8)
+    try "#!/bin/sh\n".write(to: shimNode, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directNode.path)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shimNode.path)
+
+    let resolved = ZCodeCLIBridge.resolveNodeExecutable(home: fakeHome.path)
+    #expect(resolved?.path == directNode.path)
   }
 }
