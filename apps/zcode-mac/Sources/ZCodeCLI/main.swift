@@ -139,6 +139,8 @@ struct ZCodeSwiftCLI {
           fflush(stdout)
         case .toolResult(let tool):
           fputs("\n[\(tool.toolName)] \(tool.summary) (\(tool.durationMs)ms)\n", stderr)
+        case .subagentUpdated(let run):
+          fputs("\n[Subagent:\(run.subagentType)] \(run.title) — \(run.status.displayName) (\(run.model))\n", stderr)
         case .turnLimitReached(let turns):
           fputs("\n[zcode-swift] Reached \(turns)-step turn limit.\n", stderr)
         case .loopDetected(let toolName, let repeats):

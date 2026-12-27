@@ -673,6 +673,7 @@ public enum ToolSummaryCategory: String, Codable, Hashable, Sendable {
   case run
   case explore
   case change
+  case subagent
   case other
 
   public static func category(forToolName name: String) -> ToolSummaryCategory {
@@ -680,6 +681,7 @@ public enum ToolSummaryCategory: String, Codable, Hashable, Sendable {
     case "Bash": return .run
     case "Read", "Outline", "Glob", "Grep": return .explore
     case "Edit", "Write": return .change
+    case "Agent": return .subagent
     default: return .other
     }
   }
@@ -689,6 +691,7 @@ public enum ToolSummaryCategory: String, Codable, Hashable, Sendable {
     case .run: return "terminal"
     case .explore: return "doc.text.magnifyingglass"
     case .change: return "pencil.line"
+    case .subagent: return "cpu"
     case .other: return "wrench"
     }
   }
@@ -698,8 +701,144 @@ public enum ToolSummaryCategory: String, Codable, Hashable, Sendable {
     case .run: return count == 1 ? "Ran 1 command" : "Ran \(count) commands"
     case .explore: return count == 1 ? "Explored 1 item" : "Explored \(count) items"
     case .change: return count == 1 ? "Changed 1 file" : "Changed \(count) files"
+    case .subagent: return count == 1 ? "Ran 1 subagent" : "Ran \(count) subagents"
     case .other: return count == 1 ? "Ran 1 tool" : "Ran \(count) tools"
     }
+  }
+}
+
+// MARK: - Native Concurrent Subagent Types
+
+public enum SubagentStatus: String, Codable, Sendable, Equatable {
+  case queued
+  case running
+  case completed
+  case failed
+  case interrupted
+
+  public var isTerminal: Bool {
+    self == .completed || self == .failed || self == .interrupted
+  }
+
+  public var canResume: Bool {
+    self == .failed || self == .interrupted
+  }
+
+  public var displayName: String {
+    switch self {
+    case .queued: return "Queued"
+    case .running: return "Running"
+    case .completed: return "Completed"
+    case .failed: return "Failed"
+    case .interrupted: return "Interrupted"
+    }
+  }
+}
+
+public struct SubagentProfile: Identifiable, Codable, Hashable, Sendable {
+  public let name: String
+  public let description: String
+  public let systemPrompt: String
+  public let model: String?
+  public let allowedTools: [String]?
+  public let sourcePath: String?
+
+  public var id: String { name.lowercased() }
+
+  public static let readOnlyToolNames: Set<String> = ["Read", "Outline", "Glob", "Grep"]
+
+  public var isReadOnly: Bool {
+    if let tools = allowedTools, !tools.isEmpty {
+      return tools.allSatisfy { Self.readOnlyToolNames.contains($0) }
+    }
+    let lower = name.lowercased()
+    return lower == "explore" || lower == "code search" || lower == "research"
+  }
+
+  public init(
+    name: String,
+    description: String,
+    systemPrompt: String,
+    model: String? = nil,
+    allowedTools: [String]? = nil,
+    sourcePath: String? = nil
+  ) {
+    self.name = name
+    self.description = description
+    self.systemPrompt = systemPrompt
+    self.model = model
+    self.allowedTools = allowedTools
+    self.sourcePath = sourcePath
+  }
+
+  public static let builtInProfiles: [SubagentProfile] = [
+    SubagentProfile(
+      name: "Explore",
+      description: "Fast read-only codebase exploration and search.",
+      systemPrompt: "You are a read-only Explore subagent. Use Outline, Glob, Grep, and targeted Read slices to answer the prompt accurately and concisely with exact file paths and line numbers.",
+      allowedTools: ["Read", "Outline", "Glob", "Grep"]
+    ),
+    SubagentProfile(
+      name: "Code Search",
+      description: "Read-only symbol and usage search across the repository.",
+      systemPrompt: "You are a read-only Code Search subagent. Locate definitions, call sites, and patterns using Grep, Glob, Outline, and Read. Report concise findings with file paths and line numbers.",
+      allowedTools: ["Read", "Outline", "Glob", "Grep"]
+    ),
+    SubagentProfile(
+      name: "general-purpose",
+      description: "General coding and research subagent with workspace tools.",
+      systemPrompt: "You are a focused subagent working on a delegated subtask for a parent agent. Complete the assigned task thoroughly and return a concise summary of findings or changes made.",
+      allowedTools: nil
+    ),
+  ]
+}
+
+public struct SubagentRunRecord: Identifiable, Codable, Hashable, Sendable {
+  public let id: String
+  public let parentSessionID: String
+  public let workspacePath: String
+  public let subagentType: String
+  public let title: String
+  public let prompt: String
+  public let model: String
+  public var status: SubagentStatus
+  public var summary: String?
+  public var errorMessage: String?
+  public let isReadOnly: Bool
+  public let startedAt: Date
+  public var endedAt: Date?
+  public var toolCalls: [ToolCallRecord]
+
+  public init(
+    id: String = "subagent_\(UUID().uuidString)",
+    parentSessionID: String,
+    workspacePath: String,
+    subagentType: String,
+    title: String,
+    prompt: String,
+    model: String,
+    status: SubagentStatus = .queued,
+    summary: String? = nil,
+    errorMessage: String? = nil,
+    isReadOnly: Bool = true,
+    startedAt: Date = Date(),
+    endedAt: Date? = nil,
+    toolCalls: [ToolCallRecord] = []
+  ) {
+    self.id = id
+    self.parentSessionID = parentSessionID
+    self.workspacePath = workspacePath
+    self.subagentType = subagentType
+    self.title = title
+    self.prompt = prompt
+    self.model = model
+    self.status = status
+    self.summary = summary
+    self.errorMessage = errorMessage
+    self.isReadOnly = isReadOnly
+    self.startedAt = startedAt
+    self.endedAt = endedAt
+    self.toolCalls = toolCalls
   }
 }
 

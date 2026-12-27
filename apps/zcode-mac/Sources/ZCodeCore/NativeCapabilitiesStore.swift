@@ -756,22 +756,104 @@ public struct NativeCapabilitiesStore: Sendable {
   }
 
   public static func discoverSubagents() -> [DiscoveredCapabilityItem] {
-    let fm = FileManager.default
-    let dir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".zcode/cli/agents")
-    guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
-      return []
+    loadSubagentProfiles(includeBuiltIns: false).map { profile in
+      DiscoveredCapabilityItem(
+        id: profile.sourcePath ?? profile.id,
+        name: profile.name,
+        detail: String(profile.description.prefix(120)),
+        sourcePath: profile.sourcePath ?? ""
+      )
     }
-    return entries.compactMap { url in
-      guard url.pathExtension == "md" || url.pathExtension == "json" else { return nil }
-      let name = url.deletingPathExtension().lastPathComponent
-      let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-      let detail = text
-        .split(separator: "\n")
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .first { !$0.isEmpty && !$0.hasPrefix("---") }
-        ?? "Subagent profile"
-      return DiscoveredCapabilityItem(id: url.path, name: name, detail: String(detail.prefix(120)), sourcePath: url.path)
-    }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+  }
+
+  /// Parses a subagent profile Markdown file with optional YAML frontmatter (`name`, `description`, `model`, `tools`).
+  public static func parseSubagentProfile(url: URL) -> SubagentProfile? {
+    guard url.pathExtension == "md" else { return nil }
+    guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+    let fallbackName = url.deletingPathExtension().lastPathComponent
+
+    var name = fallbackName
+    var description = "Subagent profile"
+    var model: String?
+    var allowedTools: [String]?
+    var body = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    if body.hasPrefix("---") {
+      let afterOpen = body.dropFirst(3)
+      if let closeRange = afterOpen.range(of: "\n---") {
+        let header = String(afterOpen[..<closeRange.lowerBound])
+        body = String(afterOpen[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        for line in header.split(separator: "\n") {
+          guard let colon = line.firstIndex(of: ":") else { continue }
+          let key = line[..<colon].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+          var val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+          if (val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'")) {
+            val = String(val.dropFirst().dropLast())
+          }
+          switch key {
+          case "name":
+            if !val.isEmpty { name = val }
+          case "description":
+            if !val.isEmpty { description = val }
+          case "model":
+            if !val.isEmpty && val.lowercased() != "inherit" { model = val }
+          case "tools":
+            let cleaned = val.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            let list = cleaned.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if !list.isEmpty { allowedTools = list }
+          default:
+            break
+          }
+        }
+      }
+    } else if let firstLine = body.split(separator: "\n").map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
+      description = String(firstLine.prefix(120))
+    }
+
+    return SubagentProfile(
+      name: name,
+      description: description,
+      systemPrompt: body.isEmpty ? description : body,
+      model: model,
+      allowedTools: allowedTools,
+      sourcePath: url.path
+    )
+  }
+
+  /// Loads built-in subagent profiles merged with user-defined profiles from `~/.zcode/cli/agents`.
+  public static func loadSubagentProfiles(
+    agentsDirectory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".zcode/cli/agents"),
+    includeBuiltIns: Bool = true
+  ) -> [SubagentProfile] {
+    var byID: [String: SubagentProfile] = [:]
+    if includeBuiltIns {
+      for profile in SubagentProfile.builtInProfiles {
+        byID[profile.id] = profile
+      }
+    }
+    let fm = FileManager.default
+    if let entries = try? fm.contentsOfDirectory(at: agentsDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+      for url in entries where url.pathExtension == "md" {
+        if let parsed = parseSubagentProfile(url: url) {
+          byID[parsed.id] = parsed
+        }
+      }
+    }
+    return byID.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+  }
+
+  public static func resolveSubagentProfile(
+    named requested: String?,
+    profiles: [SubagentProfile]? = nil
+  ) -> SubagentProfile {
+    let available = profiles ?? loadSubagentProfiles()
+    if let requested = requested?.trimmingCharacters(in: .whitespacesAndNewlines), !requested.isEmpty {
+      let key = requested.lowercased()
+      if let match = available.first(where: { $0.id == key || $0.name.lowercased() == key }) {
+        return match
+      }
+    }
+    return available.first(where: { $0.id == "general-purpose" }) ?? SubagentProfile.builtInProfiles[2]
   }
 
   public static func discoverMCPServers() -> [DiscoveredCapabilityItem] {
