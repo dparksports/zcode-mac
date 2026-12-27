@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLite3
 
@@ -66,68 +67,390 @@ public struct NativeCapabilitiesStore: Sendable {
     ),
   ]
 
+  public static let officialMarketplaceURL = URL(string: "https://cdn-zcode.z.ai/zcode/official-plugin/marketplace.json")!
+  public static let claudeMarketplaceURL = URL(string: "https://raw.githubusercontent.com/anthropics/claude-plugins-official/main/.claude-plugin/marketplace.json")!
+
+  public var officialMarketplaceCacheURL: URL {
+    nativeDirURL.appendingPathComponent("marketplace-official-cache.json")
+  }
+
+  public var claudeMarketplaceCacheURL: URL {
+    nativeDirURL.appendingPathComponent("marketplace-community-cache.json")
+  }
+
+  public static let appPluginSlugs: Set<String> = [
+    "pdf", "presentations", "spreadsheets", "documents",
+    "design", "image-search", "zcode-site", "zcode-guide",
+    "browser-use", "skill-creator", "plugin-creator", "computer-use",
+  ]
+
+  public static let categoryDisplayOrder: [String] = [
+    "App plugins",
+    "Productivity",
+    "Developer Tools",
+    "Finance",
+    "Utilities",
+    "Legal",
+    "3D & Games",
+    "Other",
+  ]
+
   public func loadPlugins() -> [NativePluginItem] {
     let savedStates = loadPluginEnabledStates()
-    var result: [NativePluginItem] = Self.builtInPlugins.map { item in
-      var copy = item
-      if let enabled = savedStates[item.id] {
-        copy.isEnabled = enabled
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser
+
+    // Discover already-installed local plugin folders (read-only CLI cache/data + writable native plugins)
+    var installedDirBySlug: [String: URL] = [:]
+    let nativePluginsDir = nativeDirURL.appendingPathComponent("plugins", isDirectory: true)
+    if let entries = try? fm.contentsOfDirectory(at: nativePluginsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+      for dir in entries where ((try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) {
+        installedDirBySlug[dir.lastPathComponent.lowercased()] = dir
       }
-      return copy
+    }
+    let cliCacheOfficial = home.appendingPathComponent(".zcode/cli/plugins/cache/zcode-plugins-official")
+    if let entries = try? fm.contentsOfDirectory(at: cliCacheOfficial, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+      for dir in entries where ((try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) {
+        let slug = dir.lastPathComponent.lowercased()
+        if installedDirBySlug[slug] == nil {
+          installedDirBySlug[slug] = dir
+        }
+      }
+    }
+    let cliDataDir = home.appendingPathComponent(".zcode/cli/plugins/data")
+    if let entries = try? fm.contentsOfDirectory(at: cliDataDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+      for dir in entries where ((try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) {
+        let rawName = dir.lastPathComponent
+        let slug = rawName.split(separator: "@").first.map { String($0).lowercased() } ?? rawName.lowercased()
+        if installedDirBySlug[slug] == nil {
+          installedDirBySlug[slug] = dir
+        }
+      }
     }
 
-    // Read-only scan of ~/.zcode/cli/plugins and writable ~/.zcode/native/plugins
-    let home = FileManager.default.homeDirectoryForCurrentUser
-    let scanRoots: [(url: URL, scope: PluginScope)] = [
-      (home.appendingPathComponent(".zcode/cli/plugins/data"), .community),
-      (nativeDirURL.appendingPathComponent("plugins"), .personal),
+    var result: [NativePluginItem] = []
+    var seenIDs = Set<String>()
+
+    // 1. Official 82+ ZCode Marketplace (native cache first, then read-only ~/.zcode/cli/plugins/marketplaces/)
+    let officialCandidates: [URL] = [
+      officialMarketplaceCacheURL,
+      home.appendingPathComponent(".zcode/cli/plugins/marketplaces/zcode-plugins-official/marketplace.json"),
+      home.appendingPathComponent(".zcode/cli/plugins/marketplaces/zcode-plugins-official/cdn-marketplace.json"),
+      home.appendingPathComponent(".zcode/cli/plugins/marketplaces/zcode-plugins-official/bundled-marketplace.json"),
     ]
+    var loadedOfficial = false
+    for url in officialCandidates {
+      if let data = try? Data(contentsOf: url) {
+        let parsed = Self.parseMarketplaceJSON(
+          data,
+          scope: .publicCatalog,
+          marketplaceID: "zcode-plugins-official",
+          installedDirs: installedDirBySlug,
+          enabledStates: savedStates
+        )
+        if !parsed.isEmpty {
+          for item in parsed where seenIDs.insert(item.id).inserted {
+            result.append(item)
+          }
+          loadedOfficial = true
+          break
+        }
+      }
+    }
 
-    var seenIDs = Set(result.map(\.id))
-    let fm = FileManager.default
-    for (root, scope) in scanRoots {
-      guard let entries = try? fm.contentsOfDirectory(
-        at: root,
-        includingPropertiesForKeys: [.isDirectoryKey],
-        options: [.skipsHiddenFiles]
-      ) else { continue }
-      for dir in entries {
-        let isDir = (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-        guard isDir else { continue }
+    // Fallback to the 4 built-in App plugins if no marketplace JSON is cached on disk yet
+    if !loadedOfficial {
+      for item in Self.builtInPlugins where seenIDs.insert(item.id).inserted {
+        var copy = item
+        if let enabled = savedStates[item.id] { copy.isEnabled = enabled }
+        result.append(copy)
+      }
+    }
+
+    // 2. Community Marketplace (anthropics/claude-plugins-official cached locally)
+    let communityCandidates: [URL] = [
+      claudeMarketplaceCacheURL,
+      home.appendingPathComponent(".zcode/cli/plugins/marketplaces/claude-plugins-official/marketplace.json"),
+    ]
+    for url in communityCandidates {
+      if let data = try? Data(contentsOf: url) {
+        let parsed = Self.parseMarketplaceJSON(
+          data,
+          scope: .community,
+          marketplaceID: "claude-plugins-official",
+          installedDirs: installedDirBySlug,
+          enabledStates: savedStates
+        )
+        for item in parsed where seenIDs.insert(item.id).inserted {
+          result.append(item)
+        }
+        if !parsed.isEmpty { break }
+      }
+    }
+
+    // 3. Personal / Local Plugins in ~/.zcode/native/plugins
+    if let entries = try? fm.contentsOfDirectory(at: nativePluginsDir, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+      for dir in entries where ((try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) {
         let name = dir.lastPathComponent
-        let id = "\(scope.rawValue).\(name)"
-        guard !seenIDs.contains(id) else { continue }
-        seenIDs.insert(id)
-
-        let skillFile = dir.appendingPathComponent("SKILL.md")
-        let readmeFile = dir.appendingPathComponent("README.md")
-        let instructions = (try? String(contentsOf: skillFile, encoding: .utf8))
-          ?? (try? String(contentsOf: readmeFile, encoding: .utf8))
-          ?? "Use plugin '\(name)' located at \(dir.path)."
+        // Skip if already listed under official/community catalog
+        let slug = name.lowercased()
+        let alreadyCataloged = result.contains { $0.id.hasPrefix("\(slug)@") }
+        let id = "personal.\(name)"
+        guard !alreadyCataloged && seenIDs.insert(id).inserted else { continue }
+        let instructions = Self.extractSkillInstructions(in: dir) ?? "Use plugin '\(name)' located at \(dir.path)."
         let firstLine = instructions
           .split(separator: "\n")
           .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
           .first { !$0.isEmpty && !$0.hasPrefix("#") && !$0.hasPrefix("---") }
-          ?? "Local plugin from \(dir.lastPathComponent)"
-
+          ?? "Personal local plugin"
         result.append(
           NativePluginItem(
             id: id,
             name: name,
-            summary: String(firstLine.prefix(110)),
-            scope: scope,
-            symbolName: scope == .personal ? "puzzlepiece.extension.fill" : "shippingbox.fill",
-            accentColorName: scope == .personal ? "purple" : "indigo",
-            instructions: String(instructions.prefix(2_000)),
+            summary: String(firstLine.prefix(120)),
+            scope: .personal,
+            category: "Personal",
+            symbolName: "puzzlepiece.extension.fill",
+            accentColorName: "purple",
+            instructions: String(instructions.prefix(2_400)),
             tryPrompt: "Use the \(name) plugin to help with this workspace.",
             sourcePath: dir.path,
-            isEnabled: savedStates[id] ?? (scope == .personal)
+            isInstalled: true,
+            isEnabled: savedStates[id] ?? true
           )
         )
       }
     }
 
     return result
+  }
+
+  /// Fetches live Official ZCode + Community Claude marketplace catalogs into `~/.zcode/native/` via URLSession.
+  public func refreshMarketplacesOnline(session: URLSession = .shared) async -> Int {
+    let fm = FileManager.default
+    try? fm.createDirectory(at: nativeDirURL, withIntermediateDirectories: true)
+
+    async let officialFetch: Bool = {
+      var req = URLRequest(url: Self.officialMarketplaceURL)
+      req.timeoutInterval = 15
+      guard let (data, resp) = try? await session.data(for: req),
+        let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+        !Self.parseMarketplaceJSON(data, scope: .publicCatalog, marketplaceID: "zcode-plugins-official", installedDirs: [:], enabledStates: [:]).isEmpty
+      else { return false }
+      try? data.write(to: officialMarketplaceCacheURL, options: .atomic)
+      return true
+    }()
+
+    async let claudeFetch: Bool = {
+      var req = URLRequest(url: Self.claudeMarketplaceURL)
+      req.timeoutInterval = 15
+      guard let (data, resp) = try? await session.data(for: req),
+        let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+        !Self.parseMarketplaceJSON(data, scope: .community, marketplaceID: "claude-plugins-official", installedDirs: [:], enabledStates: [:]).isEmpty
+      else { return false }
+      try? data.write(to: claudeMarketplaceCacheURL, options: .atomic)
+      return true
+    }()
+
+    _ = await (officialFetch, claudeFetch)
+    return loadPlugins().count
+  }
+
+  /// Downloads, SHA-256 verifies, and extracts a marketplace plugin zip into `~/.zcode/native/plugins/<slug>/`.
+  public func installPlugin(_ plugin: NativePluginItem, session: URLSession = .shared) async throws -> NativePluginItem {
+    let slug = plugin.id.split(separator: "@").first.map(String.init) ?? plugin.name.lowercased()
+    let destDir = nativeDirURL.appendingPathComponent("plugins/\(slug)", isDirectory: true)
+    let fm = FileManager.default
+
+    if !plugin.isInstalled, let urlStr = plugin.downloadURL, let url = URL(string: urlStr) {
+      var req = URLRequest(url: url)
+      req.timeoutInterval = 30
+      let (data, resp) = try await session.data(for: req)
+      guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        throw NSError(domain: "NativeCapabilitiesStore", code: 10, userInfo: [NSLocalizedDescriptionKey: "Failed to download plugin archive."])
+      }
+      if let expectedHash = plugin.sha256?.lowercased(), !expectedHash.isEmpty {
+        let actualHash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard actualHash == expectedHash else {
+          throw NSError(domain: "NativeCapabilitiesStore", code: 11, userInfo: [NSLocalizedDescriptionKey: "Plugin SHA-256 checksum mismatch."])
+        }
+      }
+
+      let tmpZip = fm.temporaryDirectory.appendingPathComponent("zcode-plugin-\(UUID().uuidString).zip")
+      try data.write(to: tmpZip, options: .atomic)
+      defer { try? fm.removeItem(at: tmpZip) }
+
+      try fm.createDirectory(at: destDir.deletingLastPathComponent(), withIntermediateDirectories: true)
+      if fm.fileExists(atPath: destDir.path) { try fm.removeItem(at: destDir) }
+      try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+      let unzip = Process()
+      unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+      unzip.arguments = ["-xk", tmpZip.path, destDir.path]
+      unzip.standardOutput = Pipe()
+      unzip.standardError = Pipe()
+      try unzip.run()
+      unzip.waitUntilExit()
+      guard unzip.terminationStatus == 0 else {
+        throw NSError(domain: "NativeCapabilitiesStore", code: 12, userInfo: [NSLocalizedDescriptionKey: "Failed to extract plugin archive."])
+      }
+    }
+
+    try setPluginEnabled(id: plugin.id, enabled: true)
+    return loadPlugins().first { $0.id == plugin.id } ?? plugin
+  }
+
+  /// Parses ZCode official `marketplace.json` and Anthropic `claude-plugins-official` `marketplace.json`.
+  public static func parseMarketplaceJSON(
+    _ data: Data,
+    scope: PluginScope,
+    marketplaceID: String,
+    installedDirs: [String: URL],
+    enabledStates: [String: Bool]
+  ) -> [NativePluginItem] {
+    guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let rawPlugins = root["plugins"] as? [[String: Any]]
+    else { return [] }
+
+    var items: [NativePluginItem] = []
+    items.reserveCapacity(rawPlugins.count)
+
+    for entry in rawPlugins {
+      guard let rawName = entry["name"] as? String, !rawName.isEmpty else { continue }
+      let slug = rawName.lowercased()
+      let id = "\(slug)@\(marketplaceID)"
+
+      let descI18n = entry["description_i18n"] as? [String: Any]
+      let rawDesc = (descI18n?["en"] as? String)
+        ?? (entry["description"] as? String)
+        ?? "ZCode plugin"
+      let version = entry["version"] as? String
+      let rawCategory = (entry["category"] as? String) ?? ""
+      let publisherType = (entry["publisherType"] as? String) ?? ""
+
+      let effectiveScope: PluginScope
+      if scope == .publicCatalog && publisherType.lowercased() == "community" {
+        effectiveScope = .community
+      } else {
+        effectiveScope = scope
+      }
+
+      let category = normalizedCategory(rawCategory: rawCategory, slug: slug)
+      let displayName = prettifyPluginName(rawName)
+      let (symbol, color) = pluginVisualStyle(slug: slug, category: category)
+
+      let sourceDict = entry["source"] as? [String: Any]
+      let downloadURL = sourceDict?["url"] as? String
+      let sha256 = sourceDict?["sha256"] as? String
+
+      let installedDir = installedDirs[slug]
+      let isBuiltInApp = ["pdf", "presentations", "spreadsheets", "documents"].contains(slug)
+      let isInstalled = installedDir != nil || isBuiltInApp
+
+      let diskInstructions = installedDir.flatMap { extractSkillInstructions(in: $0) }
+      let instructions = diskInstructions ?? "[\(displayName)] \(rawDesc)"
+      let defaultEnabled = isBuiltInApp || (installedDir != nil && Self.appPluginSlugs.contains(slug))
+
+      items.append(
+        NativePluginItem(
+          id: id,
+          name: displayName,
+          summary: rawDesc,
+          scope: effectiveScope,
+          category: category,
+          version: version,
+          symbolName: symbol,
+          accentColorName: color,
+          instructions: String(instructions.prefix(2_400)),
+          tryPrompt: "Use the \(displayName) plugin to help with this workspace.",
+          sourcePath: installedDir?.path,
+          downloadURL: downloadURL,
+          sha256: sha256,
+          isInstalled: isInstalled,
+          isEnabled: enabledStates[id] ?? defaultEnabled
+        )
+      )
+    }
+
+    return items.sorted { lhs, rhs in
+      let lOrder = categoryDisplayOrder.firstIndex(of: lhs.category) ?? 99
+      let rOrder = categoryDisplayOrder.firstIndex(of: rhs.category) ?? 99
+      if lOrder != rOrder { return lOrder < rOrder }
+      if lhs.isInstalled != rhs.isInstalled { return lhs.isInstalled }
+      return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+    }
+  }
+
+  private static func normalizedCategory(rawCategory: String, slug: String) -> String {
+    if appPluginSlugs.contains(slug) { return "App plugins" }
+    switch rawCategory.lowercased() {
+    case "productivity": return "Productivity"
+    case "developer-tools", "development", "devtools": return "Developer Tools"
+    case "finance": return "Finance"
+    case "utilities", "utility": return "Utilities"
+    case "legal": return "Legal"
+    case "游戏/3d", "gaming", "3d": return "3D & Games"
+    default: return rawCategory.isEmpty ? "Other" : rawCategory.capitalized
+    }
+  }
+
+  private static func prettifyPluginName(_ slug: String) -> String {
+    switch slug.lowercased() {
+    case "pdf": return "PDF"
+    case "pptx": return "PPTX"
+    case "docx": return "DOCX"
+    case "xlsx": return "XLSX"
+    case "mcp": return "MCP"
+    case "zcode-guide": return "ZCode Guide"
+    case "zcode-site": return "ZCode Sites"
+    default:
+      return slug
+        .split(separator: "-")
+        .map { $0.prefix(1).uppercased() + $0.dropFirst() }
+        .joined(separator: " ")
+    }
+  }
+
+  private static func pluginVisualStyle(slug: String, category: String) -> (symbol: String, color: String) {
+    switch slug {
+    case "pdf": return ("doc.richtext.fill", "red")
+    case "presentations": return ("rectangle.on.rectangle.angled", "orange")
+    case "spreadsheets": return ("tablecells.fill", "green")
+    case "documents": return ("doc.text.fill", "blue")
+    case "design": return ("paintbrush.pointed.fill", "purple")
+    case "browser-use": return ("globe", "blue")
+    case "image-search": return ("photo.on.rectangle.angled", "orange")
+    case "zcode-site": return ("safari.fill", "indigo")
+    case "skill-creator", "plugin-creator": return ("wand.and.stars", "purple")
+    default: break
+    }
+    switch category {
+    case "Productivity": return ("bolt.horizontal.circle.fill", "blue")
+    case "Developer Tools": return ("hammer.fill", "indigo")
+    case "Finance": return ("chart.line.uptrend.xyaxis", "green")
+    case "Utilities": return ("wrench.and.screwdriver.fill", "orange")
+    case "Legal": return ("text.book.closed.fill", "red")
+    case "3D & Games": return ("cube.transparent.fill", "purple")
+    default: return ("puzzlepiece.extension.fill", "indigo")
+    }
+  }
+
+  private static func extractSkillInstructions(in directory: URL) -> String? {
+    let fm = FileManager.default
+    guard let enumerator = fm.enumerator(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+      return nil
+    }
+    var collected: [String] = []
+    for case let fileURL as URL in enumerator {
+      let name = fileURL.lastPathComponent
+      if name == "SKILL.md" || name == "README.md" {
+        if let text = try? String(contentsOf: fileURL, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          collected.append(text)
+          if collected.count >= 2 { break }
+        }
+      }
+    }
+    return collected.isEmpty ? nil : collected.joined(separator: "\n\n")
   }
 
   public func setPluginEnabled(id: String, enabled: Bool) throws {

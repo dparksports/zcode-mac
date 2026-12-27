@@ -1039,12 +1039,13 @@ struct ZCodeCoreTests {
       nativeDirURL: tmpDir
     )
 
-    // Plugins toggle persists
+    // Plugins toggle persists (works whether official 82-plugin marketplace.json is cached or falling back to built-ins)
     let initialPlugins = store.loadPlugins()
-    #expect(initialPlugins.contains { $0.id == "builtin.pdf" && $0.isEnabled })
-    try store.setPluginEnabled(id: "builtin.pdf", enabled: false)
+    let pdfPlugin = try #require(initialPlugins.first { $0.name == "PDF" })
+    #expect(pdfPlugin.isEnabled)
+    try store.setPluginEnabled(id: pdfPlugin.id, enabled: false)
     let afterToggle = store.loadPlugins()
-    #expect(afterToggle.contains { $0.id == "builtin.pdf" && !$0.isEnabled })
+    #expect(afterToggle.contains { $0.id == pdfPlugin.id && !$0.isEnabled })
 
     // Automations CRUD
     let auto = NativeAutomation(name: "Daily Audit", workspacePath: tmpDir.path, prompt: "Check status", schedule: .daily)
@@ -1154,5 +1155,82 @@ struct ZCodeCoreTests {
     let totalSaved = readRes.record.bytesSaved + grepRes.record.bytesSaved + globRes.record.bytesSaved + bashCompacted.bytesSaved + reclaimed
     let overallPct = Double(totalSaved) / Double(max(1, totalRaw))
     #expect(overallPct >= 0.50)
+  }
+
+  @Test("EncryptedFileVaultBackend stores 0600 AES-256-GCM encrypted OAuth tokens with zero Keychain prompts")
+  func encryptedFileVaultRoundTripAndPermissions() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-vault-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let vaultURL = tmpDir.appendingPathComponent("vault.enc")
+    let keyURL = tmpDir.appendingPathComponent("vault.key")
+
+    let backend = EncryptedFileVaultBackend(vaultURL: vaultURL, keyURL: keyURL)
+    let store = CachedKeychainVaultStore(backend: backend)
+
+    let saved = store.updateVault { vault in
+      vault["oauth_access_token_zai"] = "secret_oauth_token_12345"
+      vault["oauth_zcode_jwt"] = "jwt_token_67890"
+    }
+    #expect(saved)
+
+    // Verify files exist, are chmod 0600, and ciphertext does NOT contain plaintext
+    let encData = try Data(contentsOf: vaultURL)
+    let encString = String(decoding: encData, as: UTF8.self)
+    #expect(!encString.contains("secret_oauth_token_12345"))
+    #expect(!encString.contains("jwt_token_67890"))
+    let vaultPerms = (try FileManager.default.attributesOfItem(atPath: vaultURL.path)[.posixPermissions] as? NSNumber)?.intValue
+    let keyPerms = (try FileManager.default.attributesOfItem(atPath: keyURL.path)[.posixPermissions] as? NSNumber)?.intValue
+    #expect(vaultPerms == 0o600)
+    #expect(keyPerms == 0o600)
+
+    // Reload from fresh store instance (cold launch simulation)
+    let coldStore = CachedKeychainVaultStore(backend: EncryptedFileVaultBackend(vaultURL: vaultURL, keyURL: keyURL))
+    #expect(coldStore.loadWithStatus(account: "oauth_access_token_zai").value == "secret_oauth_token_12345")
+    #expect(coldStore.loadWithStatus(account: "oauth_zcode_jwt").value == "jwt_token_67890")
+  }
+
+  @Test("NativeCapabilitiesStore parses official 82-plugin marketplace.json schema and categories")
+  func parseOfficialMarketplaceSchema() throws {
+    let sampleJSON = """
+    {
+      "plugins": [
+        {
+          "name": "pdf",
+          "version": "1.2.0",
+          "category": "productivity",
+          "publisherType": "official",
+          "description_i18n": { "en": "PDF production and inspection." },
+          "source": { "url": "https://cdn-zcode.z.ai/pdf.zip", "sha256": "abc123" }
+        },
+        {
+          "name": "apify",
+          "version": "1.0.2",
+          "category": "developer-tools",
+          "publisherType": "community",
+          "description": "Run ready-made Actors from Apify.",
+          "source": { "url": "https://cdn-zcode.z.ai/apify.zip", "sha256": "def456" }
+        }
+      ]
+    }
+    """
+    let items = NativeCapabilitiesStore.parseMarketplaceJSON(
+      Data(sampleJSON.utf8),
+      scope: .publicCatalog,
+      marketplaceID: "zcode-plugins-official",
+      installedDirs: [:],
+      enabledStates: [:]
+    )
+    #expect(items.count == 2)
+    let pdf = try #require(items.first { $0.id == "pdf@zcode-plugins-official" })
+    #expect(pdf.category == "App plugins")
+    #expect(pdf.scope == .publicCatalog)
+    #expect(pdf.isInstalled)
+    #expect(pdf.isEnabled)
+
+    let apify = try #require(items.first { $0.id == "apify@zcode-plugins-official" })
+    #expect(apify.category == "Developer Tools")
+    #expect(apify.scope == .community)
+    #expect(apify.downloadURL == "https://cdn-zcode.z.ai/apify.zip")
+    #expect(apify.sha256 == "def456")
   }
 }

@@ -425,8 +425,8 @@ struct InAppSettingsView: View {
           .font(.system(size: 11, design: .monospaced))
           .foregroundStyle(.secondary)
       }
-      LabeledContent("macOS Keychain Vault") {
-        Text("com.dparksports.zcode.mac (single cached item)")
+      LabeledContent("Encrypted Credential Vault (0600)") {
+        Text(ZCodeStoragePaths.nativeVaultURL.path)
           .font(.system(size: 11, design: .monospaced))
           .foregroundStyle(.secondary)
       }

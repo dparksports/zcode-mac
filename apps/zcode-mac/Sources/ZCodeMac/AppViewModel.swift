@@ -116,6 +116,9 @@ public final class AppViewModel {
 
   // Plugins, Automations, Memory, Personalization & Discovered Capabilities
   public var plugins: [NativePluginItem] = []
+  public var isRefreshingMarketplace = false
+  public var installingPluginIDs: Set<String> = []
+  public var marketplaceStatusMessage: String?
   public var automations: [NativeAutomation] = []
   public var memories: [NativeMemoryEntry] = []
   public var personalizationText: String = ""
@@ -262,6 +265,7 @@ public final class AppViewModel {
 
     reloadFromDisk()
     reloadCapabilities()
+    refreshMarketplaceOnline(silent: true)
     startAutomationScheduler()
     if savedProvider.oauthProvider != nil && hasActiveCredentials {
       refreshCodingPlanQuota(force: false)
@@ -348,16 +352,67 @@ public final class AppViewModel {
     }
   }
 
+  public func refreshMarketplaceOnline(silent: Bool = false) {
+    guard !isRefreshingMarketplace else { return }
+    isRefreshingMarketplace = true
+    if !silent {
+      marketplaceStatusMessage = "Syncing official & community plugin catalogs…"
+    }
+    let store = capabilitiesStore
+    Task.detached(priority: .utility) {
+      let count = await store.refreshMarketplacesOnline()
+      let updated = store.loadPlugins()
+      await MainActor.run {
+        self.plugins = updated
+        self.isRefreshingMarketplace = false
+        if !silent {
+          self.marketplaceStatusMessage = "Synced \(count) plugins from Official & Community catalogs."
+        }
+      }
+    }
+  }
+
+  public func installAndEnablePlugin(id: String) {
+    guard let plugin = plugins.first(where: { $0.id == id }), !installingPluginIDs.contains(id) else { return }
+    installingPluginIDs.insert(id)
+    marketplaceStatusMessage = "Installing \(plugin.name)…"
+    let store = capabilitiesStore
+    Task.detached(priority: .userInitiated) {
+      do {
+        _ = try await store.installPlugin(plugin)
+        let refreshed = store.loadPlugins()
+        await MainActor.run {
+          self.plugins = refreshed
+          self.installingPluginIDs.remove(id)
+          self.marketplaceStatusMessage = "Installed & enabled \(plugin.name)."
+          self.refreshDiscoveredCapabilities()
+        }
+      } catch {
+        await MainActor.run {
+          self.installingPluginIDs.remove(id)
+          self.marketplaceStatusMessage = "Install failed for \(plugin.name): \(error.localizedDescription)"
+        }
+      }
+    }
+  }
+
   public func togglePlugin(id: String) {
     guard let idx = plugins.firstIndex(where: { $0.id == id }) else { return }
-    let next = !plugins[idx].isEnabled
+    let plugin = plugins[idx]
+    let next = !plugin.isEnabled
+    if next && !plugin.isInstalled && plugin.downloadURL != nil {
+      installAndEnablePlugin(id: id)
+      return
+    }
     plugins[idx].isEnabled = next
     try? capabilitiesStore.setPluginEnabled(id: id, enabled: next)
   }
 
   public func openPluginQuickTask(id: String) {
     guard let plugin = plugins.first(where: { $0.id == id }) else { return }
-    if !plugin.isEnabled {
+    if !plugin.isInstalled && plugin.downloadURL != nil {
+      installAndEnablePlugin(id: id)
+    } else if !plugin.isEnabled {
       togglePlugin(id: id)
     }
     startNewConversation()
@@ -1012,7 +1067,7 @@ public final class AppViewModel {
               self.authStatusMessage = "No reusable OAuth tokens or API keys found in ~/.zcode/v2/credentials.json."
             }
           } else {
-            self.authStatusMessage = "Imported into ZCode Native Keychain: " + notes.joined(separator: ", ") + "."
+            self.authStatusMessage = "Imported into encrypted local vault (~/.zcode/native/vault.enc): " + notes.joined(separator: ", ") + "."
             self.refreshCodingPlanQuota(force: true)
           }
         }
