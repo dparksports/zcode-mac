@@ -590,6 +590,47 @@ struct ZCodeCoreTests {
     #expect(snap.mcp?.remainingPercentage == 100)
     #expect(abs(snap.minimumRemainingRatio - 0.56) < 0.001)
     #expect(snap.fiveHours?.nextResetTime != nil)
+
+    // Z.AI Team Plan returns CREDIT_LIMIT instead of TOKENS_LIMIT
+    let teamPayload = """
+    {
+      "code": 200,
+      "success": true,
+      "data": {
+        "level": "max",
+        "limits": [
+          { "type": "CREDIT_LIMIT", "unit": 3, "number": 5, "percentage": 12 },
+          { "type": "CREDIT_LIMIT", "unit": 6, "number": 1, "percentage": 35 }
+        ]
+      }
+    }
+    """
+    let teamSnap = try CodingPlanQuotaClient.parseQuotaResponse(Data(teamPayload.utf8), scopeLabel: "Team")
+    #expect(teamSnap.planLevel == "max")
+    #expect(teamSnap.fiveHours?.remainingPercentage == 88)
+    #expect(teamSnap.weekly?.remainingPercentage == 65)
+
+    // Business error envelope must throw CodingPlanQuotaError.apiError (never silently return empty snapshot)
+    let errPayload = #"{"code":500,"msg":"当前用户不存在coding plan","success":false}"#
+    #expect(throws: CodingPlanQuotaError.apiError(code: 500, message: "当前用户不存在coding plan")) {
+      _ = try CodingPlanQuotaClient.parseQuotaResponse(Data(errPayload.utf8))
+    }
+
+    // Official ZCode MCP daily quota (/api/v1/mcp/usage)
+    let mcpPayload = """
+    {
+      "code": 0,
+      "data": {
+        "server_time": 1798345914,
+        "next_refresh_at": 1798416000,
+        "total_usage": { "used": 25, "limit": 100, "remaining": 75 }
+      }
+    }
+    """
+    let mcpBucket = CodingPlanQuotaClient.parseMcpUsageResponse(Data(mcpPayload.utf8))
+    #expect(mcpBucket?.title == "ZCode MCP")
+    #expect(mcpBucket?.remainingPercentage == 75)
+    #expect(mcpBucket?.nextResetTime != nil)
   }
 
   @Test("DirectLLMClient encodes ReasoningEffort and image attachments for Anthropic and OpenAI")
@@ -632,5 +673,82 @@ struct ZCodeCoreTests {
     let oaiMsgs = try #require(oaiBody["messages"] as? [[String: Any]])
     let oaiUserParts = try #require(oaiMsgs.last?["content"] as? [[String: Any]])
     #expect(oaiUserParts.contains { ($0["type"] as? String) == "image_url" })
+  }
+
+  @Test("CachedKeychainVaultStore loads once, caches denials, and silently migrates legacy items")
+  func cachedKeychainVaultStoreBehavior() {
+    final class MockVaultBackend: KeychainVaultBackend, @unchecked Sendable {
+      let lock = NSLock()
+      var storage: [String: Data] = [:]
+      var readCount = 0
+      var writeCount = 0
+      var forcedReadStatus: OSStatus?
+
+      func readRaw(service: String, account: String) -> (data: Data?, status: OSStatus) {
+        lock.lock()
+        defer { lock.unlock() }
+        readCount += 1
+        if let forced = forcedReadStatus { return (nil, forced) }
+        if let data = storage[account] { return (data, errSecSuccess) }
+        return (nil, errSecItemNotFound)
+      }
+
+      func itemExistsNoPrompt(service: String, account: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[account] != nil
+      }
+
+      func writeRaw(service: String, account: String, label: String, data: Data) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        writeCount += 1
+        storage[account] = data
+        return true
+      }
+
+      func deleteRaw(service: String, account: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeValue(forKey: account)
+      }
+    }
+
+    // 1. Legacy migration reads only existing legacy keys (via no-prompt attribute check) and consolidates into vault_v1
+    let backend = MockVaultBackend()
+    backend.storage["oauth_access_token_zai"] = Data("tok_legacy".utf8)
+    let store = CachedKeychainVaultStore(backend: backend)
+
+    let first = store.loadWithStatus(account: "oauth_access_token_zai")
+    #expect(first.value == "tok_legacy")
+    #expect(first.status == errSecSuccess)
+    #expect(backend.writeCount == 1)
+    #expect(backend.storage["oauth_access_token_zai"] == nil) // legacy cleaned up
+    #expect(backend.storage[CachedKeychainVaultStore.vaultAccount] != nil)
+
+    // Subsequent loads across many accounts hit RAM cache with ZERO additional Keychain reads
+    let readsAfterInit = backend.readCount
+    for _ in 0..<10 {
+      _ = store.loadWithStatus(account: "oauth_access_token_zai")
+      _ = store.loadWithStatus(account: "direct_api_key_anthropic")
+      _ = store.loadWithStatus(account: "oauth_zcode_jwt")
+    }
+    #expect(backend.readCount == readsAfterInit)
+
+    // 2. ACL denial is cached so background views never cascade prompts
+    let deniedBackend = MockVaultBackend()
+    deniedBackend.forcedReadStatus = errSecAuthFailed
+    let deniedStore = CachedKeychainVaultStore(backend: deniedBackend)
+    for _ in 0..<6 {
+      let res = deniedStore.loadWithStatus(account: "oauth_access_token_zai")
+      #expect(res.value == nil)
+      #expect(res.status == errSecAuthFailed)
+    }
+    #expect(deniedBackend.readCount == 1)
+
+    // Explicit reset allows retry
+    deniedStore.resetCache()
+    _ = deniedStore.loadWithStatus(account: "oauth_access_token_zai")
+    #expect(deniedBackend.readCount == 2)
   }
 }

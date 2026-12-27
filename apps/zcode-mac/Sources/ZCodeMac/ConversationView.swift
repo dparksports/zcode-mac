@@ -710,6 +710,14 @@ private struct UsageRemainingPopoverView: View {
       HStack {
         Text("Usage remaining")
           .font(.system(size: 13.5, weight: .semibold))
+        if let level = viewModel.quotaSnapshot?.planLevel {
+          Text(level.capitalized)
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(Color.primary.opacity(0.08)))
+        }
         Spacer()
         if viewModel.isLoadingQuota {
           ProgressView().controlSize(.mini)
@@ -726,9 +734,7 @@ private struct UsageRemainingPopoverView: View {
         }
       }
 
-      if let snap = viewModel.quotaSnapshot,
-        (snap.fiveHours != nil || snap.weekly != nil || snap.mcp != nil)
-      {
+      if let snap = viewModel.quotaSnapshot, snap.hasAnyBucket {
         HStack(alignment: .top, spacing: 14) {
           if let five = snap.fiveHours {
             quotaColumn(bucket: five, color: .blue, timeOnly: true)
