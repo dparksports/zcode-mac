@@ -52,23 +52,97 @@ public enum AgentInteractionMode: String, Codable, Sendable, CaseIterable, Ident
     case .ask: return "bubble.left"
     }
   }
+
+  public var capabilitySummary: String {
+    switch self {
+    case .build: return "Full workspace tools (Read, Outline, Glob, Grep, Edit, Write, Bash)"
+    case .plan: return "Read-only exploration & safe shell inspection"
+    case .ask: return "Read-only file inspection (no edits or shell commands)"
+    }
+  }
 }
 
 public enum ExecutionEngineMode: String, Codable, Sendable, CaseIterable, Identifiable {
-  case zcodeCLI
   case nativeSwiftDirect
+  case zcodeCLI
 
   public var id: String { rawValue }
 
   public var displayName: String {
     switch self {
-    case .zcodeCLI: return "ZCode CLI Bridge"
-    case .nativeSwiftDirect: return "Native Swift Direct API"
+    case .nativeSwiftDirect: return "Pure Swift Agent (Zero Node)"
+    case .zcodeCLI: return "ZCode CLI Bridge (Optional)"
     }
   }
 }
 
+public enum LLMWireProtocol: String, Codable, Sendable {
+  case anthropicMessages
+  case openAIChatCompletions
+}
+
+public enum ZCodeOAuthProvider: String, Codable, Sendable, CaseIterable, Identifiable {
+  case zai
+  case bigmodel
+
+  public var id: String { rawValue }
+
+  public var displayName: String {
+    switch self {
+    case .zai: return "Z.AI Coding Plan"
+    case .bigmodel: return "BigModel Coding Plan"
+    }
+  }
+
+  public var apiOrigin: String {
+    switch self {
+    case .zai: return "https://api.z.ai"
+    case .bigmodel: return "https://open.bigmodel.cn"
+    }
+  }
+
+  public var correspondingProvider: DirectProviderKind {
+    switch self {
+    case .zai: return .zaiCodingPlan
+    case .bigmodel: return .bigmodelCodingPlan
+    }
+  }
+}
+
+public struct ZCodeOAuthAccount: Codable, Sendable, Equatable {
+  public var provider: ZCodeOAuthProvider
+  public var userID: String
+  public var name: String?
+  public var email: String?
+  public var avatar: String?
+  public var signedInAt: Date
+
+  public init(
+    provider: ZCodeOAuthProvider,
+    userID: String,
+    name: String? = nil,
+    email: String? = nil,
+    avatar: String? = nil,
+    signedInAt: Date = Date()
+  ) {
+    self.provider = provider
+    self.userID = userID
+    self.name = name
+    self.email = email
+    self.avatar = avatar
+    self.signedInAt = signedInAt
+  }
+
+  public var displayLabel: String {
+    if let name, !name.isEmpty { return name }
+    if let email, !email.isEmpty { return email }
+    return userID
+  }
+}
+
 public enum DirectProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
+  case zaiCodingPlan
+  case bigmodelCodingPlan
   case anthropic
   case openAICompatible
 
@@ -76,13 +150,34 @@ public enum DirectProviderKind: String, Codable, Sendable, CaseIterable, Identif
 
   public var displayName: String {
     switch self {
+    case .zaiCodingPlan: return "Z.AI Coding Plan"
+    case .bigmodelCodingPlan: return "BigModel Coding Plan"
     case .anthropic: return "Anthropic Messages API"
-    case .openAICompatible: return "OpenAI / Z.AI Compatible API"
+    case .openAICompatible: return "OpenAI / Compatible API"
+    }
+  }
+
+  public var wireProtocol: LLMWireProtocol {
+    switch self {
+    case .zaiCodingPlan, .bigmodelCodingPlan, .anthropic:
+      return .anthropicMessages
+    case .openAICompatible:
+      return .openAIChatCompletions
+    }
+  }
+
+  public var oauthProvider: ZCodeOAuthProvider? {
+    switch self {
+    case .zaiCodingPlan: return .zai
+    case .bigmodelCodingPlan: return .bigmodel
+    case .anthropic, .openAICompatible: return nil
     }
   }
 
   public var defaultEndpoint: String {
     switch self {
+    case .zaiCodingPlan: return "https://api.z.ai/api/anthropic/v1/messages"
+    case .bigmodelCodingPlan: return "https://open.bigmodel.cn/api/anthropic/v1/messages"
     case .anthropic: return "https://api.anthropic.com/v1/messages"
     case .openAICompatible: return "https://api.openai.com/v1/chat/completions"
     }
@@ -90,8 +185,29 @@ public enum DirectProviderKind: String, Codable, Sendable, CaseIterable, Identif
 
   public var defaultModel: String {
     switch self {
+    case .zaiCodingPlan, .bigmodelCodingPlan: return "GLM-5.4"
     case .anthropic: return "claude-sonnet-4-20250514"
-    case .openAICompatible: return "glm-4.5"
+    case .openAICompatible: return "gpt-4.1"
+    }
+  }
+
+  public var suggestedModels: [String] {
+    switch self {
+    case .zaiCodingPlan, .bigmodelCodingPlan:
+      return ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash", "GLM-5.1", "GLM-4.7"]
+    case .anthropic:
+      return ["claude-sonnet-4-20250514", "claude-opus-4-20250514", "claude-3-7-sonnet-latest"]
+    case .openAICompatible:
+      return ["gpt-4.1", "gpt-4.1-mini", "o4-mini", "GLM-5.4"]
+    }
+  }
+
+  public var envAPIKeyNames: [String] {
+    switch self {
+    case .zaiCodingPlan: return ["ZAI_API_KEY", "ZHIPU_API_KEY"]
+    case .bigmodelCodingPlan: return ["BIGMODEL_API_KEY", "ZHIPU_API_KEY"]
+    case .anthropic: return ["ANTHROPIC_API_KEY"]
+    case .openAICompatible: return ["OPENAI_API_KEY", "OPENROUTER_API_KEY"]
     }
   }
 }
@@ -103,7 +219,7 @@ public struct ZCodeAppPreferences: Sendable, Equatable {
   public var lastActiveWorkspace: String?
 
   public init(
-    tokenOptimizationMode: TokenOptimizationMode = .standard,
+    tokenOptimizationMode: TokenOptimizationMode = .saver,
     toolSearchMode: ToolSearchMode = .off,
     recentProjects: [String] = [],
     lastActiveWorkspace: String? = nil
@@ -129,6 +245,11 @@ public struct WorkspaceProject: Identifiable, Hashable, Sendable {
   }
 }
 
+public enum TaskSource: String, Codable, Hashable, Sendable {
+  case native
+  case zcodeIndex
+}
+
 public struct TaskRecord: Identifiable, Hashable, Sendable {
   public let id: String
   public let workspacePath: String
@@ -140,6 +261,7 @@ public struct TaskRecord: Identifiable, Hashable, Sendable {
   public let pinned: Bool
   public let archived: Bool
   public let updatedAt: Date
+  public let source: TaskSource
 
   public init(
     id: String,
@@ -151,7 +273,8 @@ public struct TaskRecord: Identifiable, Hashable, Sendable {
     provider: String?,
     pinned: Bool,
     archived: Bool,
-    updatedAt: Date
+    updatedAt: Date,
+    source: TaskSource = .zcodeIndex
   ) {
     self.id = id
     self.workspacePath = workspacePath
@@ -163,10 +286,32 @@ public struct TaskRecord: Identifiable, Hashable, Sendable {
     self.pinned = pinned
     self.archived = archived
     self.updatedAt = updatedAt
+    self.source = source
   }
 }
 
-public struct ToolCallRecord: Identifiable, Hashable, Sendable {
+public struct ToolCallRequest: Codable, Hashable, Sendable, Identifiable {
+  public let id: String
+  public let name: String
+  public let argumentsJSON: String
+
+  public init(id: String, name: String, argumentsJSON: String) {
+    self.id = id
+    self.name = name
+    self.argumentsJSON = argumentsJSON
+  }
+
+  public var parsedArguments: [String: Any] {
+    guard let data = argumentsJSON.data(using: .utf8),
+      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else {
+      return [:]
+    }
+    return obj
+  }
+}
+
+public struct ToolCallRecord: Identifiable, Codable, Hashable, Sendable {
   public let id: String
   public let toolName: String
   public let summary: String
@@ -207,7 +352,7 @@ public enum ChatRole: String, Codable, Sendable {
   case system
 }
 
-public struct ChatMessage: Identifiable, Hashable, Sendable {
+public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
   public let id: String
   public let role: ChatRole
   public var text: String

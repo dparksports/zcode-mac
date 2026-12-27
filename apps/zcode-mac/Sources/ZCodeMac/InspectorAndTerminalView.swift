@@ -89,11 +89,12 @@ struct WorkspaceInspectorView: View {
 
         GroupBox("Runtime Footprint") {
           VStack(alignment: .leading, spacing: 6) {
-            infoRow(label: "Engine", value: "Native Swift 6")
-            infoRow(label: "UI Stack", value: "SwiftUI + AppKit")
+            infoRow(label: "Engine", value: viewModel.engineMode == .nativeSwiftDirect ? "Pure Swift 6 Agent" : "CLI Bridge (Opt-in)")
+            infoRow(label: "Node.js", value: viewModel.engineMode == .nativeSwiftDirect ? "Not required (0 MB)" : "External")
+            infoRow(label: "Auth", value: viewModel.activeAuthSummary)
+            infoRow(label: "Tools", value: "7 Native Swift Tools")
             infoRow(label: "SQLite", value: "System libsqlite3")
             infoRow(label: "Terminal", value: "Darwin forkpty")
-            infoRow(label: "CLI Bridge", value: viewModel.discoveredCLI != nil ? "Detected" : "Optional")
           }
           .padding(4)
         }

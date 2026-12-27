@@ -5,166 +5,422 @@ public struct DirectLLMConfig: Sendable, Equatable {
   public var endpointURL: String
   public var model: String
   public var apiKey: String
+  public var maxTokens: Int
 
   public init(
-    provider: DirectProviderKind = .anthropic,
+    provider: DirectProviderKind = .zaiCodingPlan,
     endpointURL: String? = nil,
     model: String? = nil,
-    apiKey: String = ""
+    apiKey: String = "",
+    maxTokens: Int = 8192
   ) {
     self.provider = provider
     self.endpointURL = endpointURL ?? provider.defaultEndpoint
     self.model = model ?? provider.defaultModel
     self.apiKey = apiKey
+    self.maxTokens = maxTokens
   }
 }
 
-public enum LLMStreamEvent: Sendable {
-  case textDelta(String)
-  case usage(inputTokens: Int, outputTokens: Int, cacheReadTokens: Int, cacheWriteTokens: Int)
-  case completed
+public struct ToolResultPayload: Sendable, Equatable {
+  public let toolCallID: String
+  public let toolName: String
+  public let content: String
+  public let isError: Bool
+
+  public init(toolCallID: String, toolName: String, content: String, isError: Bool) {
+    self.toolCallID = toolCallID
+    self.toolName = toolName
+    self.content = content
+    self.isError = isError
+  }
 }
 
-/// Pure Swift URLSession SSE streaming client (zero npm/undici/node-forge dependencies).
+public enum AgentWireMessage: Sendable, Equatable {
+  case user(String)
+  case assistant(text: String, toolCalls: [ToolCallRequest])
+  case toolResults([ToolResultPayload])
+}
+
+public enum LLMStreamEvent: Sendable, Equatable {
+  case textDelta(String)
+  case reasoningDelta(String)
+  case toolCall(ToolCallRequest)
+  case usage(inputTokens: Int, outputTokens: Int, cacheReadTokens: Int, cacheWriteTokens: Int)
+  case completed(stopReason: String?)
+}
+
+public enum DirectLLMError: Error, LocalizedError, Equatable {
+  case badURL
+  case missingCredentials
+  case httpStatus(Int, String)
+  case providerError(String)
+
+  public var errorDescription: String? {
+    switch self {
+    case .badURL:
+      return "Invalid API endpoint URL. Check Settings → Engine & API."
+    case .missingCredentials:
+      return "No credentials configured. Sign in with Z.AI / BigModel OAuth, import from ~/.zcode, or enter an API key in Settings (⌘,) → Engine & API."
+    case .httpStatus(let code, let detail):
+      return "HTTP \(code): \(detail)"
+    case .providerError(let detail):
+      return "Provider error: \(detail)"
+    }
+  }
+}
+
+// MARK: - Deterministic SSE Parsers (Pure & Unit-Testable)
+
+/// Stateful parser for Anthropic Messages SSE payloads (supports text, thinking, and incremental tool_use JSON).
+public struct AnthropicSSEParser: Sendable {
+  private struct ActiveToolBlock: Sendable {
+    let id: String
+    let name: String
+    var jsonBuffer: String
+  }
+
+  private var activeToolsByIndex: [Int: ActiveToolBlock] = [:]
+  private var stopReason: String?
+
+  public init() {}
+
+  public mutating func consumePayload(_ payload: String) throws -> [LLMStreamEvent] {
+    guard let data = payload.data(using: .utf8),
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let type = json["type"] as? String
+    else {
+      return []
+    }
+
+    var events: [LLMStreamEvent] = []
+
+    switch type {
+    case "message_start":
+      if let msg = json["message"] as? [String: Any],
+        let usage = msg["usage"] as? [String: Any]
+      {
+        events.append(
+          .usage(
+            inputTokens: (usage["input_tokens"] as? Int) ?? 0,
+            outputTokens: (usage["output_tokens"] as? Int) ?? 0,
+            cacheReadTokens: (usage["cache_read_input_tokens"] as? Int) ?? 0,
+            cacheWriteTokens: (usage["cache_creation_input_tokens"] as? Int) ?? 0
+          )
+        )
+      }
+
+    case "content_block_start":
+      let index = (json["index"] as? Int) ?? 0
+      if let block = json["content_block"] as? [String: Any],
+        (block["type"] as? String) == "tool_use",
+        let id = block["id"] as? String,
+        let name = block["name"] as? String
+      {
+        var initialJSON = ""
+        if let inputDict = block["input"] as? [String: Any], !inputDict.isEmpty,
+          let inputData = try? JSONSerialization.data(withJSONObject: inputDict),
+          let inputStr = String(data: inputData, encoding: .utf8)
+        {
+          initialJSON = inputStr
+        }
+        activeToolsByIndex[index] = ActiveToolBlock(id: id, name: name, jsonBuffer: initialJSON)
+      }
+
+    case "content_block_delta":
+      let index = (json["index"] as? Int) ?? 0
+      if let delta = json["delta"] as? [String: Any] {
+        let deltaType = delta["type"] as? String
+        if deltaType == "text_delta", let text = delta["text"] as? String, !text.isEmpty {
+          events.append(.textDelta(text))
+        } else if deltaType == "thinking_delta", let thinking = delta["thinking"] as? String, !thinking.isEmpty {
+          events.append(.reasoningDelta(thinking))
+        } else if deltaType == "input_json_delta", let partial = delta["partial_json"] as? String {
+          if var active = activeToolsByIndex[index] {
+            active.jsonBuffer += partial
+            activeToolsByIndex[index] = active
+          }
+        }
+      }
+
+    case "content_block_stop":
+      let index = (json["index"] as? Int) ?? 0
+      if let finished = activeToolsByIndex.removeValue(forKey: index) {
+        let args = finished.jsonBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        events.append(
+          .toolCall(
+            ToolCallRequest(
+              id: finished.id,
+              name: finished.name,
+              argumentsJSON: args.isEmpty ? "{}" : args
+            )
+          )
+        )
+      }
+
+    case "message_delta":
+      if let delta = json["delta"] as? [String: Any], let reason = delta["stop_reason"] as? String {
+        stopReason = reason
+      }
+      if let usage = json["usage"] as? [String: Any] {
+        events.append(
+          .usage(
+            inputTokens: (usage["input_tokens"] as? Int) ?? 0,
+            outputTokens: (usage["output_tokens"] as? Int) ?? 0,
+            cacheReadTokens: (usage["cache_read_input_tokens"] as? Int) ?? 0,
+            cacheWriteTokens: (usage["cache_creation_input_tokens"] as? Int) ?? 0
+          )
+        )
+      }
+
+    case "message_stop":
+      events.append(contentsOf: flushPendingToolCalls())
+      events.append(.completed(stopReason: stopReason))
+
+    case "error":
+      let errObj = json["error"] as? [String: Any]
+      let message = (errObj?["message"] as? String) ?? "Anthropic stream error"
+      throw DirectLLMError.providerError(message)
+
+    default:
+      break
+    }
+
+    return events
+  }
+
+  public mutating func flushPendingToolCalls() -> [LLMStreamEvent] {
+    guard !activeToolsByIndex.isEmpty else { return [] }
+    let sorted = activeToolsByIndex.sorted { $0.key < $1.key }
+    activeToolsByIndex.removeAll()
+    return sorted.map { _, block in
+      let args = block.jsonBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+      return .toolCall(
+        ToolCallRequest(id: block.id, name: block.name, argumentsJSON: args.isEmpty ? "{}" : args)
+      )
+    }
+  }
+}
+
+/// Stateful parser for OpenAI Chat Completions SSE payloads (supports text, reasoning_content, and incremental tool_calls).
+public struct OpenAISSEParser: Sendable {
+  private struct ActiveToolCall: Sendable {
+    var id: String
+    var name: String
+    var arguments: String
+  }
+
+  private var activeToolsByIndex: [Int: ActiveToolCall] = [:]
+  private var finishReason: String?
+
+  public init() {}
+
+  public mutating func consumePayload(_ payload: String) throws -> [LLMStreamEvent] {
+    if payload == "[DONE]" {
+      var events = flushPendingToolCalls()
+      events.append(.completed(stopReason: finishReason))
+      return events
+    }
+
+    guard let data = payload.data(using: .utf8),
+      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else {
+      return []
+    }
+
+    if let errObj = json["error"] as? [String: Any], let msg = errObj["message"] as? String {
+      throw DirectLLMError.providerError(msg)
+    }
+
+    var events: [LLMStreamEvent] = []
+
+    if let choices = json["choices"] as? [[String: Any]], let first = choices.first {
+      if let reason = first["finish_reason"] as? String {
+        finishReason = reason
+      }
+      if let delta = first["delta"] as? [String: Any] {
+        if let content = delta["content"] as? String, !content.isEmpty {
+          events.append(.textDelta(content))
+        }
+        if let reasoning = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String),
+          !reasoning.isEmpty
+        {
+          events.append(.reasoningDelta(reasoning))
+        }
+        if let toolCalls = delta["tool_calls"] as? [[String: Any]] {
+          for tc in toolCalls {
+            let idx = (tc["index"] as? Int) ?? 0
+            var current = activeToolsByIndex[idx] ?? ActiveToolCall(id: "call_\(idx)", name: "", arguments: "")
+            if let id = tc["id"] as? String, !id.isEmpty {
+              current.id = id
+            }
+            if let fn = tc["function"] as? [String: Any] {
+              if let name = fn["name"] as? String, !name.isEmpty {
+                current.name += name
+              }
+              if let args = fn["arguments"] as? String {
+                current.arguments += args
+              }
+            }
+            activeToolsByIndex[idx] = current
+          }
+        }
+      }
+    }
+
+    if let usage = json["usage"] as? [String: Any] {
+      let cached = ((usage["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int) ?? 0
+      events.append(
+        .usage(
+          inputTokens: (usage["prompt_tokens"] as? Int) ?? 0,
+          outputTokens: (usage["completion_tokens"] as? Int) ?? 0,
+          cacheReadTokens: cached,
+          cacheWriteTokens: 0
+        )
+      )
+    }
+
+    return events
+  }
+
+  public mutating func flushPendingToolCalls() -> [LLMStreamEvent] {
+    guard !activeToolsByIndex.isEmpty else { return [] }
+    let sorted = activeToolsByIndex.sorted { $0.key < $1.key }
+    activeToolsByIndex.removeAll()
+    return sorted.compactMap { _, block in
+      guard !block.name.isEmpty else { return nil }
+      let args = block.arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+      return .toolCall(
+        ToolCallRequest(id: block.id, name: block.name, argumentsJSON: args.isEmpty ? "{}" : args)
+      )
+    }
+  }
+}
+
+// MARK: - Pure Swift URLSession Streaming Client
+
+/// Pure Swift URLSession SSE streaming client (zero Node, zero npm, supports Anthropic + OpenAI tool calling).
 public enum DirectLLMClient {
+  /// Backwards-compatible convenience for plain ChatMessage arrays without tools.
   public static func streamCompletion(
     config: DirectLLMConfig,
     systemPrompt: String,
     messages: [ChatMessage]
   ) -> AsyncThrowingStream<LLMStreamEvent, Error> {
+    let wireMessages: [AgentWireMessage] = messages.compactMap { msg in
+      switch msg.role {
+      case .user: return .user(msg.text)
+      case .assistant: return .assistant(text: msg.text, toolCalls: [])
+      case .system: return nil
+      }
+    }
+    return streamTurn(
+      config: config,
+      systemPrompt: systemPrompt,
+      messages: wireMessages,
+      tools: []
+    )
+  }
+
+  /// Streams a single model turn supporting full tool definitions, reasoning deltas, prompt caching, and transient HTTP retries.
+  public static func streamTurn(
+    config: DirectLLMConfig,
+    systemPrompt: String,
+    messages: [AgentWireMessage],
+    tools: [NativeToolDefinition],
+    session: URLSession = .shared
+  ) -> AsyncThrowingStream<LLMStreamEvent, Error> {
     AsyncThrowingStream { continuation in
       let task = Task {
         do {
           guard let url = URL(string: config.endpointURL) else {
-            throw URLError(.badURL)
+            throw DirectLLMError.badURL
           }
-          guard !config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw NSError(
-              domain: "ZCodeDirectLLM",
-              code: 401,
-              userInfo: [NSLocalizedDescriptionKey: "Missing API key. Configure it in Settings → Engine & API (stored securely in macOS Keychain)."]
-            )
+          let trimmedKey = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+          guard !trimmedKey.isEmpty else {
+            throw DirectLLMError.missingCredentials
           }
 
-          var request = URLRequest(url: url)
-          request.httpMethod = "POST"
-          request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-          request.timeoutInterval = 120
+          let request = try buildRequest(
+            url: url,
+            config: config,
+            apiKey: trimmedKey,
+            systemPrompt: systemPrompt,
+            messages: messages,
+            tools: tools
+          )
 
-          let wireMessages: [[String: Any]] = messages
-            .filter { $0.role == .user || $0.role == .assistant }
-            .map { ["role": $0.role.rawValue, "content": $0.text] }
-
-          switch config.provider {
-          case .anthropic:
-            request.setValue(config.apiKey, forHTTPHeaderField: "x-api-key")
-            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-            let body: [String: Any] = [
-              "model": config.model,
-              "max_tokens": 4096,
-              "stream": true,
-              "system": [
-                [
-                  "type": "text",
-                  "text": systemPrompt,
-                  "cache_control": ["type": "ephemeral"],
-                ],
-              ],
-              "messages": wireMessages,
-            ]
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-
-          case .openAICompatible:
-            request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
-            var fullMessages: [[String: Any]] = [["role": "system", "content": systemPrompt]]
-            fullMessages.append(contentsOf: wireMessages)
-            let body: [String: Any] = [
-              "model": config.model,
-              "stream": true,
-              "stream_options": ["include_usage": true],
-              "messages": fullMessages,
-            ]
-            request.httpBody = try JSONSerialization.data(withJSONObject: body)
-          }
-
-          let (bytes, response) = try await URLSession.shared.bytes(for: request)
-          if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            var errorBody = ""
-            for try await line in bytes.lines {
-              errorBody.append(line)
-              if errorBody.count > 400 { break }
-            }
-            throw NSError(
-              domain: "ZCodeDirectLLM",
-              code: http.statusCode,
-              userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode): \(errorBody)"]
-            )
-          }
-
-          for try await line in bytes.lines {
+          var lastError: Error?
+          let maxAttempts = 2
+          for attempt in 1...maxAttempts {
             try Task.checkCancellation()
-            guard line.hasPrefix("data:") else { continue }
-            let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
-            if payload == "[DONE]" { break }
-            guard let data = payload.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { continue }
+            let (bytes, response) = try await session.bytes(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+              var errorBody = ""
+              for try await line in bytes.lines {
+                errorBody.append(line)
+                if errorBody.count > 600 { break }
+              }
+              let retryable = http.statusCode == 429 || http.statusCode == 529 || (500...504).contains(http.statusCode)
+              let err = DirectLLMError.httpStatus(http.statusCode, errorBody.isEmpty ? "Request failed" : errorBody)
+              if retryable && attempt < maxAttempts {
+                lastError = err
+                try await Task.sleep(nanoseconds: 900_000_000)
+                continue
+              }
+              throw err
+            }
 
-            switch config.provider {
-            case .anthropic:
-              let type = json["type"] as? String
-              if type == "content_block_delta",
-                let delta = json["delta"] as? [String: Any],
-                let text = delta["text"] as? String
-              {
-                continuation.yield(.textDelta(text))
-              } else if type == "message_start",
-                let msg = json["message"] as? [String: Any],
-                let usage = msg["usage"] as? [String: Any]
-              {
-                continuation.yield(
-                  .usage(
-                    inputTokens: (usage["input_tokens"] as? Int) ?? 0,
-                    outputTokens: (usage["output_tokens"] as? Int) ?? 0,
-                    cacheReadTokens: (usage["cache_read_input_tokens"] as? Int) ?? 0,
-                    cacheWriteTokens: (usage["cache_creation_input_tokens"] as? Int) ?? 0
-                  )
-                )
-              } else if type == "message_delta",
-                let usage = json["usage"] as? [String: Any]
-              {
-                continuation.yield(
-                  .usage(
-                    inputTokens: 0,
-                    outputTokens: (usage["output_tokens"] as? Int) ?? 0,
-                    cacheReadTokens: 0,
-                    cacheWriteTokens: 0
-                  )
-                )
+            switch config.provider.wireProtocol {
+            case .anthropicMessages:
+              var parser = AnthropicSSEParser()
+              var emittedCompleted = false
+              for try await line in bytes.lines {
+                try Task.checkCancellation()
+                guard line.hasPrefix("data:") else { continue }
+                let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                guard !payload.isEmpty else { continue }
+                let events = try parser.consumePayload(payload)
+                for ev in events {
+                  if case .completed = ev { emittedCompleted = true }
+                  continuation.yield(ev)
+                }
+              }
+              for ev in parser.flushPendingToolCalls() {
+                continuation.yield(ev)
+              }
+              if !emittedCompleted {
+                continuation.yield(.completed(stopReason: nil))
               }
 
-            case .openAICompatible:
-              if let choices = json["choices"] as? [[String: Any]],
-                let delta = choices.first?["delta"] as? [String: Any],
-                let text = delta["content"] as? String
-              {
-                continuation.yield(.textDelta(text))
+            case .openAIChatCompletions:
+              var parser = OpenAISSEParser()
+              var emittedCompleted = false
+              for try await line in bytes.lines {
+                try Task.checkCancellation()
+                guard line.hasPrefix("data:") else { continue }
+                let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                guard !payload.isEmpty else { continue }
+                let events = try parser.consumePayload(payload)
+                for ev in events {
+                  if case .completed = ev { emittedCompleted = true }
+                  continuation.yield(ev)
+                }
+                if payload == "[DONE]" { break }
               }
-              if let usage = json["usage"] as? [String: Any] {
-                let cached = ((usage["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int) ?? 0
-                continuation.yield(
-                  .usage(
-                    inputTokens: (usage["prompt_tokens"] as? Int) ?? 0,
-                    outputTokens: (usage["completion_tokens"] as? Int) ?? 0,
-                    cacheReadTokens: cached,
-                    cacheWriteTokens: 0
-                  )
-                )
+              for ev in parser.flushPendingToolCalls() {
+                continuation.yield(ev)
+              }
+              if !emittedCompleted {
+                continuation.yield(.completed(stopReason: nil))
               }
             }
+
+            continuation.finish()
+            return
           }
 
-          continuation.yield(.completed)
+          if let lastError { throw lastError }
           continuation.finish()
         } catch {
           continuation.finish(throwing: error)
@@ -175,5 +431,128 @@ public enum DirectLLMClient {
         task.cancel()
       }
     }
+  }
+
+  public static func buildRequest(
+    url: URL,
+    config: DirectLLMConfig,
+    apiKey: String,
+    systemPrompt: String,
+    messages: [AgentWireMessage],
+    tools: [NativeToolDefinition]
+  ) throws -> URLRequest {
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue("ZCode/2026.12.26", forHTTPHeaderField: "User-Agent")
+    request.setValue("Z Code@native", forHTTPHeaderField: "X-Title")
+    request.timeoutInterval = 180
+
+    switch config.provider.wireProtocol {
+    case .anthropicMessages:
+      request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+      request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+
+      let encodedMessages: [[String: Any]] = messages.compactMap { msg in
+        switch msg {
+        case .user(let text):
+          return ["role": "user", "content": text]
+        case .assistant(let text, let toolCalls):
+          var blocks: [[String: Any]] = []
+          if !text.isEmpty {
+            blocks.append(["type": "text", "text": text])
+          }
+          for call in toolCalls {
+            blocks.append([
+              "type": "tool_use",
+              "id": call.id,
+              "name": call.name,
+              "input": call.parsedArguments,
+            ])
+          }
+          guard !blocks.isEmpty else { return nil }
+          return ["role": "assistant", "content": blocks]
+        case .toolResults(let results):
+          let blocks: [[String: Any]] = results.map { res in
+            [
+              "type": "tool_result",
+              "tool_use_id": res.toolCallID,
+              "content": res.content,
+              "is_error": res.isError,
+            ]
+          }
+          return ["role": "user", "content": blocks]
+        }
+      }
+
+      var body: [String: Any] = [
+        "model": config.model,
+        "max_tokens": config.maxTokens,
+        "stream": true,
+        "system": [
+          [
+            "type": "text",
+            "text": systemPrompt,
+            "cache_control": ["type": "ephemeral"],
+          ],
+        ],
+        "messages": encodedMessages,
+      ]
+      if !tools.isEmpty {
+        body["tools"] = tools.enumerated().map { idx, tool in
+          tool.toAnthropicDict(cacheControl: idx == tools.count - 1)
+        }
+      }
+      request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+    case .openAIChatCompletions:
+      request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+
+      var encodedMessages: [[String: Any]] = [
+        ["role": "system", "content": systemPrompt],
+      ]
+      for msg in messages {
+        switch msg {
+        case .user(let text):
+          encodedMessages.append(["role": "user", "content": text])
+        case .assistant(let text, let toolCalls):
+          var entry: [String: Any] = ["role": "assistant", "content": text]
+          if !toolCalls.isEmpty {
+            entry["tool_calls"] = toolCalls.map { call in
+              [
+                "id": call.id,
+                "type": "function",
+                "function": [
+                  "name": call.name,
+                  "arguments": call.argumentsJSON,
+                ],
+              ]
+            }
+          }
+          encodedMessages.append(entry)
+        case .toolResults(let results):
+          for res in results {
+            encodedMessages.append([
+              "role": "tool",
+              "tool_call_id": res.toolCallID,
+              "content": res.content,
+            ])
+          }
+        }
+      }
+
+      var body: [String: Any] = [
+        "model": config.model,
+        "stream": true,
+        "stream_options": ["include_usage": true],
+        "messages": encodedMessages,
+      ]
+      if !tools.isEmpty {
+        body["tools"] = tools.map { $0.toOpenAIDict() }
+      }
+      request.httpBody = try JSONSerialization.data(withJSONObject: body)
+    }
+
+    return request
   }
 }

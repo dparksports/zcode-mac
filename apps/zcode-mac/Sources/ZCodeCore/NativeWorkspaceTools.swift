@@ -1,0 +1,749 @@
+import Foundation
+
+// MARK: - Tool Schema Definition
+
+public struct NativeToolDefinition: Sendable {
+  public let name: String
+  public let description: String
+  public let parametersSchema: [String: AnySendableValue]
+  public let isReadOnly: Bool
+
+  public init(
+    name: String,
+    description: String,
+    parametersSchema: [String: AnySendableValue],
+    isReadOnly: Bool
+  ) {
+    self.name = name
+    self.description = description
+    self.parametersSchema = parametersSchema
+    self.isReadOnly = isReadOnly
+  }
+
+  public func toAnthropicDict(cacheControl: Bool = false) -> [String: Any] {
+    var dict: [String: Any] = [
+      "name": name,
+      "description": description,
+      "input_schema": AnySendableValue.object(parametersSchema).toJSONObject(),
+    ]
+    if cacheControl {
+      dict["cache_control"] = ["type": "ephemeral"]
+    }
+    return dict
+  }
+
+  public func toOpenAIDict() -> [String: Any] {
+    [
+      "type": "function",
+      "function": [
+        "name": name,
+        "description": description,
+        "parameters": AnySendableValue.object(parametersSchema).toJSONObject(),
+      ],
+    ]
+  }
+}
+
+/// Strictly Sendable JSON value representation for Swift 6 concurrency safety.
+public enum AnySendableValue: Sendable, Equatable {
+  case string(String)
+  case int(Int)
+  case bool(Bool)
+  case array([AnySendableValue])
+  case object([String: AnySendableValue])
+
+  public func toJSONObject() -> Any {
+    switch self {
+    case .string(let s): return s
+    case .int(let i): return i
+    case .bool(let b): return b
+    case .array(let a): return a.map { $0.toJSONObject() }
+    case .object(let o): return o.mapValues { $0.toJSONObject() }
+    }
+  }
+}
+
+// MARK: - Bash Safety Classifier
+
+public enum BashSafetyClassifier {
+  private static let destructivePatterns: [(pattern: String, reason: String)] = [
+    (#"(?:^|[;&|]\s*)rm\s+-[a-zA-Z]*(?:r[a-zA-Z]*f|f[a-zA-Z]*r)[a-zA-Z]*\s+(?:/\*?|~/?|\$HOME/?|\*)(?:\s|$|[;&|])"#, "Destructive recursive delete targeting root or home directory"),
+    (#"(?:^|[;&|]\s*)sudo\s+"#, "Privileged sudo commands are blocked in automated agent turns"),
+    (#"\bmkfs(\.[a-z0-9]+)?\b"#, "Filesystem formatting commands are blocked"),
+    (#"\bdiskutil\s+erase"#, "Disk erase commands are blocked"),
+    (#"\bdd\s+if="#, "Raw block-device dd commands are blocked"),
+    (#":\(\)\s*\{\s*:\|:\&\s*\};:"#, "Fork bomb blocked"),
+    (#"\b(shutdown|reboot|halt)\b"#, "System power commands are blocked"),
+  ]
+
+  private static let readOnlyBinaries: Set<String> = [
+    "ls", "pwd", "cat", "head", "tail", "wc", "stat", "file",
+    "grep", "egrep", "fgrep", "rg", "sort", "uniq", "cut", "tr",
+    "tree", "du", "df", "uname", "sw_vers", "which", "whoami", "date", "echo",
+  ]
+
+  private static let readOnlyGitSubcommands: Set<String> = [
+    "status", "log", "diff", "show", "branch", "rev-parse", "ls-files",
+    "describe", "tag", "remote", "blame", "shortlog", "config",
+  ]
+
+  /// Returns a human-readable reason if the command is considered catastrophically destructive.
+  public static func destructiveReason(for command: String) -> String? {
+    let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+    for (pattern, reason) in destructivePatterns {
+      if trimmed.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
+        return reason
+      }
+    }
+    return nil
+  }
+
+  /// Conservative read-only classifier used for `.plan` mode and read-only parallel wave batching.
+  public static func isReadOnlyCommand(_ command: String) -> Bool {
+    let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    // Reject shell redirections, command substitution, subshells, or backgrounding.
+    if trimmed.contains(">") || trimmed.contains("$(") || trimmed.contains("`") || trimmed.contains("\n") {
+      return false
+    }
+
+    // Allow simple pipelines / `&&` chains only if EVERY segment is strictly read-only.
+    let segments = trimmed
+      .replacingOccurrences(of: "&&", with: "|")
+      .split(separator: "|", omittingEmptySubsequences: true)
+    guard !segments.isEmpty else { return false }
+
+    for rawSegment in segments {
+      let segment = rawSegment.trimmingCharacters(in: .whitespaces)
+      if segment.contains(";") || segment.contains("&") { return false }
+      let tokens = segment.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+      guard let first = tokens.first else { return false }
+      let base = URL(fileURLWithPath: first).lastPathComponent
+
+      if base == "git" {
+        guard let sub = tokens.dropFirst().first(where: { !$0.hasPrefix("-") }) else { return false }
+        guard readOnlyGitSubcommands.contains(sub) else { return false }
+        // Guard against mutating flags on branch/tag/remote/config
+        if sub == "branch" || sub == "tag" || sub == "remote" || sub == "config" {
+          let mutatingFlags = ["-d", "-D", "-m", "-M", "--delete", "--set", "--unset", "add", "remove", "set-url", "rename"]
+          if tokens.contains(where: { mutatingFlags.contains($0) }) { return false }
+        }
+        continue
+      }
+
+      if base == "find" {
+        let unsafeFind = ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"]
+        if tokens.contains(where: { unsafeFind.contains($0) }) { return false }
+        continue
+      }
+
+      if base == "sed" {
+        if tokens.contains("-i") || tokens.contains(where: { $0.hasPrefix("-i") }) { return false }
+        continue
+      }
+
+      if readOnlyBinaries.contains(base) {
+        continue
+      }
+
+      return false
+    }
+    return true
+  }
+}
+
+// MARK: - Native Workspace Tools
+
+public struct NativeToolExecutionResult: Sendable {
+  public let record: ToolCallRecord
+  public let isError: Bool
+
+  public init(record: ToolCallRecord, isError: Bool) {
+    self.record = record
+    self.isError = isError
+  }
+}
+
+public enum NativeWorkspaceTools {
+  private static let maxReadBytes = 24_000
+  private static let maxSearchFileBytes = 1_000_000
+  private static let skippedDirectories: Set<String> = [
+    ".git", "node_modules", ".build", ".swiftpm", "dist", "build", "out",
+    ".next", "target", "__pycache__", ".venv", ".e2e-cache", ".e2e-artifacts",
+  ]
+
+  /// Returns tool definitions permitted for the active interaction mode.
+  public static func definitions(for mode: AgentInteractionMode) -> [NativeToolDefinition] {
+    let readOnlyTools: [NativeToolDefinition] = [
+      NativeToolDefinition(
+        name: "Read",
+        description: "Read a text file in the workspace with 1-based line numbers. Prefer Outline first for large source files, then read targeted line slices with offset and limit.",
+        parametersSchema: [
+          "type": .string("object"),
+          "properties": .object([
+            "path": .object(["type": .string("string"), "description": .string("Relative path inside the workspace (or absolute path inside workspace).")]),
+            "offset": .object(["type": .string("integer"), "description": .string("1-based starting line number (default 1).")]),
+            "limit": .object(["type": .string("integer"), "description": .string("Maximum number of lines to return (default 200, max 800).")]),
+          ]),
+          "required": .array([.string("path")]),
+        ],
+        isReadOnly: true
+      ),
+      NativeToolDefinition(
+        name: "Outline",
+        description: "Extract structural symbols (types, functions, methods, headings, JSON keys) and line numbers from a file. Uses 80-90% fewer tokens than Read.",
+        parametersSchema: [
+          "type": .string("object"),
+          "properties": .object([
+            "path": .object(["type": .string("string"), "description": .string("Relative file path inside the workspace.")]),
+          ]),
+          "required": .array([.string("path")]),
+        ],
+        isReadOnly: true
+      ),
+      NativeToolDefinition(
+        name: "Glob",
+        description: "Find files in the workspace matching a glob pattern (e.g. '**/*.swift', 'docs/*.md', 'TODO*'). Automatically ignores .git, node_modules, and build directories.",
+        parametersSchema: [
+          "type": .string("object"),
+          "properties": .object([
+            "pattern": .object(["type": .string("string"), "description": .string("Glob pattern to match workspace-relative file paths.")]),
+            "path": .object(["type": .string("string"), "description": .string("Optional relative subdirectory to search inside.")]),
+            "limit": .object(["type": .string("integer"), "description": .string("Max results to return (default 100).")]),
+          ]),
+          "required": .array([.string("pattern")]),
+        ],
+        isReadOnly: true
+      ),
+      NativeToolDefinition(
+        name: "Grep",
+        description: "Search file contents in the workspace using a regular expression or literal string. Returns matching file:line:text entries.",
+        parametersSchema: [
+          "type": .string("object"),
+          "properties": .object([
+            "pattern": .object(["type": .string("string"), "description": .string("Regex or literal text pattern to search for.")]),
+            "path": .object(["type": .string("string"), "description": .string("Optional relative file or subdirectory to search.")]),
+            "glob": .object(["type": .string("string"), "description": .string("Optional file glob filter (e.g. '*.swift', '*.md').")]),
+            "case_insensitive": .object(["type": .string("boolean"), "description": .string("Case-insensitive match (default false).")]),
+            "limit": .object(["type": .string("integer"), "description": .string("Maximum matches to return (default 60).")]),
+          ]),
+          "required": .array([.string("pattern")]),
+        ],
+        isReadOnly: true
+      ),
+    ]
+
+    let bashTool = NativeToolDefinition(
+      name: "Bash",
+      description: mode == .plan
+        ? "Run a strictly read-only shell inspection command (e.g. git status, git log, git diff, ls) inside the workspace."
+        : "Run a shell command (/bin/zsh) inside the workspace directory. Output is automatically compacted in Token Saver mode.",
+      parametersSchema: [
+        "type": .string("object"),
+        "properties": .object([
+          "command": .object(["type": .string("string"), "description": .string("Shell command to execute.")]),
+          "timeout_seconds": .object(["type": .string("integer"), "description": .string("Optional timeout in seconds (default 45, max 120).")]),
+        ]),
+        "required": .array([.string("command")]),
+      ],
+      isReadOnly: mode == .plan
+    )
+
+    let mutationTools: [NativeToolDefinition] = [
+      NativeToolDefinition(
+        name: "Edit",
+        description: "Replace an exact string occurrence inside a workspace file. Multiple Edit calls targeting disjoint files execute in parallel in Token Saver mode.",
+        parametersSchema: [
+          "type": .string("object"),
+          "properties": .object([
+            "path": .object(["type": .string("string"), "description": .string("Relative path inside the workspace.")]),
+            "old_string": .object(["type": .string("string"), "description": .string("Exact existing text to replace.")]),
+            "new_string": .object(["type": .string("string"), "description": .string("Replacement text.")]),
+            "replace_all": .object(["type": .string("boolean"), "description": .string("Replace every occurrence instead of requiring a unique match (default false).")]),
+          ]),
+          "required": .array([.string("path"), .string("old_string"), .string("new_string")]),
+        ],
+        isReadOnly: false
+      ),
+      NativeToolDefinition(
+        name: "Write",
+        description: "Create or overwrite a text file inside the workspace (creates parent directories automatically).",
+        parametersSchema: [
+          "type": .string("object"),
+          "properties": .object([
+            "path": .object(["type": .string("string"), "description": .string("Relative path inside the workspace.")]),
+            "content": .object(["type": .string("string"), "description": .string("Full UTF-8 file contents to write.")]),
+          ]),
+          "required": .array([.string("path"), .string("content")]),
+        ],
+        isReadOnly: false
+      ),
+    ]
+
+    switch mode {
+    case .ask:
+      return readOnlyTools
+    case .plan:
+      return readOnlyTools + [bashTool]
+    case .build:
+      return readOnlyTools + mutationTools + [bashTool]
+    }
+  }
+
+  /// Classifies a tool call for `ParallelToolScheduler` wave partitioning.
+  public static func scheduledCall(
+    for request: ToolCallRequest,
+    workspacePath: String
+  ) -> ScheduledToolCall {
+    let args = request.parsedArguments
+    switch request.name {
+    case "Read", "Outline", "Glob", "Grep":
+      return ScheduledToolCall(id: request.id, toolName: request.name, isReadOnly: true)
+    case "Edit", "Write":
+      let rawPath = (args["path"] as? String) ?? ""
+      let resolved = (try? resolveWorkspacePath(rawPath, workspacePath: workspacePath))?.path
+      return ScheduledToolCall(
+        id: request.id,
+        toolName: request.name,
+        isReadOnly: false,
+        mutationResourceKey: resolved
+      )
+    case "Bash":
+      let cmd = (args["command"] as? String) ?? ""
+      let readOnly = BashSafetyClassifier.isReadOnlyCommand(cmd)
+      return ScheduledToolCall(id: request.id, toolName: request.name, isReadOnly: readOnly)
+    default:
+      return ScheduledToolCall(id: request.id, toolName: request.name, isReadOnly: false)
+    }
+  }
+
+  /// Executes a single tool call inside `workspacePath` respecting `interactionMode` and `tokenMode`.
+  public static func execute(
+    request: ToolCallRequest,
+    workspacePath: String,
+    interactionMode: AgentInteractionMode,
+    tokenMode: TokenOptimizationMode
+  ) async -> NativeToolExecutionResult {
+    let started = Date()
+    let args = request.parsedArguments
+
+    switch request.name {
+    case "Read":
+      return runRead(args: args, workspacePath: workspacePath, started: started)
+    case "Outline":
+      return runOutline(args: args, workspacePath: workspacePath, started: started)
+    case "Glob":
+      return runGlob(args: args, workspacePath: workspacePath, started: started)
+    case "Grep":
+      return runGrep(args: args, workspacePath: workspacePath, started: started)
+    case "Edit":
+      guard interactionMode == .build else {
+        return errorResult(tool: "Edit", summary: (args["path"] as? String) ?? "", message: "Edit is disabled in \(interactionMode.displayName) mode. Switch to Agent mode to modify files.", started: started)
+      }
+      return runEdit(args: args, workspacePath: workspacePath, started: started)
+    case "Write":
+      guard interactionMode == .build else {
+        return errorResult(tool: "Write", summary: (args["path"] as? String) ?? "", message: "Write is disabled in \(interactionMode.displayName) mode. Switch to Agent mode to create/overwrite files.", started: started)
+      }
+      return runWrite(args: args, workspacePath: workspacePath, started: started)
+    case "Bash":
+      let command = ((args["command"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !command.isEmpty else {
+        return errorResult(tool: "Bash", summary: "", message: "Missing required parameter: command", started: started)
+      }
+      if interactionMode == .ask {
+        return errorResult(tool: "Bash", summary: command, message: "Bash is disabled in Ask mode.", started: started)
+      }
+      if interactionMode == .plan && !BashSafetyClassifier.isReadOnlyCommand(command) {
+        return errorResult(tool: "Bash", summary: command, message: "Only strictly read-only Bash commands are allowed in Plan mode.", started: started)
+      }
+      if let danger = BashSafetyClassifier.destructiveReason(for: command) {
+        return errorResult(tool: "Bash", summary: command, message: "Blocked by safety guard: \(danger)", started: started)
+      }
+      let timeout = min(120, max(5, (args["timeout_seconds"] as? Int) ?? 45))
+      let record = await NativeShellRunner.run(
+        command: command,
+        workspacePath: workspacePath,
+        tokenMode: tokenMode,
+        timeoutSeconds: TimeInterval(timeout)
+      )
+      return NativeToolExecutionResult(record: record, isError: (record.exitCode ?? 0) != 0)
+    default:
+      return errorResult(tool: request.name, summary: request.name, message: "Unknown tool '\(request.name)'.", started: started)
+    }
+  }
+
+  // MARK: - Workspace Path Safety
+
+  public static func resolveWorkspacePath(_ rawPath: String, workspacePath: String) throws -> URL {
+    let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+      throw NSError(domain: "NativeWorkspaceTools", code: 1, userInfo: [NSLocalizedDescriptionKey: "Path cannot be empty."])
+    }
+    let rootURL = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+    let candidate: URL
+    if trimmed.hasPrefix("/") {
+      candidate = URL(fileURLWithPath: trimmed).standardizedFileURL
+    } else {
+      candidate = rootURL.appendingPathComponent(trimmed).standardizedFileURL
+    }
+    let resolved = FileManager.default.fileExists(atPath: candidate.path)
+      ? candidate.resolvingSymlinksInPath()
+      : candidate.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(candidate.lastPathComponent)
+
+    let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+    guard resolved.path == rootURL.path || resolved.path.hasPrefix(rootPrefix) else {
+      throw NSError(
+        domain: "NativeWorkspaceTools",
+        code: 2,
+        userInfo: [NSLocalizedDescriptionKey: "Path '\(rawPath)' resolves outside the active workspace (\(rootURL.path))."]
+      )
+    }
+    return resolved
+  }
+
+  // MARK: - Individual Tool Handlers
+
+  private static func runRead(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {
+    let rawPath = (args["path"] as? String) ?? ""
+    do {
+      let url = try resolveWorkspacePath(rawPath, workspacePath: workspacePath)
+      let content = try String(contentsOf: url, encoding: .utf8)
+      let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
+      let offset = max(1, (args["offset"] as? Int) ?? 1)
+      let limit = min(800, max(1, (args["limit"] as? Int) ?? 200))
+      guard offset <= max(1, lines.count) else {
+        return okResult(tool: "Read", summary: rawPath, raw: "(file has \(lines.count) lines; offset \(offset) is past EOF)", started: started)
+      }
+      let endIdx = min(lines.count, offset - 1 + limit)
+      var renderedLines: [String] = []
+      var totalBytes = 0
+      var truncated = false
+      for idx in (offset - 1)..<endIdx {
+        let formatted = String(format: "%4d | %@", idx + 1, String(lines[idx]))
+        totalBytes += formatted.utf8.count + 1
+        if totalBytes > maxReadBytes {
+          truncated = true
+          break
+        }
+        renderedLines.append(formatted)
+      }
+      var header = "File: \(rawPath) (lines \(offset)-\(offset + renderedLines.count - 1) of \(lines.count))"
+      if endIdx < lines.count || truncated {
+        header += " — use offset/limit or Outline for more"
+      }
+      let output = ([header] + renderedLines).joined(separator: "\n")
+      return okResult(tool: "Read", summary: "\(rawPath):\(offset)", raw: output, started: started)
+    } catch {
+      return errorResult(tool: "Read", summary: rawPath, message: error.localizedDescription, started: started)
+    }
+  }
+
+  private static func runOutline(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {
+    let rawPath = (args["path"] as? String) ?? ""
+    do {
+      let rootURL = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL
+      let fileURL = try resolveWorkspacePath(rawPath, workspacePath: workspacePath)
+      let result = try StructuralOutliner.outlineFile(at: fileURL, workspaceRoot: rootURL)
+      let rawText = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? result.renderedText
+      let duration = Int(Date().timeIntervalSince(started) * 1000)
+      let record = ToolCallRecord(
+        toolName: "Outline",
+        summary: result.relativePath,
+        rawOutput: rawText,
+        compactedOutput: result.renderedText,
+        exitCode: 0,
+        durationMs: duration
+      )
+      return NativeToolExecutionResult(record: record, isError: false)
+    } catch {
+      return errorResult(tool: "Outline", summary: rawPath, message: error.localizedDescription, started: started)
+    }
+  }
+
+  private static func runGlob(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {
+    let pattern = ((args["pattern"] as? String) ?? "*").trimmingCharacters(in: .whitespacesAndNewlines)
+    let subPath = args["path"] as? String
+    let limit = min(500, max(1, (args["limit"] as? Int) ?? 100))
+
+    do {
+      let searchRoot: URL
+      if let subPath, !subPath.isEmpty {
+        searchRoot = try resolveWorkspacePath(subPath, workspacePath: workspacePath)
+      } else {
+        searchRoot = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+      }
+      let regex = try globToRegex(pattern)
+      let rootURL = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+      let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+
+      var matches: [String] = []
+      let fm = FileManager.default
+      if let enumerator = fm.enumerator(
+        at: searchRoot,
+        includingPropertiesForKeys: [.isDirectoryKey],
+        options: []
+      ) {
+        for case let url as URL in enumerator {
+          let name = url.lastPathComponent
+          let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+          if isDir {
+            if skippedDirectories.contains(name) { enumerator.skipDescendants() }
+            continue
+          }
+          let std = url.standardizedFileURL.path
+          let rel = std.hasPrefix(rootPrefix) ? String(std.dropFirst(rootPrefix.count)) : name
+          let range = NSRange(location: 0, length: rel.utf16.count)
+          if regex.firstMatch(in: rel, options: [], range: range) != nil
+            || (!pattern.contains("/") && regex.firstMatch(in: name, options: [], range: NSRange(location: 0, length: name.utf16.count)) != nil)
+          {
+            matches.append(rel)
+            if matches.count >= limit { break }
+          }
+        }
+      }
+
+      matches.sort()
+      let output = matches.isEmpty
+        ? "No files matched '\(pattern)'."
+        : matches.joined(separator: "\n") + (matches.count >= limit ? "\n… (truncated at \(limit) files)" : "")
+      return okResult(tool: "Glob", summary: pattern, raw: output, started: started)
+    } catch {
+      return errorResult(tool: "Glob", summary: pattern, message: error.localizedDescription, started: started)
+    }
+  }
+
+  private static func runGrep(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {
+    let pattern = (args["pattern"] as? String) ?? ""
+    guard !pattern.isEmpty else {
+      return errorResult(tool: "Grep", summary: "", message: "Missing required parameter: pattern", started: started)
+    }
+    let subPath = args["path"] as? String
+    let globFilter = args["glob"] as? String
+    let caseInsensitive = (args["case_insensitive"] as? Bool) ?? false
+    let limit = min(200, max(1, (args["limit"] as? Int) ?? 60))
+
+    do {
+      let options: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
+      let regex: NSRegularExpression
+      if let compiled = try? NSRegularExpression(pattern: pattern, options: options) {
+        regex = compiled
+      } else {
+        regex = try NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: pattern), options: options)
+      }
+      let fileRegex = try globFilter.flatMap { $0.isEmpty ? nil : try globToRegex($0) }
+
+      let searchTarget: URL
+      if let subPath, !subPath.isEmpty {
+        searchTarget = try resolveWorkspacePath(subPath, workspacePath: workspacePath)
+      } else {
+        searchTarget = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+      }
+      let rootURL = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+      let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+
+      var hits: [String] = []
+      let fm = FileManager.default
+      var isDir: ObjCBool = false
+      guard fm.fileExists(atPath: searchTarget.path, isDirectory: &isDir) else {
+        return errorResult(tool: "Grep", summary: pattern, message: "Target path does not exist.", started: started)
+      }
+
+      func scanFile(_ fileURL: URL) {
+        guard hits.count < limit else { return }
+        let attrs = try? fm.attributesOfItem(atPath: fileURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        guard size > 0 && size <= maxSearchFileBytes else { return }
+        guard let data = try? Data(contentsOf: fileURL),
+          !data.prefix(512).contains(0), // skip binary files
+          let content = String(data: data, encoding: .utf8)
+        else { return }
+
+        let std = fileURL.standardizedFileURL.path
+        let rel = std.hasPrefix(rootPrefix) ? String(std.dropFirst(rootPrefix.count)) : fileURL.lastPathComponent
+        let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
+        for (idx, lineSub) in lines.enumerated() {
+          let line = String(lineSub)
+          let nsRange = NSRange(location: 0, length: line.utf16.count)
+          if regex.firstMatch(in: line, options: [], range: nsRange) != nil {
+            let trimmedLine = line.count > 220 ? String(line.prefix(220)) + "…" : line
+            hits.append("\(rel):\(idx + 1): \(trimmedLine)")
+            if hits.count >= limit { break }
+          }
+        }
+      }
+
+      if !isDir.boolValue {
+        scanFile(searchTarget)
+      } else if let enumerator = fm.enumerator(at: searchTarget, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
+        for case let url as URL in enumerator {
+          if hits.count >= limit { break }
+          let name = url.lastPathComponent
+          let entryIsDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+          if entryIsDir {
+            if skippedDirectories.contains(name) { enumerator.skipDescendants() }
+            continue
+          }
+          if let fileRegex {
+            let std = url.standardizedFileURL.path
+            let rel = std.hasPrefix(rootPrefix) ? String(std.dropFirst(rootPrefix.count)) : name
+            let matchRel = fileRegex.firstMatch(in: rel, options: [], range: NSRange(location: 0, length: rel.utf16.count)) != nil
+            let matchName = fileRegex.firstMatch(in: name, options: [], range: NSRange(location: 0, length: name.utf16.count)) != nil
+            if !matchRel && !matchName { continue }
+          }
+          scanFile(url)
+        }
+      }
+
+      let output = hits.isEmpty
+        ? "No matches for '\(pattern)'."
+        : hits.joined(separator: "\n") + (hits.count >= limit ? "\n… (truncated at \(limit) matches)" : "")
+      return okResult(tool: "Grep", summary: pattern, raw: output, started: started)
+    } catch {
+      return errorResult(tool: "Grep", summary: pattern, message: error.localizedDescription, started: started)
+    }
+  }
+
+  private static func runEdit(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {
+    let rawPath = (args["path"] as? String) ?? ""
+    guard let oldStr = args["old_string"] as? String, !oldStr.isEmpty,
+      let newStr = args["new_string"] as? String
+    else {
+      return errorResult(tool: "Edit", summary: rawPath, message: "Missing required parameters: old_string and new_string.", started: started)
+    }
+    let replaceAll = (args["replace_all"] as? Bool) ?? false
+
+    do {
+      let url = try resolveWorkspacePath(rawPath, workspacePath: workspacePath)
+      let content = try String(contentsOf: url, encoding: .utf8)
+      var matchCount = 0
+      var searchRange = content.startIndex..<content.endIndex
+      while let found = content.range(of: oldStr, range: searchRange) {
+        matchCount += 1
+        searchRange = found.upperBound..<content.endIndex
+      }
+      if matchCount == 0 {
+        return errorResult(tool: "Edit", summary: rawPath, message: "old_string not found in \(rawPath).", started: started)
+      }
+      if matchCount > 1 && !replaceAll {
+        return errorResult(tool: "Edit", summary: rawPath, message: "old_string matched \(matchCount) times in \(rawPath). Provide more context or set replace_all: true.", started: started)
+      }
+
+      let updated: String
+      if replaceAll {
+        updated = content.replacingOccurrences(of: oldStr, with: newStr)
+      } else if let range = content.range(of: oldStr) {
+        updated = content.replacingCharacters(in: range, with: newStr)
+      } else {
+        updated = content
+      }
+      try updated.write(to: url, atomically: true, encoding: .utf8)
+      let deltaLines = newStr.split(separator: "\n", omittingEmptySubsequences: false).count
+        - oldStr.split(separator: "\n", omittingEmptySubsequences: false).count
+      let sign = deltaLines >= 0 ? "+\(deltaLines)" : "\(deltaLines)"
+      return okResult(
+        tool: "Edit",
+        summary: rawPath,
+        raw: "Updated \(rawPath) (\(replaceAll ? "\(matchCount) replacements" : "1 replacement"), \(sign) lines).",
+        started: started
+      )
+    } catch {
+      return errorResult(tool: "Edit", summary: rawPath, message: error.localizedDescription, started: started)
+    }
+  }
+
+  private static func runWrite(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {
+    let rawPath = (args["path"] as? String) ?? ""
+    guard let content = args["content"] as? String else {
+      return errorResult(tool: "Write", summary: rawPath, message: "Missing required parameter: content.", started: started)
+    }
+    do {
+      let url = try resolveWorkspacePath(rawPath, workspacePath: workspacePath)
+      try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try content.write(to: url, atomically: true, encoding: .utf8)
+      let lineCount = content.split(separator: "\n", omittingEmptySubsequences: false).count
+      return okResult(
+        tool: "Write",
+        summary: rawPath,
+        raw: "Wrote \(rawPath) (\(ByteFormatter.format(content.utf8.count)), \(lineCount) lines).",
+        started: started
+      )
+    } catch {
+      return errorResult(tool: "Write", summary: rawPath, message: error.localizedDescription, started: started)
+    }
+  }
+
+  // MARK: - Helpers
+
+  private static func okResult(tool: String, summary: String, raw: String, started: Date) -> NativeToolExecutionResult {
+    let duration = Int(Date().timeIntervalSince(started) * 1000)
+    return NativeToolExecutionResult(
+      record: ToolCallRecord(
+        toolName: tool,
+        summary: summary,
+        rawOutput: raw,
+        compactedOutput: raw,
+        exitCode: 0,
+        durationMs: duration
+      ),
+      isError: false
+    )
+  }
+
+  private static func errorResult(tool: String, summary: String, message: String, started: Date) -> NativeToolExecutionResult {
+    let duration = Int(Date().timeIntervalSince(started) * 1000)
+    let text = "Error: \(message)"
+    return NativeToolExecutionResult(
+      record: ToolCallRecord(
+        toolName: tool,
+        summary: summary,
+        rawOutput: text,
+        compactedOutput: text,
+        exitCode: 1,
+        durationMs: duration
+      ),
+      isError: true
+    )
+  }
+
+  public static func globToRegex(_ pattern: String) throws -> NSRegularExpression {
+    var regex = "^"
+    let chars = Array(pattern)
+    var i = 0
+    while i < chars.count {
+      let c = chars[i]
+      if c == "*" {
+        if i + 1 < chars.count && chars[i + 1] == "*" {
+          if i + 2 < chars.count && chars[i + 2] == "/" {
+            regex += "(?:.*/)?"
+            i += 3
+            continue
+          } else {
+            regex += ".*"
+            i += 2
+            continue
+          }
+        } else {
+          regex += "[^/]*"
+        }
+      } else if c == "?" {
+        regex += "[^/]"
+      } else if c == "{" {
+        if let close = chars[i...].firstIndex(of: "}") {
+          let inner = String(chars[(i + 1)..<close])
+          let alts = inner.split(separator: ",").map { NSRegularExpression.escapedPattern(for: String($0)) }
+          regex += "(?:" + alts.joined(separator: "|") + ")"
+          i = close + 1
+          continue
+        } else {
+          regex += "\\{"
+        }
+      } else {
+        regex += NSRegularExpression.escapedPattern(for: String(c))
+      }
+      i += 1
+    }
+    regex += "$"
+    return try NSRegularExpression(pattern: regex, options: [])
+  }
+}

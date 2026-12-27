@@ -52,9 +52,40 @@ struct ConversationView: View {
         Text("Ludicrously fast, token-optimized ZCode — native for Apple Macs.")
           .font(.system(size: 14, weight: .medium))
           .foregroundStyle(.primary.opacity(0.85))
-        Text("Zero Electron · Pure Swift 6 · Shared ~/.zcode/ State · Token Saver Ready")
+        Text("Zero Electron · Zero Node · Pure Swift 6 · Native Tools & Token Saver")
           .font(.system(size: 12))
           .foregroundStyle(.secondary)
+      }
+
+      if viewModel.engineMode == .nativeSwiftDirect && !viewModel.hasActiveCredentials {
+        HStack(spacing: 10) {
+          Button {
+            viewModel.startOAuthLogin(provider: .zai)
+          } label: {
+            Label("Sign In with Z.AI", systemImage: "person.badge.key.fill")
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.regular)
+
+          Button {
+            viewModel.importCredentialsFromSharedZCode()
+          } label: {
+            Label("Import ~/.zcode Login", systemImage: "square.and.arrow.down")
+          }
+          .controlSize(.regular)
+
+          SettingsLink {
+            Label("API Key…", systemImage: "gearshape")
+          }
+          .controlSize(.regular)
+        }
+        .padding(.top, 2)
+
+        if let msg = viewModel.authStatusMessage {
+          Text(msg).font(.system(size: 11.5)).foregroundStyle(.secondary)
+        } else if let err = viewModel.authErrorMessage {
+          Text(err).font(.system(size: 11.5)).foregroundStyle(.red)
+        }
       }
 
       HStack(spacing: 10) {
@@ -168,7 +199,7 @@ struct ConversationView: View {
 
           Spacer()
 
-          Text(viewModel.engineMode == .zcodeCLI ? (viewModel.discoveredCLI?.label ?? "CLI not found") : viewModel.directModel)
+          Text(viewModel.composerEngineLabel)
             .font(.system(size: 11))
             .foregroundStyle(.tertiary)
             .lineLimit(1)
@@ -251,6 +282,10 @@ private struct MessageRowView: View {
           }
         }
 
+        if let reasoning = message.reasoning, !reasoning.isEmpty {
+          ReasoningDisclosureCard(text: reasoning)
+        }
+
         if !message.text.isEmpty {
           Text(LocalizedStringKey(message.text))
             .font(.system(size: 13.5))
@@ -298,8 +333,41 @@ private struct MessageRowView: View {
 
 @MainActor
 @Observable
+private final class ReasoningDisclosureState {
+  var isExpanded = false
+}
+
+private struct ReasoningDisclosureCard: View {
+  let text: String
+  private let state = ReasoningDisclosureState()
+
+  var body: some View {
+    @Bindable var card = state
+    DisclosureGroup(isExpanded: $card.isExpanded) {
+      Text(text)
+        .font(.system(size: 11.5))
+        .foregroundStyle(.secondary)
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 4)
+    } label: {
+      Label("Reasoning (\(ByteFormatter.format(text.utf8.count)))", systemImage: "brain")
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(.secondary)
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 6)
+    .background(
+      RoundedRectangle(cornerRadius: 8)
+        .fill(Color.primary.opacity(0.03))
+    )
+  }
+}
+
+@MainActor
+@Observable
 private final class ToolDisclosureState {
-  var isExpanded = true
+  var isExpanded = false
   var showRaw = false
 }
 
@@ -337,9 +405,9 @@ private struct ToolCallDisclosureCard: View {
       .padding(.top, 4)
     } label: {
       HStack(spacing: 8) {
-        Image(systemName: tool.toolName == "Outline" ? "list.bullet.indent" : "terminal")
+        Image(systemName: toolIconName)
           .font(.system(size: 11.5))
-          .foregroundStyle(.secondary)
+          .foregroundStyle(tool.exitCode == 0 || tool.exitCode == nil ? Color.secondary : Color.red)
         Text(tool.toolName)
           .font(.system(size: 12, weight: .semibold))
         Text(tool.summary)
@@ -347,6 +415,12 @@ private struct ToolCallDisclosureCard: View {
           .foregroundStyle(.secondary)
           .lineLimit(1)
         Spacer()
+        if tool.durationMs > 0 {
+          Text("\(tool.durationMs)ms")
+            .font(.system(size: 10.5))
+            .foregroundStyle(.tertiary)
+            .monospacedDigit()
+        }
         if tool.bytesSaved > 0 {
           Text("-\(ByteFormatter.format(tool.bytesSaved))")
             .font(.system(size: 11, weight: .semibold))
@@ -367,6 +441,18 @@ private struct ToolCallDisclosureCard: View {
             .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
     )
+  }
+
+  private var toolIconName: String {
+    switch tool.toolName {
+    case "Outline": return "list.bullet.indent"
+    case "Read": return "doc.text"
+    case "Glob": return "folder.badge.magnifyingglass"
+    case "Grep": return "magnifyingglass"
+    case "Edit": return "pencil.line"
+    case "Write": return "square.and.pencil"
+    default: return "terminal"
+    }
   }
 }
 

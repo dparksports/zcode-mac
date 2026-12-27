@@ -3,7 +3,7 @@ import ZCodeCore
 
 @main
 struct ZCodeSwiftCLI {
-  static func main() {
+  static func main() async {
     let args = Array(CommandLine.arguments.dropFirst())
     guard let subcommand = args.first else {
       printUsage()
@@ -62,8 +62,69 @@ struct ZCodeSwiftCLI {
         print("    - \(metric.toolName): \(ByteFormatter.format(metric.totalBytes)) (\(metric.callCount) calls)")
       }
 
+    case "ask":
+      let prompt = args.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !prompt.isEmpty else {
+        fputs("Usage: zcode-swift ask <prompt>\n", stderr)
+        exit(1)
+      }
+      await runPureSwiftAsk(prompt: prompt)
+
     default:
       printUsage()
+      exit(1)
+    }
+  }
+
+  static func runPureSwiftAsk(prompt: String) async {
+    let workspace = FileManager.default.currentDirectoryPath
+    let defaults = UserDefaults(suiteName: "com.dparksports.zcode.mac") ?? .standard
+    let provider = defaults.string(forKey: "zcode.mac.directProvider")
+      .flatMap(DirectProviderKind.init(rawValue:)) ?? .zaiCodingPlan
+    let endpoint = defaults.string(forKey: "zcode.mac.directEndpoint") ?? provider.defaultEndpoint
+    let model = defaults.string(forKey: "zcode.mac.directModel") ?? provider.defaultModel
+
+    var resolvedKey = KeychainSecretStore.load(account: "direct_api_key_\(provider.rawValue)")
+      ?? ZCodeNativeAuthStore.resolveEnvAPIKey(for: provider)
+
+    if (resolvedKey ?? "").isEmpty, let oauth = provider.oauthProvider,
+      let token = ZCodeNativeAuthStore.loadOAuthAccessToken(provider: oauth)
+    {
+      let resolver = CodingPlanPATResolver()
+      resolvedKey = try? await resolver.resolvePAT(provider: oauth, loginToken: token)
+    }
+
+    guard let apiKey = resolvedKey, !apiKey.isEmpty else {
+      fputs("Error: No credentials found. Sign in via ZCode Native Settings or export ANTHROPIC_API_KEY / ZAI_API_KEY / OPENAI_API_KEY.\n", stderr)
+      exit(1)
+    }
+
+    let snapshot = WorkspaceSnapshotter.capture(workspacePath: workspace)
+    let config = DirectLLMConfig(provider: provider, endpointURL: endpoint, model: model, apiKey: apiKey)
+    let stream = NativeAgentEngine.runAgentLoop(
+      config: config,
+      workspacePath: workspace,
+      workspaceSnapshot: snapshot,
+      history: [ChatMessage(role: .user, text: prompt)],
+      tokenMode: .saver,
+      interactionMode: .build
+    )
+
+    do {
+      for try await event in stream {
+        switch event {
+        case .textDelta(let delta):
+          print(delta, terminator: "")
+          fflush(stdout)
+        case .toolResult(let tool):
+          fputs("\n[\(tool.toolName)] \(tool.summary) (\(tool.durationMs)ms)\n", stderr)
+        case .status, .reasoningDelta, .usage, .finished:
+          break
+        }
+      }
+      print("")
+    } catch {
+      fputs("\nError: \(error.localizedDescription)\n", stderr)
       exit(1)
     }
   }
@@ -71,9 +132,10 @@ struct ZCodeSwiftCLI {
   static func printUsage() {
     print(
       """
-      zcode-swift — Native macOS Swift Token Saver CLI
+      zcode-swift — Pure Swift Zero-Node macOS ZCode CLI
 
       Commands:
+        ask <prompt>          Run Pure Swift agent loop (zero Node) in current workspace
         outline <file>        Extract structural symbols and line ranges
         snapshot [dir]        Generate ≤1 KB 2-level workspace layout & scripts snapshot
         compact [--fail]      Compact stdin command output (ANSI/spinner strip + error hydration)

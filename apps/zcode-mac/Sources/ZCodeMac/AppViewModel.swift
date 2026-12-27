@@ -46,11 +46,19 @@ public final class AppViewModel {
   public var directModel: String
   public var directAPIKey: String
 
-  // Workspaces & tasks (live from ~/.zcode/v2/tasks-index.sqlite)
+  // Native OAuth & Credential Import State (Zero Node)
+  public var zaiAccount: ZCodeOAuthAccount?
+  public var bigmodelAccount: ZCodeOAuthAccount?
+  public var activeOAuthLoginProvider: ZCodeOAuthProvider?
+  public var authStatusMessage: String?
+  public var authErrorMessage: String?
+
+  // Workspaces & tasks (native sessions + RO ~/.zcode/v2/tasks-index.sqlite)
   public var projects: [WorkspaceProject] = []
   public var selectedWorkspacePath: String = ""
   public var tasks: [TaskRecord] = []
   public var selectedTaskID: String?
+  private var activeNativeSessionID: String = "native_\(UUID().uuidString)"
 
   // Conversation state
   public var messages: [ChatMessage] = []
@@ -75,10 +83,13 @@ public final class AppViewModel {
   public var isTerminalRunning = false
   private let ptySession = PtyTerminalSession()
 
-  // Stores & async streaming task
+  // Stores & async streaming tasks
   private let settingsStore = ZCodeSettingsStore()
   private let taskStore = ZCodeTaskIndexStore()
+  private let nativeSessionStore = NativeSessionStore()
+  private let patResolver = CodingPlanPATResolver()
   private var activeStreamTask: Task<Void, Never>?
+  private var activeOAuthTask: Task<Void, Never>?
 
   private let defaults = UserDefaults.standard
 
@@ -86,18 +97,60 @@ public final class AppViewModel {
     let loadedPrefs = settingsStore.load()
     self.preferences = loadedPrefs
 
+    // Pure Swift Agent (zero Node) is now the default execution engine.
     let savedEngine = defaults.string(forKey: "zcode.mac.engineMode")
-      .flatMap(ExecutionEngineMode.init(rawValue:)) ?? .zcodeCLI
+      .flatMap(ExecutionEngineMode.init(rawValue:)) ?? .nativeSwiftDirect
     self.engineMode = savedEngine
 
     let savedProvider = defaults.string(forKey: "zcode.mac.directProvider")
-      .flatMap(DirectProviderKind.init(rawValue:)) ?? .anthropic
+      .flatMap(DirectProviderKind.init(rawValue:)) ?? .zaiCodingPlan
     self.directProvider = savedProvider
     self.directEndpoint = defaults.string(forKey: "zcode.mac.directEndpoint") ?? savedProvider.defaultEndpoint
     self.directModel = defaults.string(forKey: "zcode.mac.directModel") ?? savedProvider.defaultModel
     self.directAPIKey = KeychainSecretStore.load(account: "direct_api_key_\(savedProvider.rawValue)") ?? ""
 
+    self.zaiAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .zai)
+    self.bigmodelAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .bigmodel)
+
     reloadFromDisk()
+  }
+
+  public var hasActiveCredentials: Bool {
+    if !directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      return true
+    }
+    if let oauth = directProvider.oauthProvider,
+      ZCodeNativeAuthStore.loadOAuthAccessToken(provider: oauth) != nil
+    {
+      return true
+    }
+    if ZCodeNativeAuthStore.resolveEnvAPIKey(for: directProvider) != nil {
+      return true
+    }
+    return false
+  }
+
+  public var activeAuthSummary: String {
+    if !directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      return "Keychain API Key"
+    }
+    if let oauth = directProvider.oauthProvider,
+      ZCodeNativeAuthStore.loadOAuthAccessToken(provider: oauth) != nil
+    {
+      let account = oauth == .zai ? zaiAccount : bigmodelAccount
+      return "\(oauth.displayName) (\(account?.displayLabel ?? "Signed in"))"
+    }
+    if ZCodeNativeAuthStore.resolveEnvAPIKey(for: directProvider) != nil {
+      return "Environment API Key"
+    }
+    return "Not signed in"
+  }
+
+  public var composerEngineLabel: String {
+    if engineMode == .zcodeCLI {
+      return discoveredCLI?.label ?? "CLI Bridge (not found)"
+    }
+    return "\(directModel) · Pure Swift"
   }
 
   public var filteredTasks: [TaskRecord] {
@@ -152,10 +205,7 @@ public final class AppViewModel {
 
   public func selectWorkspace(_ path: String) {
     selectedWorkspacePath = path
-    tasks = taskStore.loadTasks(workspacePath: path)
-    if tasks.isEmpty {
-      tasks = taskStore.loadTasks(workspacePath: nil, limit: 40)
-    }
+    reloadTasksForWorkspace(path)
     discoveredCLI = ZCodeCLIBridge.discoverEndpoint(workspacePath: path)
     refreshWorkspaceSnapshot()
     refreshWorkspaceFiles()
@@ -164,6 +214,18 @@ public final class AppViewModel {
 
     if showTerminal {
       restartTerminal()
+    }
+  }
+
+  private func reloadTasksForWorkspace(_ path: String) {
+    let nativeTasks = nativeSessionStore.loadSessions(workspacePath: path, limit: 30)
+    var indexedTasks = taskStore.loadTasks(workspacePath: path, limit: 40)
+    if nativeTasks.isEmpty && indexedTasks.isEmpty {
+      indexedTasks = taskStore.loadTasks(workspacePath: nil, limit: 40)
+    }
+    tasks = (nativeTasks + indexedTasks).sorted { a, b in
+      if a.pinned != b.pinned { return a.pinned }
+      return a.updatedAt > b.updatedAt
     }
   }
 
@@ -183,6 +245,117 @@ public final class AppViewModel {
         )
       }
       selectWorkspace(path)
+    }
+  }
+
+  // MARK: - Native OAuth Sign-In & Credential Import (Zero Node)
+
+  public func startOAuthLogin(provider: ZCodeOAuthProvider) {
+    cancelOAuthLogin()
+    activeOAuthLoginProvider = provider
+    authErrorMessage = nil
+    authStatusMessage = "Opening \(provider.displayName) sign-in in your browser…"
+
+    activeOAuthTask = Task {
+      do {
+        let flow = try await ZCodeOAuthClient.initFlow(provider: provider)
+        _ = NSWorkspace.shared.open(flow.authorizeURL)
+        authStatusMessage = "Waiting for browser authorization (\(provider.displayName))…"
+
+        let completion = try await ZCodeOAuthClient.pollUntilReady(provider: provider, flow: flow)
+        _ = ZCodeNativeAuthStore.saveOAuthSession(account: completion.account, accessToken: completion.accessToken)
+
+        switch provider {
+        case .zai:
+          zaiAccount = completion.account
+        case .bigmodel:
+          bigmodelAccount = completion.account
+        }
+
+        // Automatically activate the signed-in Coding Plan provider in Pure Swift mode.
+        engineMode = .nativeSwiftDirect
+        switchDirectProvider(provider.correspondingProvider)
+        authStatusMessage = "Signed in to \(provider.displayName) as \(completion.account.displayLabel)."
+        authErrorMessage = nil
+      } catch is CancellationError {
+        authStatusMessage = "Sign-in cancelled."
+      } catch {
+        authErrorMessage = error.localizedDescription
+        authStatusMessage = nil
+      }
+      activeOAuthLoginProvider = nil
+      activeOAuthTask = nil
+    }
+  }
+
+  public func cancelOAuthLogin() {
+    activeOAuthTask?.cancel()
+    activeOAuthTask = nil
+    activeOAuthLoginProvider = nil
+  }
+
+  public func signOutOAuth(provider: ZCodeOAuthProvider) {
+    ZCodeNativeAuthStore.deleteOAuthSession(provider: provider)
+    switch provider {
+    case .zai: zaiAccount = nil
+    case .bigmodel: bigmodelAccount = nil
+    }
+    Task { await patResolver.clear() }
+    authStatusMessage = "Signed out of \(provider.displayName)."
+    authErrorMessage = nil
+  }
+
+  public func importCredentialsFromSharedZCode() {
+    authErrorMessage = nil
+    authStatusMessage = "Decrypting ~/.zcode/v2/credentials.json (read-only)…"
+
+    Task.detached(priority: .userInitiated) {
+      do {
+        let imported = try ZCodeSharedCredentialImporter.importReadOnly()
+        await MainActor.run {
+          var notes: [String] = []
+          if let zaiToken = imported.zaiAccessToken, let acct = imported.zaiAccount {
+            _ = ZCodeNativeAuthStore.saveOAuthSession(account: acct, accessToken: zaiToken)
+            self.zaiAccount = acct
+            notes.append("Z.AI OAuth (\(acct.displayLabel))")
+          }
+          if let bmToken = imported.bigmodelAccessToken, let acct = imported.bigmodelAccount {
+            _ = ZCodeNativeAuthStore.saveOAuthSession(account: acct, accessToken: bmToken)
+            self.bigmodelAccount = acct
+            notes.append("BigModel OAuth (\(acct.displayLabel))")
+          }
+          for (provider, key) in imported.apiKeysByProvider {
+            _ = KeychainSecretStore.save(secret: key, account: "direct_api_key_\(provider.rawValue)")
+            notes.append("\(provider.displayName) API key")
+          }
+
+          if let active = imported.activeProvider {
+            self.engineMode = .nativeSwiftDirect
+            self.switchDirectProvider(active.correspondingProvider)
+          } else if let firstKeyProvider = imported.apiKeysByProvider.keys.first {
+            self.engineMode = .nativeSwiftDirect
+            self.switchDirectProvider(firstKeyProvider)
+          } else {
+            self.directAPIKey = KeychainSecretStore.load(account: "direct_api_key_\(self.directProvider.rawValue)") ?? ""
+          }
+
+          if notes.isEmpty {
+            if imported.failedCount > 0 {
+              self.authErrorMessage = "Could not decrypt \(imported.failedCount) entries (Keychain access denied or missing key). Use Browser Sign-In or paste an API key instead."
+              self.authStatusMessage = nil
+            } else {
+              self.authStatusMessage = "No reusable OAuth tokens or API keys found in ~/.zcode/v2/credentials.json."
+            }
+          } else {
+            self.authStatusMessage = "Imported into ZCode Native Keychain: " + notes.joined(separator: ", ") + "."
+          }
+        }
+      } catch {
+        await MainActor.run {
+          self.authErrorMessage = "Import failed: \(error.localizedDescription)"
+          self.authStatusMessage = nil
+        }
+      }
     }
   }
 
@@ -294,6 +467,7 @@ public final class AppViewModel {
   public func startNewConversation() {
     cancelGeneration()
     selectedTaskID = nil
+    activeNativeSessionID = "native_\(UUID().uuidString)"
     messages = []
     contextUsage = ContextUsageState()
     statusBanner = nil
@@ -301,6 +475,7 @@ public final class AppViewModel {
   }
 
   public func selectTask(_ task: TaskRecord) {
+    cancelGeneration()
     selectedTaskID = task.id
     if task.workspacePath != selectedWorkspacePath && FileManager.default.fileExists(atPath: task.workspacePath) {
       selectedWorkspacePath = task.workspacePath
@@ -308,19 +483,35 @@ public final class AppViewModel {
       refreshWorkspaceFiles()
     }
     activeSection = .chat
-    messages = [
-      ChatMessage(
-        role: .system,
-        text: "Loaded ZCode task **\(task.title)** (`\(task.mode)` · `\(task.model ?? "default")`). Send a follow-up message or run `/outline`, `/snapshot`, `/compact`, `/benchmark`, or `!<shell cmd>`."
-      ),
-    ]
+
+    if task.source == .native {
+      activeNativeSessionID = task.id
+      let restored = nativeSessionStore.loadMessages(sessionID: task.id)
+      messages = restored.isEmpty
+        ? [ChatMessage(role: .system, text: "Loaded native session **\(task.title)**.")]
+        : restored
+    } else {
+      // Fork into a fresh native session ID if the user sends follow-ups, keeping CLI DB read-only.
+      activeNativeSessionID = "native_\(UUID().uuidString)"
+      let historical = taskStore.loadCLISessionMessages(sessionID: task.id)
+      if historical.isEmpty {
+        messages = [
+          ChatMessage(
+            role: .system,
+            text: "Loaded ZCode task **\(task.title)** (`\(task.mode)` · `\(task.model ?? "default")`). Send a follow-up message or run `/outline`, `/snapshot`, `/compact`, `/benchmark`, or `!<shell cmd>`."
+          ),
+        ]
+      } else {
+        messages = historical
+      }
+    }
   }
 
   public func runMicrocompactNow() {
     let result = Microcompactor.compact(
       messages: messages,
       mode: preferences.tokenOptimizationMode,
-      now: Date().addingTimeInterval(3600), // explicit manual compact trims all older turns
+      now: Date().addingTimeInterval(3600),
       keepRecentMessages: 2
     )
     messages = result.messages
@@ -334,6 +525,7 @@ public final class AppViewModel {
     activeStreamTask?.cancel()
     activeStreamTask = nil
     isGenerating = false
+    statusBanner = nil
     if let lastIdx = messages.indices.last, messages[lastIdx].isStreaming {
       messages[lastIdx].isStreaming = false
     }
@@ -407,15 +599,14 @@ public final class AppViewModel {
     let tokenMode = preferences.tokenOptimizationMode
     let toolSearch = preferences.toolSearchMode
     let currentEngine = engineMode
+    let currentInteractionMode = interactionMode
     let cliEndpoint = discoveredCLI ?? ZCodeCLIBridge.discoverEndpoint(workspacePath: workspace)
-    let snapshot = workspaceSnapshot
-    let historySnapshot = messages.dropLast()
-    let directConfig = DirectLLMConfig(
-      provider: directProvider,
-      endpointURL: directEndpoint,
-      model: directModel,
-      apiKey: directAPIKey
-    )
+    let snapshot = workspaceSnapshot ?? WorkspaceSnapshotter.capture(workspacePath: workspace)
+    let historySnapshot = Array(messages.dropLast())
+    let provider = directProvider
+    let endpointURL = directEndpoint
+    let model = directModel
+    let manualAPIKey = directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
     activeStreamTask = Task {
       do {
@@ -439,40 +630,60 @@ public final class AppViewModel {
               break
             }
           }
-        } else if !directConfig.apiKey.isEmpty {
-          let systemPrompt = NativePromptBuilder.buildSystemPrompt(
-            workspaceSnapshot: snapshot,
-            tokenMode: tokenMode
-          )
-          let stream = DirectLLMClient.streamCompletion(
-            config: directConfig,
-            systemPrompt: systemPrompt,
-            messages: Array(historySnapshot)
-          )
-          for try await event in stream {
-            switch event {
-            case .textDelta(let delta):
-              appendAssistantText(id: assistantID, delta: delta)
-            case .usage(let input, let output, let cacheRead, let cacheWrite):
-              contextUsage.inputTokens += input
-              contextUsage.outputTokens += output
-              contextUsage.cacheReadTokens += cacheRead
-              contextUsage.cacheWriteTokens += cacheWrite
-            case .completed:
-              break
-            }
-          }
         } else {
-          appendAssistantText(
-            id: assistantID,
-            delta: """
-            No local `zcode` CLI or Direct API key is currently configured.
-
-            - **Use existing ZCode CLI**: Build or install `zcode` (or open the ZCode repo workspace) — detected automatically under **Settings → Engine & API**.
-            - **Use Pure Swift Direct API**: Add an Anthropic or OpenAI/Z.AI API key in **Settings (⌘,) → Engine & API** (stored in macOS Keychain).
-            - **Try built-in zero-latency native tools right now**: `/snapshot`, `/outline <file>`, `/benchmark`, `/compact`, or `!<shell command>` (e.g. `!git status`).
-            """
+          // Pure Swift Agent Engine (Zero Node)
+          let (resolvedKey, usedOAuth) = try await resolveRuntimeKey(
+            provider: provider,
+            manualAPIKey: manualAPIKey,
+            forceRefreshPAT: false
           )
+
+          guard let apiKey = resolvedKey, !apiKey.isEmpty else {
+            appendAssistantText(
+              id: assistantID,
+              delta: """
+              **Pure Swift Agent is ready (zero Node required)** — sign in or add an API key to start:
+
+              1. Open **Settings (`⌘,`) → Account & Engine**.
+              2. Click **Sign In with Z.AI** or **BigModel**, click **Import from `~/.zcode`** (if you already signed in to ZCode), or paste an Anthropic / OpenAI / Z.AI API key (stored in macOS Keychain).
+              3. Or try zero-latency local commands right now: `/snapshot`, `/outline <file>`, `/benchmark`, `/compact`, or `!<shell command>`.
+              """
+            )
+            finishStreaming(id: assistantID, persist: false)
+            return
+          }
+
+          do {
+            try await executePureSwiftAgent(
+              assistantID: assistantID,
+              config: DirectLLMConfig(provider: provider, endpointURL: endpointURL, model: model, apiKey: apiKey),
+              workspace: workspace,
+              snapshot: snapshot,
+              history: historySnapshot,
+              tokenMode: tokenMode,
+              interactionMode: currentInteractionMode
+            )
+          } catch DirectLLMError.httpStatus(let code, _) where usedOAuth && (code == 401 || code == 403) {
+            // Refresh expired Coding Plan PAT once transparently and retry
+            statusBanner = "Refreshing Coding Plan access token…"
+            let (refreshedKey, _) = try await resolveRuntimeKey(
+              provider: provider,
+              manualAPIKey: "",
+              forceRefreshPAT: true
+            )
+            guard let refreshedKey, !refreshedKey.isEmpty else {
+              throw CodingPlanPATError.httpError(code)
+            }
+            try await executePureSwiftAgent(
+              assistantID: assistantID,
+              config: DirectLLMConfig(provider: provider, endpointURL: endpointURL, model: model, apiKey: refreshedKey),
+              workspace: workspace,
+              snapshot: snapshot,
+              history: historySnapshot,
+              tokenMode: tokenMode,
+              interactionMode: currentInteractionMode
+            )
+          }
         }
       } catch is CancellationError {
         appendAssistantText(id: assistantID, delta: "\n\n_(cancelled)_")
@@ -480,7 +691,70 @@ public final class AppViewModel {
         appendAssistantText(id: assistantID, delta: "\n\n**Error:** \(error.localizedDescription)")
       }
 
-      finishStreaming(id: assistantID)
+      finishStreaming(id: assistantID, persist: true)
+    }
+  }
+
+  private func resolveRuntimeKey(
+    provider: DirectProviderKind,
+    manualAPIKey: String,
+    forceRefreshPAT: Bool
+  ) async throws -> (key: String?, usedOAuth: Bool) {
+    if !manualAPIKey.isEmpty {
+      return (manualAPIKey, false)
+    }
+    if let oauth = provider.oauthProvider,
+      let loginToken = ZCodeNativeAuthStore.loadOAuthAccessToken(provider: oauth)
+    {
+      statusBanner = "Authenticating with \(oauth.displayName)…"
+      let pat = try await patResolver.resolvePAT(
+        provider: oauth,
+        loginToken: loginToken,
+        forceRefresh: forceRefreshPAT
+      )
+      return (pat, true)
+    }
+    if let envKey = ZCodeNativeAuthStore.resolveEnvAPIKey(for: provider) {
+      return (envKey, false)
+    }
+    return (nil, false)
+  }
+
+  private func executePureSwiftAgent(
+    assistantID: String,
+    config: DirectLLMConfig,
+    workspace: String,
+    snapshot: WorkspaceSnapshot,
+    history: [ChatMessage],
+    tokenMode: TokenOptimizationMode,
+    interactionMode: AgentInteractionMode
+  ) async throws {
+    let stream = NativeAgentEngine.runAgentLoop(
+      config: config,
+      workspacePath: workspace,
+      workspaceSnapshot: snapshot,
+      history: history,
+      tokenMode: tokenMode,
+      interactionMode: interactionMode
+    )
+    for try await event in stream {
+      switch event {
+      case .status(let status):
+        statusBanner = status
+      case .textDelta(let delta):
+        appendAssistantText(id: assistantID, delta: delta)
+      case .reasoningDelta(let delta):
+        appendAssistantReasoning(id: assistantID, delta: delta)
+      case .toolResult(let tool):
+        appendAssistantTool(id: assistantID, tool: tool)
+      case .usage(let input, let output, let cacheRead, let cacheWrite):
+        contextUsage.inputTokens += input
+        contextUsage.outputTokens += output
+        contextUsage.cacheReadTokens += cacheRead
+        contextUsage.cacheWriteTokens += cacheWrite
+      case .finished:
+        break
+      }
     }
   }
 
@@ -511,6 +785,7 @@ public final class AppViewModel {
         messages[idx].isStreaming = false
       }
       isGenerating = false
+      persistActiveNativeSession()
     }
   }
 
@@ -536,6 +811,7 @@ public final class AppViewModel {
           toolCalls: [tool]
         )
       )
+      persistActiveNativeSession()
     } catch {
       messages.append(ChatMessage(role: .assistant, text: "Could not outline `\(relativePath)`: \(error.localizedDescription)"))
     }
@@ -546,6 +822,11 @@ public final class AppViewModel {
     messages[idx].text += delta
   }
 
+  private func appendAssistantReasoning(id: String, delta: String) {
+    guard let idx = messages.firstIndex(where: { $0.id == id }) else { return }
+    messages[idx].reasoning = (messages[idx].reasoning ?? "") + delta
+  }
+
   private func appendAssistantTool(id: String, tool: ToolCallRecord) {
     guard let idx = messages.firstIndex(where: { $0.id == id }) else { return }
     messages[idx].toolCalls.append(tool)
@@ -553,13 +834,40 @@ public final class AppViewModel {
     contextUsage.totalCompactedToolBytes += tool.compactedBytes
   }
 
-  private func finishStreaming(id: String) {
+  private func finishStreaming(id: String, persist: Bool) {
     if let idx = messages.firstIndex(where: { $0.id == id }) {
       messages[idx].isStreaming = false
     }
     isGenerating = false
     statusBanner = nil
     activeStreamTask = nil
+    if persist {
+      persistActiveNativeSession()
+    }
+  }
+
+  private func persistActiveNativeSession() {
+    guard !selectedWorkspacePath.isEmpty,
+      let firstUser = messages.first(where: { $0.role == .user })
+    else { return }
+    let title = String(firstUser.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+    let snapshotMessages = messages
+    let sessionID = activeNativeSessionID
+    let workspace = selectedWorkspacePath
+    let mode = interactionMode.rawValue
+    let model = directModel
+    let provider = directProvider.rawValue
+    try? nativeSessionStore.saveSession(
+      id: sessionID,
+      workspacePath: workspace,
+      title: title.isEmpty ? "Untitled Session" : title,
+      mode: mode,
+      model: model,
+      provider: provider,
+      messages: snapshotMessages
+    )
+    selectedTaskID = sessionID
+    reloadTasksForWorkspace(workspace)
   }
 
   // MARK: - Native PTY Terminal

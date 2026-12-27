@@ -2,93 +2,152 @@
 
 ## 1. Purpose & Design Goals
 
-`apps/zcode-mac` delivers a zero-Electron, zero-Chromium, native Apple Silicon macOS application written in Swift 6, SwiftUI, and AppKit. It eliminates the ~750 MB Electron/Chromium/hoisted-`node_modules` footprint while remaining 100% data-compatible with existing ZCode workspaces (`~/.zcode/`).
+`apps/zcode-mac` delivers a **zero-Electron, zero-Chromium, zero-Node** native Apple Silicon macOS application written in Swift 6, SwiftUI, and AppKit. It eliminates both the ~930 MB Electron/Chromium footprint and any runtime dependency on an external `node` or `mise` installation while remaining compatible with existing ZCode workspaces (`~/.zcode/`).
 
 ### Hard Efficiency Budgets
 
-| Metric                              | Target                                                                                     |
-| ----------------------------------- | ------------------------------------------------------------------------------------------ |
-| External Swift package dependencies | `0` (Apple system frameworks only: SwiftUI, AppKit, Foundation, Security, SQLite3, Darwin) |
-| Unpacked `ZCode.app` bundle         | `< 15 MB`                                                                                  |
-| Compressed `.dmg` installer         | `< 10 MB`                                                                                  |
-| Cold launch to interactive UI       | `< 200 ms`                                                                                 |
-| Idle memory footprint               | `< 80 MB`                                                                                  |
+| Metric                              | Target                                                                                                 |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| External Swift package dependencies | `0` (Apple system frameworks only: SwiftUI, AppKit, Foundation, Security, CryptoKit, SQLite3, Darwin)  |
+| External runtime dependencies       | `0` (no Node.js, no Electron, no Chromium required for default Pure Swift Agent mode)                  |
+| Unpacked `ZCode Native.app` bundle  | `< 15 MB`                                                                                              |
+| Compressed `.dmg` installer         | `< 10 MB`                                                                                              |
+| Cold launch to interactive UI       | `< 200 ms`                                                                                             |
+| Idle memory footprint               | `< 80 MB`                                                                                              |
 
 ---
 
 ## 2. State Ownership & Data Compatibility
 
-| State / Data                                                                                         | Owner                                                | Persistence Path                                            | Access Mode                                                                       |
-| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| App preferences (`tokenOptimizationMode`, `toolSearchMode`, `recentProjects`, `lastActiveWorkspace`) | `ZCodeSettingsStore`                                 | `~/.zcode/v2/setting.json`                                  | Atomic read/write, preserving all unknown keys written by ZCode Electron/CLI      |
-| Workspace projects & task list                                                                       | ZCode Electron / CLI (read by `ZCodeTaskIndexStore`) | `~/.zcode/v2/tasks-index.sqlite`                            | Read-only SQLite3 (`SQLITE_OPEN_READONLY`) via system `/usr/lib/libsqlite3.dylib` |
-| Rollout telemetry trajectories                                                                       | ZCode CLI / `ZCodeCore`                              | `~/.zcode/cli/rollout/model-io-*.jsonl`                     | Read-only streaming analyzer (`TokenBenchmarkAnalyzer`)                           |
-| Direct LLM API keys                                                                                  | macOS Keychain (`KeychainSecretStore`)               | `Security.framework` (`service: com.dparksports.zcode.mac`) | Native Keychain read/write; never logged or stored in plaintext JSON              |
-| Native macOS UI preferences (direct provider base URL, model, engine mode)                           | `UserDefaults` (`com.dparksports.zcode.mac`)         | macOS standard defaults                                     | Local UI config                                                                   |
+| State / Data                                                                                         | Owner                                                   | Persistence Path                                                | Access Mode                                                                                |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| App preferences (`tokenOptimizationMode`, `toolSearchMode`, `recentProjects`, `lastActiveWorkspace`) | `ZCodeSettingsStore`                                    | `~/.zcode/v2/setting.json`                                      | Atomic read/write, preserving all unknown keys written by ZCode Electron/CLI               |
+| Workspace projects & task index                                                                      | ZCode Electron / CLI (read by `ZCodeTaskIndexStore`)    | `~/.zcode/v2/tasks-index.sqlite`                                | Read-only SQLite3 (`SQLITE_OPEN_READONLY`) via system `/usr/lib/libsqlite3.dylib`          |
+| Historical CLI/Electron conversation messages                                                        | ZCode CLI (read by `ZCodeTaskIndexStore`)               | `~/.zcode/cli/db/db.sqlite`                                     | Read-only SQLite3 (`SQLITE_OPEN_READONLY`) — never mutates CLI's 76-trigger schema         |
+| Native Swift conversations & tool history                                                            | `NativeSessionStore`                                    | `~/.zcode/native/sessions.sqlite`                               | Read/write SQLite3 (WAL mode) owned exclusively by `ZCode Native`                          |
+| Rollout telemetry trajectories                                                                       | ZCode CLI / `ZCodeCore`                                 | `~/.zcode/cli/rollout/model-io-*.jsonl`                         | Read-only streaming analyzer (`TokenBenchmarkAnalyzer`)                                    |
+| Native OAuth tokens & provider API keys                                                              | `ZCodeAuthStore` (`KeychainSecretStore`)                | macOS Keychain (`service: com.dparksports.zcode.mac`)           | Native Keychain read/write; never logged or stored in plaintext JSON                       |
+| Existing ZCode Electron/CLI encrypted credentials (optional import)                                  | ZCode Electron/CLI (read by `ZCodeCredentialCipher`)    | `~/.zcode/v2/credentials.json` + Keychain / `credential-secret` | Read-only `CryptoKit` AES-256-GCM decryption (`enc:v2:os:`, `enc:v2:env:`, `enc:v1:`)      |
+| Native macOS UI preferences (provider preset, base URL, model, engine mode)                          | `UserDefaults` (`com.dparksports.zcode.mac`)            | macOS standard defaults                                         | Local UI config; default `engineMode` is `nativeSwiftDirect` (Pure Swift Agent)            |
 
 ---
 
-## 3. Architecture & Modules (`apps/zcode-mac`)
+## 3. Pure Swift Execution & Auth Architecture
+
+### 3.1 Execution Flow (Single Owner: `AppViewModel` → `NativeAgentEngine`)
+
+```text
+User Prompt (SwiftUI Composer)
+  │
+  ├─ Built-in instant commands (!cmd, /outline, /snapshot, /compact, /benchmark)
+  │
+  └─ Default: Pure Swift Agent Engine (zero Node)
+       ├─ Resolve auth (Keychain API key / OAuth Coding Plan PAT / env fallback)
+       ├─ Build prompt prefix (WorkspaceSnapshotter ≤1 KB + AGENTS.md + Token Saver rules)
+       ├─ Microcompactor (5-min ephemeral cache-TTL stale tool trimming in Saver mode)
+       └─ Multi-turn Agent Loop (DirectLLMClient ↔ ParallelToolScheduler ↔ NativeWorkspaceTools)
+            ├─ Stream SSE text deltas, reasoning deltas, tool_use / tool_calls, and token usage
+            ├─ Partition tool batch into waves (disjoint-path parallel in Saver mode)
+            ├─ Execute native Swift tools: Read, Outline, Glob, Grep, Edit, Write, Bash
+            │    ├─ Interaction mode guard (.ask = read-only, .plan = read-only + safe Bash, .build = full)
+            │    └─ Bash safety guard + OutputCompactor (±2-line error hydration)
+            └─ Feed compacted tool results back until end_turn / cancellation / max-turn guard
+```
+
+### 3.2 Providers & Native Authentication (`ZCodeAuth.swift`)
+
+Supported built-in presets in `DirectProviderKind`:
+
+| Preset              | Protocol                    | Default Endpoint                                          | Default Model | Auth Sources                                                                 |
+| ------------------- | --------------------------- | --------------------------------------------------------- | ------------- | ---------------------------------------------------------------------------- |
+| `zaiCodingPlan`     | Anthropic Messages API      | `https://api.z.ai/api/anthropic/v1/messages`              | `GLM-5.4`     | Native Browser OAuth (`zai`) → Coding Plan PAT, Keychain API key, `ZAI_API_KEY` |
+| `bigmodelCodingPlan`| Anthropic Messages API      | `https://open.bigmodel.cn/api/anthropic/v1/messages`      | `GLM-5.4`     | Native Browser OAuth (`bigmodel`) → Coding Plan PAT, Keychain API key, `BIGMODEL_API_KEY` |
+| `anthropic`         | Anthropic Messages API      | `https://api.anthropic.com/v1/messages`                   | `claude-sonnet-4-20250514` | Keychain API key, `ANTHROPIC_API_KEY`                           |
+| `openAICompatible`  | OpenAI Chat Completions API | `https://api.openai.com/v1/chat/completions`              | `gpt-4.1`     | Keychain API key, `OPENAI_API_KEY`                                           |
+
+- **Browser OAuth Flow (`ZCodeOAuthClient`):**
+  1. `POST https://zcode.z.ai/api/v1/oauth/cli/init` with random 32-byte hex `pollToken` (`Authorization: Bearer <pollToken>`, body `{"provider":"zai"|"bigmodel"}`).
+  2. Open `authorize_url` in user's default browser (`NSWorkspace.shared.open`).
+  3. Poll `GET https://zcode.z.ai/api/v1/oauth/cli/poll/{flow_id}` until `status == "ready"`, `failed`, timeout, or cancellation.
+  4. For `zai`, exchange the OAuth token via `POST https://api.z.ai/api/auth/z/login` for the Coding Plan business token.
+  5. Save account metadata and token in `ZCode Native`'s own macOS Keychain service (`com.dparksports.zcode.mac`).
+- **Coding Plan PAT Resolution (`CodingPlanPATResolver`):**
+  - Resolves organization/project/API key ID via `GET {origin}/api/biz/customer/getCustomerInfo` and `GET/POST {origin}/api/biz/v1/organization/{org}/projects/{proj}/api_keys` (`usageScene: 1`), then mints short-lived PATs via `POST .../api_keys/{id}/access_tokens` with in-memory expiry caching (refreshing 120s before expiry).
+- **One-Click Read-Only Import from `~/.zcode/v2/credentials.json` (`ZCodeCredentialCipher`):**
+  - Pure Swift `CryptoKit` (`AES.GCM`, `SHA256`) implementation matching `packages/shared/src/credential-security/systemCredentialCipher.ts`:
+    - `enc:v2:os:<24-hex-fp>:<iv>.<tag>.<ct>` (32-byte base64url key from macOS Keychain service `"ZCode Credential Encryption"`, account `SHA256(resolvedPath)`).
+    - `enc:v2:env:<24-hex-fp>:<iv>.<tag>.<ct>` (`SHA256(secret)` from `ZCODE_CREDENTIAL_SECRET`, `ZCODE_CREDENTIAL_SECRET_FILE`, or `0600` `~/.zcode/v2/credential-secret`).
+    - `enc:v1:<iv>.<tag>.<ct>` (legacy fallback key `SHA256("zcode-credential-fallback:<platform>:<homedir>:<username>")`).
+  - Strictly read-only on `~/.zcode/v2/credentials.json` so `ZCode Native` never corrupts or fights locks with Electron/CLI; imported credentials are copied into `ZCode Native`'s own Keychain service.
+
+### 3.3 Optional Hardened CLI Bridge (`ZCodeCLIBridge.swift`)
+
+`ZCodeCLIBridge` remains available as an opt-in backend in **Settings → Engine & API** (not the default). When selected, Node discovery prefers **direct binaries** (`~/.local/share/mise/installs/node/latest/bin/node`, highest semver under `~/.local/share/mise/installs/node/*/bin/node`, `nvm`, `fnm`, `/opt/homebrew/bin/node`, `/usr/local/bin/node`) and Electron's embedded runtime (`/Applications/ZCode.app/Contents/MacOS/ZCode` with `ELECTRON_RUN_AS_NODE=1`) before ever falling back to `~/.local/share/mise/shims/node`, preventing `mise ERROR No version is set for shim: node` across arbitrary workspaces.
+
+---
+
+## 4. Architecture & Modules (`apps/zcode-mac`)
 
 ```text
 apps/zcode-mac/
 ├── Package.swift
 ├── Sources/
-│   ├── ZCodeCore/                  # Pure Swift 6 library (portable across macOS & CLI)
-│   │   ├── Models.swift            # Shared Value types (Sendable, Codable)
-│   │   ├── OutputCompactor.swift   # ANSI/spinner strip, pass folding, ±2-line error hydration
-│   │   ├── StructuralOutliner.swift# Multi-language symbol outline extractor
+│   ├── ZCodeCore/                     # Pure Swift 6 library (0 external packages)
+│   │   ├── Models.swift               # Shared Sendable/Codable value types, provider presets, agent events
+│   │   ├── ZCodeAuth.swift            # CryptoKit AES-256-GCM cipher, Browser OAuth, Coding Plan PAT resolver
+│   │   ├── OutputCompactor.swift      # ANSI/spinner strip, pass folding, ±2-line error hydration
+│   │   ├── StructuralOutliner.swift   # Multi-language symbol outline extractor
 │   │   ├── WorkspaceSnapshotter.swift # ≤1 KB 2-level layout & scripts snapshot
-│   │   ├── ParallelToolScheduler.swift # Structured-concurrency disjoint-path scheduler
-│   │   ├── Microcompactor.swift    # 5-min ephemeral cache-TTL stale result trimmer
+│   │   ├── ParallelToolScheduler.swift# Structured-concurrency disjoint-path scheduler
+│   │   ├── Microcompactor.swift       # 5-min ephemeral cache-TTL stale result trimmer
 │   │   ├── TokenBenchmarkAnalyzer.swift # Offline model-io-*.jsonl telemetry analyzer
-│   │   ├── ZCodeStorage.swift      # ~/.zcode/v2/setting.json + read-only SQLite3 tasks + Keychain
-│   │   ├── PtyTerminalSession.swift# Native Darwin forkpty interactive shell
-│   │   ├── DirectLLMClient.swift   # URLSession SSE streaming client (Anthropic + OpenAI/Z.AI)
-│   │   ├── ZCodeCLIBridge.swift    # Subprocess bridge to local zcode CLI (--output-format stream-json)
-│   │   └── NativeAgentEngine.swift # Pure Swift tool-use agent loop with Token Saver pipeline
-│   ├── ZCodeCLI/                   # Standalone native CLI (`zcode-swift`)
-│   │   └── main.swift              # Subcommands: outline, compact, snapshot, benchmark
-│   └── ZCodeMac/                   # Apple HIG SwiftUI + AppKit native macOS app
-│       ├── ZCodeMacApp.swift       # App entry, WindowGroup, Settings scene, MenuBar commands
-│       ├── AppViewModel.swift      # @MainActor @Observable workspace & conversation coordinator
-│       ├── SidebarView.swift       # Translucent macOS sidebar (workspaces, tasks, modes)
-│       ├── ConversationView.swift  # Native chat timeline, tool cards, composer, context popover
-│       ├── TokenTelemetryView.swift# Live rollout model-io-*.jsonl analytics dashboard
-│       ├── OutlineExplorerView.swift# Interactive workspace structural outliner
+│   │   ├── ZCodeStorage.swift         # setting.json, RO tasks/history SQLite, NativeSessionStore, Keychain
+│   │   ├── PtyTerminalSession.swift   # Native Darwin forkpty interactive shell
+│   │   ├── NativeWorkspaceTools.swift # Read, Outline, Glob, Grep, Edit, Write, Bash + safety classifier
+│   │   ├── DirectLLMClient.swift      # URLSession SSE streaming + tool_use/tool_calls + retries
+│   │   ├── NativeAgentEngine.swift    # Pure Swift multi-turn tool-calling agent loop + Token Saver pipeline
+│   │   └── ZCodeCLIBridge.swift       # Optional hardened CLI bridge (direct Node / ELECTRON_RUN_AS_NODE)
+│   ├── ZCodeCLI/                      # Standalone native CLI (`zcode-swift`)
+│   │   └── main.swift                 # Subcommands: outline, compact, snapshot, benchmark, ask
+│   └── ZCodeMac/                      # Apple HIG SwiftUI + AppKit native macOS app
+│       ├── ZCodeMacApp.swift          # App entry, WindowGroup, Settings scene, MenuBar commands
+│       ├── AppViewModel.swift         # @MainActor @Observable workspace, auth & conversation coordinator
+│       ├── SidebarView.swift          # Translucent macOS sidebar (workspaces, native + CLI tasks)
+│       ├── ConversationView.swift     # Native chat timeline, reasoning & tool cards, composer, context popover
+│       ├── TokenTelemetryView.swift   # Live rollout model-io-*.jsonl analytics dashboard
+│       ├── OutlineExplorerView.swift  # Interactive workspace structural outliner
 │       ├── InspectorAndTerminalView.swift # Collapsible workspace inspector & native PTY drawer
-│       └── SettingsView.swift      # Native macOS Settings window (Token Saver, Engine, Storage)
+│       └── SettingsView.swift         # Native macOS Settings window (Token Saver, Account/Engine, Storage)
 ├── Tests/
 │   └── ZCodeCoreTests/
-│       └── ZCodeCoreTests.swift    # Swift Testing / XCTest unit & integration verification
+│       └── ZCodeCoreTests.swift       # Swift Testing unit & integration verification
 └── scripts/
-    └── build-dmg.sh                # Builds release binary, .icns, ad-hoc signed .app, and .dmg
+    └── build-dmg.sh                   # Builds release binary, .icns, signed .app, and .dmg (< 10 MB gate)
 ```
 
 ---
 
-## 4. Apple Human Interface Guidelines Alignment
+## 5. Apple Human Interface Guidelines Alignment
 
 - **Layout**: Standard 3-column `NavigationSplitView` with collapsible sidebar (`⌘B`), collapsible inspector (`⌘I`), and toggleable bottom PTY terminal drawer (`⌘T`).
-- **Chrome & Materials**: Native macOS unified toolbar (`.windowToolbarStyle(.unified)`), translucent sidebar vibrancy, SF Symbols, system semantic colors (`Color.primary`, `Color.secondary`, `.background`, `.controlBackgroundColor`), and automatic Light/Dark/accent-color adaptation.
+- **Chrome & Materials**: Native macOS unified toolbar (`.windowToolbarStyle(.unified)`), translucent sidebar vibrancy, SF Symbols, system semantic colors, and automatic Light/Dark/accent-color adaptation.
 - **Typography**: System SF Pro hierarchy with `.monospacedDigit()` (`tabular-nums`) on all token counts, byte sizes, cache percentages, and line numbers; SF Mono for code, diffs, outlines, and terminal output.
-- **Controls**: macOS segmented `Picker` for `Standard` | `Token Saver` inside `Settings` (`⌘,`) with progressive-disclosure capability summary, plus a quiet composer `Context Usage` popover showing active `Token Saver` state and a non-intrusive `>150K` `/compact` cue.
+- **Controls**: macOS segmented `Picker` for `Standard` | `Token Saver`, native Sign In with Z.AI / BigModel OAuth buttons + one-click `~/.zcode` credential import in `Settings` (`⌘,`), and a quiet composer `Context Usage` popover with a non-intrusive `>150K` `/compact` cue.
 - **Keyboard First**: `⌘N` new task, `⌘O` open workspace folder, `⌘,` Settings, `⌘B` sidebar, `⌘I` inspector, `⌘T` terminal, `⌘↩` send prompt, `Esc` cancel stream.
 
 ---
 
-## 5. Verification & Packaging Contract
+## 6. Verification & Packaging Contract
 
-1. `swift test --package-path apps/zcode-mac` verifies:
-   - `OutputCompactor` ANSI stripping, passing-line folding, and `±2`-line in-workspace error hydration.
-   - `StructuralOutliner` symbol extraction across Swift, TypeScript, Python, Go, Rust, Markdown, and JSON.
-   - `WorkspaceSnapshotter` `≤1 KB` byte cap and user-home rejection.
-   - `ParallelToolScheduler` concurrent execution for disjoint paths & read-only tools, strict serialization for colliding paths.
-   - `Microcompactor` 5-minute TTL alignment (preserves warm cache under 5 min, trims expired results past 5 min).
-   - `TokenBenchmarkAnalyzer` parsing of `model-io-*.jsonl` records, batching ratios, per-tool bytes, and cache hit rate.
-   - `ZCodeSettingsStore` round-trip preservation of unknown keys in `setting.json`.
-   - `ZCodeTaskIndexStore` read-only SQLite3 query compatibility with ZCode's `tasks-index.sqlite` schema.
+1. `swift test --package-path apps/zcode-mac --disable-xctest --enable-swift-testing` verifies:
+   - `OutputCompactor`, `StructuralOutliner`, `WorkspaceSnapshotter`, `ParallelToolScheduler`, `Microcompactor`, `TokenBenchmarkAnalyzer`, `ZCodeSettingsStore`, `ZCodeTaskIndexStore`.
+   - `ZCodeCredentialCipher` AES-256-GCM decryption & round-trip for `enc:v2:os:`, `enc:v2:env:`, and legacy `enc:v1:` envelopes, fingerprint mismatch rejection, and invalid ciphertext error handling.
+   - `NativeWorkspaceTools` (`Read`, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, workspace boundary enforcement, read-only Bash safety classification, and `.ask`/`.plan`/`.build` mode gating).
+   - `DirectLLMClient` Anthropic and OpenAI SSE stream parsing (text deltas, reasoning deltas, incremental `tool_use`/`tool_calls` JSON assembly, usage counters).
+   - `NativeAgentEngine` multi-turn tool-calling execution loop with `ParallelToolScheduler` disjoint-path batching and `TokenOptimizationMode.saver` compaction.
+   - `NativeSessionStore` CRUD persistence and read-only `ZCodeTaskIndexStore` CLI message history loading.
+   - `ZCodeCLIBridge` direct-Node preference over `mise` shims.
 2. `bash apps/zcode-mac/scripts/build-dmg.sh` produces:
-   - `apps/zcode-mac/dist/ZCode.app` (signed with `codesign --force --deep --sign -` and verified with `codesign --verify --deep --strict`).
+   - `apps/zcode-mac/dist/ZCode Native.app` (signed with `codesign --force --deep --sign -` and verified with `codesign --verify --deep --strict`, `< 15 MB`).
    - `apps/zcode-mac/dist/ZCode-Native-<version>-mac-arm64.dmg` (`< 10 MB`).
-3. Root repository gates (`pnpm architecture:check -- --changed`, `pnpm verify:pre-push`) continue to pass with zero violations.
+3. Root repository gates (`pnpm architecture:check --changed`, `pnpm typecheck`, `pnpm lint`) pass without regressions.
