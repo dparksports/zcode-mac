@@ -142,6 +142,11 @@ struct SidebarView: View {
               }
               Divider()
               Button {
+                viewModel.startNewUnassignedTask()
+              } label: {
+                Label("New Task (No Project)", systemImage: "text.bubble")
+              }
+              Button {
                 viewModel.startNewConversation()
               } label: {
                 Label("New Task in \(viewModel.activeWorkspaceName)", systemImage: "square.and.pencil")
@@ -154,6 +159,71 @@ struct SidebarView: View {
             .menuStyle(.borderlessButton)
             .fixedSize()
             .help("Add Project or New Task")
+          }
+        }
+
+        // Bottom Collapsible "Tasks" Category (unassigned / ~/.zcode/workspace/default, matching ZCode 4.2.0)
+        Section {
+          if viewModel.isTasksSectionExpanded {
+            let unassigned = viewModel.unassignedTasks
+            if unassigned.isEmpty {
+              Button {
+                viewModel.startNewUnassignedTask()
+              } label: {
+                HStack(spacing: 6) {
+                  Image(systemName: "plus.circle")
+                    .font(.system(size: 10.5))
+                  Text(viewModel.sidebarFilter.isEmpty ? "New task" : "No matching tasks")
+                    .font(.system(size: 11.5))
+                }
+                .foregroundStyle(.tertiary)
+                .padding(.leading, 8)
+              }
+              .buttonStyle(.plain)
+            } else {
+              ForEach(unassigned.prefix(30)) { task in
+                sidebarTaskRow(
+                  task,
+                  leadingPadding: 8,
+                  newTaskAction: { viewModel.startNewUnassignedTask() },
+                  newTaskLabel: "New Task"
+                )
+              }
+            }
+          }
+        } header: {
+          HStack(spacing: 6) {
+            Button {
+              viewModel.toggleTasksSectionExpanded()
+            } label: {
+              HStack(spacing: 5) {
+                Image(systemName: viewModel.isTasksSectionExpanded ? "chevron.down" : "chevron.right")
+                  .font(.system(size: 9.5, weight: .semibold))
+                  .foregroundStyle(.tertiary)
+                  .frame(width: 10)
+                Text("Tasks")
+                  .font(.system(size: 11.5, weight: .semibold))
+                  .foregroundStyle(.secondary)
+                if !viewModel.unassignedTasks.isEmpty {
+                  Text("\(viewModel.unassignedTasks.count)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+                }
+              }
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            Button {
+              viewModel.startNewUnassignedTask()
+            } label: {
+              Image(systemName: "square.and.pencil")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("New Task (unassigned)")
           }
         }
       }
@@ -441,55 +511,69 @@ struct SidebarView: View {
         .buttonStyle(.plain)
       } else {
         ForEach(projectTasks.prefix(15)) { task in
-          Button {
-            viewModel.selectTask(task)
-          } label: {
-            HStack(spacing: 7) {
-              Image(systemName: task.pinned ? "pin.fill" : (task.source == .native ? "sparkles" : "text.bubble"))
-                .font(.system(size: 10.5))
-                .foregroundStyle(task.pinned ? Color.orange : (task.source == .native ? Color.accentColor : .secondary))
-              VStack(alignment: .leading, spacing: 1.5) {
-                Text(task.title)
-                  .font(.system(size: 12, weight: viewModel.selectedTaskID == task.id ? .semibold : .regular))
-                  .lineLimit(1)
-                HStack(spacing: 5) {
-                  Text(task.mode)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
-                  Text("·")
-                    .foregroundStyle(.tertiary)
-                  Text(task.updatedAt, style: .relative)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-                    .monospacedDigit()
-                }
-              }
-              Spacer(minLength: 0)
-            }
-            .padding(.leading, 20)
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .listRowBackground(
-            viewModel.selectedTaskID == task.id
-              ? RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.14))
-              : nil
+          sidebarTaskRow(
+            task,
+            leadingPadding: 20,
+            newTaskAction: { viewModel.startNewTask(inWorkspace: project.rootPath) },
+            newTaskLabel: "New Task in \(project.name)"
           )
-          .contextMenu {
-            if task.source == .native {
-              Button(role: .destructive) {
-                viewModel.deleteNativeTask(task)
-              } label: {
-                Label("Delete Task", systemImage: "trash")
-              }
-            }
-            Button {
-              viewModel.startNewTask(inWorkspace: project.rootPath)
-            } label: {
-              Label("New Task in \(project.name)", systemImage: "square.and.pencil")
-            }
+        }
+      }
+    }
+  }
+
+  private func sidebarTaskRow(
+    _ task: TaskRecord,
+    leadingPadding: CGFloat,
+    newTaskAction: @escaping () -> Void,
+    newTaskLabel: String
+  ) -> some View {
+    Button {
+      viewModel.selectTask(task)
+    } label: {
+      HStack(spacing: 7) {
+        Image(systemName: task.pinned ? "pin.fill" : (task.source == .native ? "sparkles" : "text.bubble"))
+          .font(.system(size: 10.5))
+          .foregroundStyle(task.pinned ? Color.orange : (task.source == .native ? Color.accentColor : .secondary))
+        VStack(alignment: .leading, spacing: 1.5) {
+          Text(task.title)
+            .font(.system(size: 12, weight: viewModel.selectedTaskID == task.id ? .semibold : .regular))
+            .lineLimit(1)
+          HStack(spacing: 5) {
+            Text(task.mode)
+              .font(.system(size: 10, weight: .medium))
+              .foregroundStyle(.secondary)
+            Text("·")
+              .foregroundStyle(.tertiary)
+            Text(task.updatedAt, style: .relative)
+              .font(.system(size: 10))
+              .foregroundStyle(.tertiary)
+              .monospacedDigit()
           }
         }
+        Spacer(minLength: 0)
+      }
+      .padding(.leading, leadingPadding)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .listRowBackground(
+      viewModel.selectedTaskID == task.id
+        ? RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.14))
+        : nil
+    )
+    .contextMenu {
+      if task.source == .native {
+        Button(role: .destructive) {
+          viewModel.deleteNativeTask(task)
+        } label: {
+          Label("Delete Task", systemImage: "trash")
+        }
+      }
+      Button {
+        newTaskAction()
+      } label: {
+        Label(newTaskLabel, systemImage: "square.and.pencil")
       }
     }
   }
