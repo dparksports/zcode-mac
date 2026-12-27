@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-label="ZCode Native Swift 6 Resource Efficiency Infographic">
+  <defs>
+    <style>
+      .title { font: 700 28px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif; fill: #1D1D1F; letter-spacing: -0.4px; }
+      .subtitle { font: 400 15px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; fill: #6E6E73; }
+      .section-hdr { font: 600 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #6E6E73; letter-spacing: 0.8px; text-transform: uppercase; }
+      .card-title { font: 600 15px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #1D1D1F; }
+      .card-sub { font: 400 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #424245; }
+      .big-num { font: 700 32px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif; font-variant-numeric: tabular-nums; }
+      .bar-label { font: 600 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #1D1D1F; }
+      .bar-val { font: 600 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; font-variant-numeric: tabular-nums; }
+      .pill { font: 600 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #1B7F37; }
+    </style>
+    <filter id="cardShadow" x="-2%" y="-4%" width="104%" height="110%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000000" flood-opacity="0.05" />
+    </filter>
+  </defs>
+
+  <rect width="1200" height="620" rx="20" fill="#F5F5F7" />
+
+  <!-- Header -->
+  <text x="48" y="56" class="title">ZCode Native (Swift 6): Resource &amp; Speed Efficiency</text>
+  <text x="48" y="82" class="subtitle">Zero-Electron, zero-Chromium macOS app built purely on Apple system frameworks</text>
+  <rect x="942" y="36" width="210" height="32" rx="16" fill="#E8F5E9" stroke="#B7E1C1" />
+  <text x="1047" y="57" text-anchor="middle" class="pill">0 EXTERNAL DEPENDENCIES</text>
+
+  <!-- Top 4 KPI Cards -->
+  <rect x="48" y="108" width="264" height="122" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <text x="68" y="136" class="section-hdr">Unpacked .app Size</text>
+  <text x="68" y="178" class="big-num" fill="#1B7F37">2.23 MB</text>
+  <text x="68" y="206" class="card-sub">Down from 751 MB (-99.7%)</text>
+
+  <rect x="328" y="108" width="264" height="122" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <text x="348" y="136" class="section-hdr">Compressed .dmg</text>
+  <text x="348" y="178" class="big-num" fill="#007AFF">1.66 MB</text>
+  <text x="348" y="206" class="card-sub">Down from 231.6 MiB (-99.3%)</text>
+
+  <rect x="608" y="108" width="264" height="122" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <text x="628" y="136" class="section-hdr">Release Build Time</text>
+  <text x="628" y="178" class="big-num" fill="#5856D6">5.24 s</text>
+  <text x="628" y="206" class="card-sub">Down from 3m 09s (~36x faster)</text>
+
+  <rect x="888" y="108" width="264" height="122" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <text x="908" y="136" class="section-hdr">Swift Unit Tests</text>
+  <text x="908" y="178" class="big-num" fill="#FF9500">9 / 9</text>
+  <text x="908" y="206" class="card-sub">Completed in 0.011 seconds</text>
+
+  <!-- Footprint Comparison Card -->
+  <rect x="48" y="252" width="1104" height="176" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <text x="72" y="284" class="section-hdr">Measured macOS Bundle Footprint (Electron vs. ZCode Native)</text>
+
+  <!-- Bar 1: Electron -->
+  <text x="72" y="324" class="bar-label">Electron Build (ZCode Preview.app)</text>
+  <text x="1128" y="324" text-anchor="end" class="bar-val" fill="#6E6E73">751 MB unpacked · 231.6 MiB DMG</text>
+  <rect x="72" y="336" width="1056" height="22" rx="6" fill="#E5E5EA" />
+  <rect x="72" y="336" width="522" height="22" rx="6" fill="#8E8E93" />
+  <rect x="596" y="336" width="336" height="22" rx="0" fill="#AEAEB2" />
+  <rect x="934" y="336" width="194" height="22" rx="6" fill="#C7C7CC" />
+  <text x="330" y="351" text-anchor="middle" font-size="11" font-weight="600" fill="#FFFFFF">app.asar (371 MB)</text>
+  <text x="764" y="351" text-anchor="middle" font-size="11" font-weight="600" fill="#FFFFFF">Electron + 4 Helpers (240 MB)</text>
+  <text x="1031" y="351" text-anchor="middle" font-size="11" font-weight="600" fill="#1D1D1F">Plugins + Licenses (140 MB)</text>
+
+  <!-- Bar 2: Native Swift -->
+  <text x="72" y="390" class="bar-label">Native Swift 6 Build (ZCode Native.app)</text>
+  <text x="1128" y="390" text-anchor="end" class="bar-val" fill="#1B7F37">2.23 MB unpacked · 1.66 MB DMG (-99.7%)</text>
+  <rect x="72" y="400" width="1056" height="14" rx="7" fill="#E8F5E9" />
+  <rect x="72" y="400" width="14" height="14" rx="7" fill="#34C759" />
+
+  <!-- Bottom 3 Cards: System Replacements -->
+  <rect x="48" y="450" width="352" height="136" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <text x="68" y="482" class="card-title">Native UI &amp; Terminal</text>
+  <text x="68" y="506" class="card-sub">• SwiftUI + AppKit NavigationSplitView</text>
+  <text x="68" y="526" class="card-sub">• Darwin forkpty /bin/zsh (no node-pty)</text>
+  <text x="68" y="546" class="card-sub">• Zero Chromium renderer processes</text>
+  <text x="68" y="566" class="card-sub">• Single ad-hoc signed universal binary</text>
+
+  <rect x="424" y="450" width="352" height="136" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <text x="444" y="482" class="card-title">Zero-Migration ~/.zcode/ State</text>
+  <text x="444" y="506" class="card-sub">• System libsqlite3 (tasks-index.sqlite)</text>
+  <text x="444" y="526" class="card-sub">• Shared ~/.zcode/v2/setting.json</text>
+  <text x="444" y="546" class="card-sub">• Security.framework macOS Keychain</text>
+  <text x="444" y="566" class="card-sub">• Live rollout JSONL telemetry reader</text>
+
+  <rect x="800" y="450" width="352" height="136" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#cardShadow)" />
+  <text x="820" y="482" class="card-title">Dual Execution Engine</text>
+  <text x="820" y="506" class="card-sub">• Local zcode CLI stream-json bridge</text>
+  <text x="820" y="526" class="card-sub">• Direct URLSession SSE (Anthropic/OpenAI)</text>
+  <text x="820" y="546" class="card-sub">• Standalone zcode-swift CLI binary</text>
+  <text x="820" y="566" class="card-sub">• Instant /snapshot, /outline, /benchmark</text>
+</svg>
