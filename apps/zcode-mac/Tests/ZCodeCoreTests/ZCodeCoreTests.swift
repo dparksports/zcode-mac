@@ -1236,4 +1236,185 @@ struct ZCodeCoreTests {
     #expect(apify.downloadURL == "https://cdn-zcode.z.ai/apify.zip")
     #expect(apify.sha256 == "def456")
   }
+
+  @Test("SubagentProfile parses YAML frontmatter and enforces read-only classification")
+  func subagentProfileParsing() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-subagent-profile-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let fileURL = tmp.appendingPathComponent("fast-reader.md")
+    let markdown = """
+      ---
+      name: Fast Reader
+      description: Quickly inspects source files.
+      model: GLM-5.3-Flash
+      tools: Read, Grep, Glob
+      ---
+      Focus strictly on read-only inspection and cite exact line numbers.
+      """
+    try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
+
+    let profile = try #require(NativeCapabilitiesStore.parseSubagentProfile(url: fileURL))
+    #expect(profile.name == "Fast Reader")
+    #expect(profile.description == "Quickly inspects source files.")
+    #expect(profile.model == "GLM-5.3-Flash")
+    #expect(profile.allowedTools == ["Read", "Grep", "Glob"])
+    #expect(profile.isReadOnly == true)
+    #expect(profile.systemPrompt.contains("read-only inspection"))
+  }
+
+  @Test("NativeSessionStore persists subagents, reconciles stale running rows, and cascades deletes")
+  func nativeSessionStoreSubagents() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-subagent-db-\(UUID().uuidString).sqlite")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let store = NativeSessionStore(databaseURL: tmp)
+    try store.saveSession(
+      id: "parent-1",
+      workspacePath: "/tmp/ws",
+      title: "Parent task",
+      mode: "autonomous",
+      model: "GLM-5.4",
+      provider: "zaiCodingPlan",
+      messages: [ChatMessage(role: .user, text: "Run subagents")]
+    )
+
+    let run = SubagentRunRecord(
+      id: "sub-1",
+      parentSessionID: "parent-1",
+      workspacePath: "/tmp/ws",
+      subagentType: "Explore",
+      title: "Find entry points",
+      prompt: "Locate main entry points",
+      model: "GLM-5.3-Flash",
+      status: .running,
+      isReadOnly: true
+    )
+    try store.saveSubagent(run, messages: [ChatMessage(role: .user, text: "Locate main entry points")])
+
+    let loadedBefore = store.loadSubagents(parentSessionID: "parent-1")
+    #expect(loadedBefore.count == 1)
+    #expect(loadedBefore[0].status == .running)
+    #expect(store.loadSubagentMessages(id: "sub-1").count == 1)
+
+    let reconciled = store.reconcileStaleRunningSubagents()
+    #expect(reconciled == 1)
+
+    let loadedAfter = store.loadSubagents(parentSessionID: "parent-1")
+    #expect(loadedAfter[0].status == .interrupted)
+    #expect(loadedAfter[0].status.canResume == true)
+
+    store.deleteSession(sessionID: "parent-1")
+    #expect(store.loadSubagents(parentSessionID: "parent-1").isEmpty)
+  }
+
+  @Test("NativeAgentEngine runs multiple read-only Agent subagents concurrently with strict status transitions")
+  func concurrentSubagentsExecution() async throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-subagent-run-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let dbURL = tmp.appendingPathComponent("sessions.sqlite")
+    let store = NativeSessionStore(databaseURL: dbURL)
+
+    let parentCallCounter = ActorCounter()
+    let childSawAgentTool = ActorFlag()
+    let childModels = ActorStringList()
+
+    let stream = NativeAgentEngine.runAgentLoop(
+      config: DirectLLMConfig(provider: .zaiCodingPlan, model: "GLM-5.4", apiKey: "test-key"),
+      workspacePath: tmp.path,
+      workspaceSnapshot: nil,
+      history: [ChatMessage(role: .user, text: "Explore two areas in parallel")],
+      tokenMode: .saver,
+      interactionMode: .autonomous,
+      maxTurns: 4,
+      parentSessionID: "parent-concurrent",
+      allowSubagentSpawn: true,
+      maxConcurrentSubagents: 2,
+      sessionStore: store,
+      streamTurn: { cfg, sysPrompt, _, tools in
+        AsyncThrowingStream { continuation in
+          Task {
+            if sysPrompt.contains("# roleInstructions") {
+              // Child subagent turn
+              await childModels.append(cfg.model)
+              if tools.contains(where: { $0.name == "Agent" }) {
+                await childSawAgentTool.setTrue()
+              }
+              continuation.yield(.textDelta("Child done on \(cfg.model)"))
+              continuation.yield(.completed(stopReason: "end_turn"))
+              continuation.finish()
+            } else {
+              let turn = await parentCallCounter.next()
+              if turn == 1 {
+                continuation.yield(.toolCall(ToolCallRequest(
+                  id: "a1",
+                  name: "Agent",
+                  argumentsJSON: #"{"prompt":"Search A","description":"Area A","subagent_type":"Explore","model":"GLM-5.3-Flash"}"#
+                )))
+                continuation.yield(.toolCall(ToolCallRequest(
+                  id: "a2",
+                  name: "Agent",
+                  argumentsJSON: #"{"prompt":"Search B","description":"Area B","subagent_type":"Code Search"}"#
+                )))
+                continuation.yield(.completed(stopReason: "tool_use"))
+              } else {
+                continuation.yield(.textDelta("All subagents completed."))
+                continuation.yield(.completed(stopReason: "end_turn"))
+              }
+              continuation.finish()
+            }
+          }
+        }
+      }
+    )
+
+    var statusTransitions: [String: [SubagentStatus]] = [:]
+    var finishedText = ""
+    for try await event in stream {
+      switch event {
+      case .textDelta(let delta):
+        finishedText += delta
+      case .subagentUpdated(let record):
+        statusTransitions[record.title, default: []].append(record.status)
+      default:
+        break
+      }
+    }
+
+    #expect(finishedText.contains("All subagents completed."))
+    #expect(await childSawAgentTool.value == false)
+    let seenModels = Set(await childModels.values)
+    #expect(seenModels.contains("GLM-5.3-Flash")) // explicit override
+    #expect(seenModels.contains("GLM-5.4"))       // inherited parent model
+
+    #expect(statusTransitions["Area A"]?.first == .queued)
+    #expect(statusTransitions["Area A"]?.contains(.running) == true)
+    #expect(statusTransitions["Area A"]?.last == .completed)
+    #expect(statusTransitions["Area B"]?.last == .completed)
+
+    let persisted = store.loadSubagents(parentSessionID: "parent-concurrent")
+    #expect(persisted.count == 2)
+    #expect(persisted.allSatisfy { $0.status == .completed })
+  }
+}
+
+private actor ActorCounter {
+  private var count = 0
+  func next() -> Int {
+    count += 1
+    return count
+  }
+}
+
+private actor ActorFlag {
+  private(set) var value = false
+  func setTrue() { value = true }
+}
+
+private actor ActorStringList {
+  private(set) var values: [String] = []
+  func append(_ v: String) { values.append(v) }
 }

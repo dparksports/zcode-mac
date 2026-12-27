@@ -512,14 +512,190 @@ public struct NativeSessionStore: Sendable {
     else { return }
     defer { sqlite3_close(db) }
 
-    var stmt: OpaquePointer?
-    guard sqlite3_prepare_v2(db, "DELETE FROM native_sessions WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK,
-      let stmt
-    else { return }
-    defer { sqlite3_finalize(stmt) }
     let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    sqlite3_bind_text(stmt, 1, sessionID, -1, transient)
+    for sql in [
+      "DELETE FROM native_subagents WHERE parent_session_id = ?;",
+      "DELETE FROM native_sessions WHERE id = ?;",
+    ] {
+      var stmt: OpaquePointer?
+      guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { continue }
+      defer { sqlite3_finalize(stmt) }
+      sqlite3_bind_text(stmt, 1, sessionID, -1, transient)
+      _ = sqlite3_step(stmt)
+    }
+  }
+
+  // MARK: - Native Subagents Persistence
+
+  public func saveSubagent(_ record: SubagentRunRecord, messages: [ChatMessage] = []) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+    let db = try openWritableDB()
+    defer { sqlite3_close(db) }
+
+    let encoder = JSONEncoder()
+    let toolCallsJSON = String(data: (try? encoder.encode(record.toolCalls)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+    let persistedMessages = messages.map { msg -> ChatMessage in
+      var copy = msg
+      copy.isStreaming = false
+      return copy
+    }
+    let messagesJSON = String(data: (try? encoder.encode(persistedMessages)) ?? Data("[]".utf8), encoding: .utf8) ?? "[]"
+
+    let sql = """
+      INSERT INTO native_subagents (
+        id, parent_session_id, workspace_path, subagent_type, title, prompt,
+        model, status, summary, error_message, is_read_only, started_at, ended_at,
+        tool_calls_json, messages_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        status = excluded.status,
+        summary = excluded.summary,
+        error_message = excluded.error_message,
+        ended_at = excluded.ended_at,
+        tool_calls_json = excluded.tool_calls_json,
+        messages_json = CASE
+          WHEN excluded.messages_json = '[]' THEN native_subagents.messages_json
+          ELSE excluded.messages_json
+        END;
+      """
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+      throw NSError(domain: "NativeSessionStore", code: 5, userInfo: [NSLocalizedDescriptionKey: "Failed to prepare subagent save."])
+    }
+    defer { sqlite3_finalize(stmt) }
+
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    sqlite3_bind_text(stmt, 1, record.id, -1, transient)
+    sqlite3_bind_text(stmt, 2, record.parentSessionID, -1, transient)
+    sqlite3_bind_text(stmt, 3, record.workspacePath, -1, transient)
+    sqlite3_bind_text(stmt, 4, record.subagentType, -1, transient)
+    sqlite3_bind_text(stmt, 5, record.title, -1, transient)
+    sqlite3_bind_text(stmt, 6, record.prompt, -1, transient)
+    sqlite3_bind_text(stmt, 7, record.model, -1, transient)
+    sqlite3_bind_text(stmt, 8, record.status.rawValue, -1, transient)
+    if let summary = record.summary { sqlite3_bind_text(stmt, 9, summary, -1, transient) } else { sqlite3_bind_null(stmt, 9) }
+    if let err = record.errorMessage { sqlite3_bind_text(stmt, 10, err, -1, transient) } else { sqlite3_bind_null(stmt, 10) }
+    sqlite3_bind_int(stmt, 11, record.isReadOnly ? 1 : 0)
+    sqlite3_bind_double(stmt, 12, record.startedAt.timeIntervalSince1970)
+    if let ended = record.endedAt { sqlite3_bind_double(stmt, 13, ended.timeIntervalSince1970) } else { sqlite3_bind_null(stmt, 13) }
+    sqlite3_bind_text(stmt, 14, toolCallsJSON, -1, transient)
+    sqlite3_bind_text(stmt, 15, messagesJSON, -1, transient)
+
+    guard sqlite3_step(stmt) == SQLITE_DONE else {
+      throw NSError(domain: "NativeSessionStore", code: 6, userInfo: [NSLocalizedDescriptionKey: "Failed to execute subagent save."])
+    }
+  }
+
+  public func loadSubagents(parentSessionID: String) -> [SubagentRunRecord] {
+    guard FileManager.default.fileExists(atPath: databaseURL.path),
+      let db = try? openWritableDB()
+    else { return [] }
+    defer { sqlite3_close(db) }
+
+    let sql = """
+      SELECT id, parent_session_id, workspace_path, subagent_type, title, prompt,
+             model, status, summary, error_message, is_read_only, started_at, ended_at,
+             tool_calls_json
+      FROM native_subagents
+      WHERE parent_session_id = ?
+      ORDER BY started_at ASC;
+      """
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+    defer { sqlite3_finalize(stmt) }
+
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    sqlite3_bind_text(stmt, 1, parentSessionID, -1, transient)
+
+    let decoder = JSONDecoder()
+    var results: [SubagentRunRecord] = []
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      guard let id = Self.columnText(stmt, 0),
+        let parentID = Self.columnText(stmt, 1),
+        let workspace = Self.columnText(stmt, 2),
+        let subagentType = Self.columnText(stmt, 3),
+        let title = Self.columnText(stmt, 4),
+        let prompt = Self.columnText(stmt, 5)
+      else { continue }
+      let model = Self.columnText(stmt, 6) ?? ""
+      let statusRaw = Self.columnText(stmt, 7) ?? SubagentStatus.interrupted.rawValue
+      let status = SubagentStatus(rawValue: statusRaw) ?? .interrupted
+      let summary = Self.columnText(stmt, 8)
+      let errorMessage = Self.columnText(stmt, 9)
+      let isReadOnly = sqlite3_column_int(stmt, 10) != 0
+      let startedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 11))
+      let endedAt: Date? = sqlite3_column_type(stmt, 12) == SQLITE_NULL
+        ? nil
+        : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 12))
+      let toolCallsJSON = Self.columnText(stmt, 13) ?? "[]"
+      let toolCalls = (try? decoder.decode([ToolCallRecord].self, from: Data(toolCallsJSON.utf8))) ?? []
+      results.append(
+        SubagentRunRecord(
+          id: id,
+          parentSessionID: parentID,
+          workspacePath: workspace,
+          subagentType: subagentType,
+          title: title,
+          prompt: prompt,
+          model: model,
+          status: status,
+          summary: summary,
+          errorMessage: errorMessage,
+          isReadOnly: isReadOnly,
+          startedAt: startedAt,
+          endedAt: endedAt,
+          toolCalls: toolCalls
+        )
+      )
+    }
+    return results
+  }
+
+  public func loadSubagentMessages(id: String) -> [ChatMessage] {
+    guard FileManager.default.fileExists(atPath: databaseURL.path),
+      let db = try? openWritableDB()
+    else { return [] }
+    defer { sqlite3_close(db) }
+
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, "SELECT messages_json FROM native_subagents WHERE id = ? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK,
+      let stmt
+    else { return [] }
+    defer { sqlite3_finalize(stmt) }
+    sqlite3_bind_text(stmt, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+    guard sqlite3_step(stmt) == SQLITE_ROW,
+      let json = Self.columnText(stmt, 0),
+      let data = json.data(using: .utf8),
+      let decoded = try? JSONDecoder().decode([ChatMessage].self, from: data)
+    else { return [] }
+    return decoded
+  }
+
+  /// Reconciles any subagents left in `running` or `queued` state after an unexpected exit or stop
+  /// to `interrupted`, preserving their persisted history so users can resume them.
+  @discardableResult
+  public func reconcileStaleRunningSubagents() -> Int {
+    guard FileManager.default.fileExists(atPath: databaseURL.path),
+      let db = try? openWritableDB()
+    else { return 0 }
+    defer { sqlite3_close(db) }
+
+    let now = Date().timeIntervalSince1970
+    let sql = """
+      UPDATE native_subagents
+      SET status = 'interrupted',
+          ended_at = COALESCE(ended_at, ?),
+          error_message = COALESCE(error_message, 'Interrupted before completion.')
+      WHERE status IN ('running', 'queued');
+      """
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return 0 }
+    defer { sqlite3_finalize(stmt) }
+    sqlite3_bind_double(stmt, 1, now)
     _ = sqlite3_step(stmt)
+    return Int(sqlite3_changes(db))
   }
 
   // MARK: - Native Projects Persistence
@@ -696,6 +872,7 @@ public struct NativeSessionStore: Sendable {
     let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     for sql in [
+      "DELETE FROM native_subagents WHERE workspace_path = ?;",
       "DELETE FROM native_sessions WHERE workspace_path = ?;",
       "DELETE FROM native_projects WHERE root_path = ?;",
     ] {
@@ -715,6 +892,7 @@ public struct NativeSessionStore: Sendable {
       if let db { sqlite3_close(db) }
       throw NSError(domain: "NativeSessionStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to open native sessions database."])
     }
+    sqlite3_busy_timeout(db, 5_000)
     let schema = """
       PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS native_sessions (
@@ -739,6 +917,25 @@ public struct NativeSessionStore: Sendable {
         created_at REAL NOT NULL,
         updated_at REAL NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS native_subagents (
+        id TEXT PRIMARY KEY,
+        parent_session_id TEXT NOT NULL,
+        workspace_path TEXT NOT NULL,
+        subagent_type TEXT NOT NULL,
+        title TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        model TEXT,
+        status TEXT NOT NULL,
+        summary TEXT,
+        error_message TEXT,
+        is_read_only INTEGER NOT NULL DEFAULT 1,
+        started_at REAL NOT NULL,
+        ended_at REAL,
+        tool_calls_json TEXT NOT NULL DEFAULT '[]',
+        messages_json TEXT NOT NULL DEFAULT '[]'
+      );
+      CREATE INDEX IF NOT EXISTS idx_native_subagents_parent
+        ON native_subagents(parent_session_id, started_at ASC);
       """
     _ = sqlite3_exec(db, schema, nil, nil, nil)
     return db
