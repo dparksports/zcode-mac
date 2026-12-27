@@ -187,6 +187,8 @@ public final class AppViewModel {
   public var remoteControlStatus: RemoteControlConnectionStatus = .stopped
   public var remoteControlError: String?
   public var remoteControlToken: String = ""
+  public var remoteControlDeviceMid: String = ""
+  public var remoteControlDeviceSid: String?
   public var remoteControlPairingURL: String = ""
   private var localLANServer: LocalLANCompanionServer?
   private var cloudRelayClient: CloudRelayWebSocketClient?
@@ -291,6 +293,16 @@ public final class AppViewModel {
     self.remoteControlLocalPort = (savedPort > 1024 && savedPort < 65536)
       ? UInt16(savedPort)
       : RemoteControlDefaults.defaultLocalPort
+    if let existingMid = defaults.string(forKey: "zcode.mac.remoteControlDeviceMid"),
+      !existingMid.isEmpty
+    {
+      self.remoteControlDeviceMid = existingMid
+    } else {
+      let generatedMid = "mac_\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(24))"
+      self.remoteControlDeviceMid = generatedMid
+      defaults.set(generatedMid, forKey: "zcode.mac.remoteControlDeviceMid")
+    }
+    self.remoteControlDeviceSid = defaults.string(forKey: "zcode.mac.remoteControlDeviceSid")
     if let existingToken = KeychainSecretStore.load(account: RemoteControlDefaults.vaultTokenAccount),
       !existingToken.isEmpty
     {
@@ -1909,12 +1921,27 @@ public final class AppViewModel {
   }
 
   public func rotateRemoteControlToken() {
+    let wasRunning = remoteControlStatus == .connected || remoteControlStatus == .connecting || remoteControlStatus == .reconnecting
+    let oldSid = remoteControlDeviceSid
+    let relayURL = remoteControlRelayURL
+
     let newToken = RemoteControlToken.generateHexToken()
     remoteControlToken = newToken
     _ = KeychainSecretStore.save(secret: newToken, account: RemoteControlDefaults.vaultTokenAccount)
+
+    // For Cloud Relay V2, unregister old device_sid so the next start mints a fresh pairing identity.
+    remoteControlDeviceSid = nil
+    defaults.removeObject(forKey: "zcode.mac.remoteControlDeviceSid")
+    if let oldSid, !oldSid.isEmpty, let jwt = ZCodeNativeAuthStore.loadZCodeJWT() {
+      let origin = CloudRelayV2HTTPClient.deriveOrigin(from: relayURL)
+      Task {
+        await CloudRelayV2HTTPClient.deleteDevice(origin: origin, deviceSid: oldSid, jwt: jwt)
+      }
+    }
+
     refreshRemoteControlPairingURL()
     localLANServer?.updateConfiguration(token: newToken, readOnly: remoteControlReadOnly)
-    if remoteControlStatus == .connected || remoteControlStatus == .connecting || remoteControlStatus == .reconnecting {
+    if wasRunning {
       stopRemoteControl()
       startRemoteControl()
     }
@@ -1930,6 +1957,10 @@ public final class AppViewModel {
     remoteControlPairingURL = RemoteControlToken.buildPairingURL(
       mode: remoteControlMode,
       token: remoteControlToken,
+      deviceSid: remoteControlDeviceSid,
+      deviceMid: remoteControlDeviceMid,
+      deviceName: Host.current().localizedName ?? "Mac",
+      appVersion: RemoteControlDefaults.appVersion,
       localPort: remoteControlLocalPort
     )
   }
@@ -2001,10 +2032,25 @@ public final class AppViewModel {
       let client = CloudRelayWebSocketClient(
         snapshotProvider: snapshotProvider,
         onPromptReceived: onPrompt,
-        onStatusChange: onStatus
+        onStatusChange: onStatus,
+        onRegistered: { [weak self] sid in
+          Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.remoteControlDeviceSid = sid
+            self.defaults.set(sid, forKey: "zcode.mac.remoteControlDeviceSid")
+            self.refreshRemoteControlPairingURL()
+          }
+        }
       )
       cloudRelayClient = client
-      client.start(relayURL: remoteControlRelayURL, token: remoteControlToken)
+      client.start(
+        relayURL: remoteControlRelayURL,
+        deviceMid: remoteControlDeviceMid,
+        existingDeviceSid: remoteControlDeviceSid,
+        deviceName: Host.current().localizedName ?? "Mac",
+        appVersion: RemoteControlDefaults.appVersion,
+        jwtProvider: { ZCodeNativeAuthStore.loadZCodeJWT() }
+      )
 
     case .localLAN:
       let server = LocalLANCompanionServer(

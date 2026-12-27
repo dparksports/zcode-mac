@@ -1413,8 +1413,42 @@ struct ZCodeCoreTests {
     #expect(!RemoteControlToken.matches(token, expected: token + "x"))
     #expect(!RemoteControlToken.matches("", expected: token))
 
-    let cloudURL = RemoteControlToken.buildPairingURL(mode: .cloudRelay, token: token)
-    #expect(cloudURL.hasPrefix("https://zcode.z.ai/remote/v4?token="))
+    let cloudURL = RemoteControlToken.buildPairingURL(
+      mode: .cloudRelay,
+      token: token,
+      deviceSid: "sid_12345",
+      deviceMid: "mac_abcdef",
+      deviceName: "Dan's Mac",
+      appVersion: "2026.12.27.3"
+    )
+    #expect(cloudURL.hasPrefix("https://zcode.z.ai/remote/v4?"))
+    #expect(cloudURL.contains("sid=sid_12345"))
+    #expect(cloudURL.contains("mid=mac_abcdef"))
+    #expect(cloudURL.contains("app_version=2026.12.27.3"))
+    #expect(!cloudURL.contains("token="))
+    #expect(!cloudURL.contains("hash="))
+
+    #expect(CloudRelayV2HTTPClient.deriveOrigin(from: "wss://zcode.z.ai/api/v1/remote/ws2") == "https://zcode.z.ai")
+    let wsURL = CloudRelayV2Protocol.buildWebSocketURL(
+      baseURL: "wss://zcode.z.ai/api/v1/remote/ws2",
+      token: "oneTimeToken123456789A",
+      deviceMid: "mac_abcdef"
+    )
+    #expect(wsURL?.absoluteString.contains("token=oneTimeToken123456789A") == true)
+    #expect(wsURL?.absoluteString.contains("mid=mac_abcdef") == true)
+
+    let authInit = CloudRelayV2Protocol.buildAuthInitJSON(
+      deviceSid: "sid_12345",
+      deviceName: "Dan's Mac",
+      version: "2026.12.27.3",
+      timestamp: 1_700_000_000
+    )
+    #expect(authInit.contains("\"type\":\"auth_init\""))
+    #expect(authInit.contains("\"device_sid\":\"sid_12345\""))
+    #expect(authInit.contains("\"platform\":\"macos\""))
+
+    let pairQuery = CloudRelayV2Protocol.buildPairStatusQueryJSON(timestamp: 1_700_000_000)
+    #expect(pairQuery == "{\"type\":\"pair_status_query\",\"client_ts\":1700000000}")
 
     let lanURL = RemoteControlToken.buildPairingURL(
       mode: .localLAN,

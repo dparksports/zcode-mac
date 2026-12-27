@@ -39,10 +39,12 @@ public enum RemoteControlMode: String, Codable, Sendable, CaseIterable, Identifi
 }
 
 public enum RemoteControlDefaults {
+  public static let cloudRelayOrigin = "https://zcode.z.ai"
   public static let cloudRelayWebSocketURL = "wss://zcode.z.ai/api/v1/remote/ws2"
   public static let cloudRelayWebCallbackURL = "https://zcode.z.ai/remote/v4"
   public static let defaultLocalPort: UInt16 = 48721
   public static let vaultTokenAccount = "remote_control_token"
+  public static let appVersion = "2026.12.27.3"
 }
 
 public enum RemoteControlConnectionStatus: String, Codable, Sendable, Equatable {
@@ -103,17 +105,37 @@ public enum RemoteControlToken {
   public static func buildPairingURL(
     mode: RemoteControlMode,
     token: String,
+    deviceSid: String? = nil,
+    deviceMid: String? = nil,
+    deviceName: String? = nil,
+    appVersion: String = RemoteControlDefaults.appVersion,
     localHost: String? = nil,
     localPort: UInt16 = RemoteControlDefaults.defaultLocalPort,
     cloudCallbackURL: String = RemoteControlDefaults.cloudRelayWebCallbackURL
   ) -> String {
-    let encodedToken = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
     switch mode {
     case .cloudRelay:
       let base = cloudCallbackURL.trimmingCharacters(in: .whitespacesAndNewlines)
       let normalized = base.hasSuffix("/") ? String(base.dropLast()) : base
-      return "\(normalized)?token=\(encodedToken)"
+      guard var components = URLComponents(string: normalized) else { return normalized }
+      var items: [URLQueryItem] = []
+      if let sid = deviceSid?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+        items.append(URLQueryItem(name: "sid", value: sid))
+      }
+      if let mid = deviceMid?.trimmingCharacters(in: .whitespacesAndNewlines), !mid.isEmpty {
+        items.append(URLQueryItem(name: "mid", value: mid))
+      }
+      if let name = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+        items.append(URLQueryItem(name: "name", value: name))
+      }
+      let ver = appVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !ver.isEmpty {
+        items.append(URLQueryItem(name: "app_version", value: ver))
+      }
+      components.queryItems = items.isEmpty ? nil : items
+      return components.string ?? normalized
     case .localLAN:
+      let encodedToken = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
       let host = localHost ?? RemoteControlNetwork.primaryLANIPv4() ?? "127.0.0.1"
       return "http://\(host):\(localPort)/?token=\(encodedToken)"
     }
@@ -550,36 +572,255 @@ public final class LocalLANCompanionServer: @unchecked Sendable {
   }
 }
 
-// MARK: - Official ZCode Cloud Relay Client (Pure URLSessionWebSocketTask)
+// MARK: - Official ZCode Cloud Relay V2 HTTP API (`remote-relay-v2`)
+
+public enum CloudRelayV2Error: Error, LocalizedError, Equatable {
+  case missingJWT
+  case authRequired
+  case invalidURL
+  case invalidResponse(String)
+  case relayUnavailable(String)
+
+  public var errorDescription: String? {
+    switch self {
+    case .missingJWT:
+      return "Sign in with Z.AI (Settings → Account & Engine) to register with the official ZCode Cloud Relay."
+    case .authRequired:
+      return "Your Z.AI session expired (401). Please sign in again or import ~/.zcode credentials."
+    case .invalidURL:
+      return "Invalid Cloud Relay URL."
+    case .invalidResponse(let detail):
+      return "Invalid Cloud Relay response: \(detail)"
+    case .relayUnavailable(let detail):
+      return "Cloud Relay unavailable: \(detail)"
+    }
+  }
+}
+
+public enum CloudRelayV2HTTPClient {
+  public static let registerPath = "/api/v1/remote/device"
+  public static let tokenPath = "/api/v1/remote/token"
+  public static let deletePath = "/api/v1/remote/device/delete"
+
+  /// Derives the HTTP origin (scheme://host[:port]) from a `wss://` or `https://` relay URL.
+  public static func deriveOrigin(from relayURLString: String) -> String {
+    guard var components = URLComponents(string: relayURLString.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+      return RemoteControlDefaults.cloudRelayOrigin
+    }
+    if components.scheme == "wss" { components.scheme = "https" }
+    else if components.scheme == "ws" { components.scheme = "http" }
+    components.path = ""
+    components.query = nil
+    components.fragment = nil
+    return components.string ?? RemoteControlDefaults.cloudRelayOrigin
+  }
+
+  /// Registers this Mac's `device_mid` with the official relay using `Authorization: Bearer <zcodeJwt>`.
+  public static func registerDevice(
+    origin: String = RemoteControlDefaults.cloudRelayOrigin,
+    deviceMid: String,
+    jwt: String,
+    session: URLSession = .shared
+  ) async throws -> String {
+    let data = try await postJSON(
+      origin: origin,
+      path: registerPath,
+      body: ["device_mid": deviceMid],
+      jwt: jwt,
+      session: session
+    )
+    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let code = json["code"] as? Int
+    else {
+      throw CloudRelayV2Error.invalidResponse("malformed JSON envelope")
+    }
+    guard code == 0,
+      let payload = json["data"] as? [String: Any],
+      let sid = payload["device_sid"] as? String,
+      !sid.isEmpty
+    else {
+      let msg = (json["msg"] as? String) ?? "code \(code)"
+      throw CloudRelayV2Error.relayUnavailable(msg)
+    }
+    return sid
+  }
+
+  /// Mints a short-lived one-time WebSocket token (`role: "device"`) for `wss://.../api/v1/remote/ws2`.
+  public static func fetchDeviceToken(
+    origin: String = RemoteControlDefaults.cloudRelayOrigin,
+    jwt: String,
+    session: URLSession = .shared
+  ) async throws -> String {
+    let data = try await postJSON(
+      origin: origin,
+      path: tokenPath,
+      body: ["role": "device"],
+      jwt: jwt,
+      session: session
+    )
+    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let code = json["code"] as? Int
+    else {
+      throw CloudRelayV2Error.invalidResponse("malformed JSON envelope")
+    }
+    guard code == 0,
+      let payload = json["data"] as? [String: Any],
+      let token = payload["token"] as? String,
+      !token.isEmpty
+    else {
+      let msg = (json["msg"] as? String) ?? "code \(code)"
+      throw CloudRelayV2Error.relayUnavailable(msg)
+    }
+    return token
+  }
+
+  /// Unregisters a previously registered `device_sid` from the official relay.
+  public static func deleteDevice(
+    origin: String = RemoteControlDefaults.cloudRelayOrigin,
+    deviceSid: String,
+    jwt: String,
+    session: URLSession = .shared
+  ) async {
+    _ = try? await postJSON(
+      origin: origin,
+      path: deletePath,
+      body: ["device_sid": deviceSid],
+      jwt: jwt,
+      session: session
+    )
+  }
+
+  private static func postJSON(
+    origin: String,
+    path: String,
+    body: [String: Any],
+    jwt: String,
+    session: URLSession
+  ) async throws -> Data {
+    guard !jwt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw CloudRelayV2Error.missingJWT
+    }
+    let trimmedOrigin = origin.hasSuffix("/") ? String(origin.dropLast()) : origin
+    guard let url = URL(string: trimmedOrigin + path) else {
+      throw CloudRelayV2Error.invalidURL
+    }
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.timeoutInterval = 15
+    request.setValue("Bearer \(jwt)", forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+    let (data, response) = try await session.data(for: request)
+    if let http = response as? HTTPURLResponse {
+      if http.statusCode == 401 {
+        throw CloudRelayV2Error.authRequired
+      }
+      if !(200..<300).contains(http.statusCode) {
+        throw CloudRelayV2Error.relayUnavailable("HTTP \(http.statusCode)")
+      }
+    }
+    return data
+  }
+}
+
+/// Builds the official `remote-relay-v2` WebSocket URL (`wss://.../api/v1/remote/ws2?token=...&mid=...`).
+public enum CloudRelayV2Protocol {
+  public static func buildWebSocketURL(baseURL: String, token: String, deviceMid: String) -> URL? {
+    guard var components = URLComponents(string: baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+      components.scheme == "wss" || components.scheme == "ws"
+    else { return nil }
+    components.queryItems = [
+      URLQueryItem(name: "token", value: token),
+      URLQueryItem(name: "mid", value: deviceMid),
+    ]
+    return components.url
+  }
+
+  public static func buildAuthInitJSON(
+    deviceSid: String,
+    deviceName: String,
+    platform: String = "macos",
+    version: String = RemoteControlDefaults.appVersion,
+    timestamp: Int = Int(Date().timeIntervalSince1970)
+  ) -> String {
+    let payload: [String: Any] = [
+      "type": "auth_init",
+      "device_sid": deviceSid,
+      "meta": [
+        "name": deviceName,
+        "platform": platform,
+        "version": version,
+      ],
+      "client_ts": timestamp,
+    ]
+    let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+    return String(decoding: data, as: UTF8.self)
+  }
+
+  public static func buildPairStatusQueryJSON(
+    timestamp: Int = Int(Date().timeIntervalSince1970)
+  ) -> String {
+    "{\"type\":\"pair_status_query\",\"client_ts\":\(timestamp)}"
+  }
+
+  public static func buildDataEnvelopeJSON(
+    snapshotJSON: String,
+    timestamp: Int = Int(Date().timeIntervalSince1970)
+  ) -> String {
+    "{\"type\":\"data\",\"payload\":{\"type\":\"snapshot\",\"snapshot\":\(snapshotJSON)},\"client_ts\":\(timestamp)}"
+  }
+}
+
+// MARK: - Official ZCode Cloud Relay V2 Client (Pure URLSessionWebSocketTask)
 
 public final class CloudRelayWebSocketClient: @unchecked Sendable {
   private let session = URLSession(configuration: .ephemeral)
   private var socket: URLSessionWebSocketTask?
+  private var connectTask: Task<Void, Never>?
   private var pingTask: Task<Void, Never>?
   private var receiveTask: Task<Void, Never>?
   private var reconnectTask: Task<Void, Never>?
   private var activeURLString: String = RemoteControlDefaults.cloudRelayWebSocketURL
-  private var token: String = ""
+  private var deviceMid: String = ""
+  private var deviceSid: String?
+  private var deviceName: String = "Mac"
+  private var appVersion: String = RemoteControlDefaults.appVersion
+  private var jwtProvider: @Sendable () -> String? = { nil }
   private var shouldStayConnected = false
   private var retryAttempt = 0
   private var snapshotProvider: @Sendable () -> RemoteControlSnapshot
   private var onPromptReceived: @Sendable (String) -> Void
   private var onStatusChange: @Sendable (RemoteControlConnectionStatus, String?) -> Void
+  private var onRegistered: @Sendable (String) -> Void
 
   public init(
     snapshotProvider: @escaping @Sendable () -> RemoteControlSnapshot,
     onPromptReceived: @escaping @Sendable (String) -> Void,
-    onStatusChange: @escaping @Sendable (RemoteControlConnectionStatus, String?) -> Void
+    onStatusChange: @escaping @Sendable (RemoteControlConnectionStatus, String?) -> Void,
+    onRegistered: @escaping @Sendable (String) -> Void = { _ in }
   ) {
     self.snapshotProvider = snapshotProvider
     self.onPromptReceived = onPromptReceived
     self.onStatusChange = onStatusChange
+    self.onRegistered = onRegistered
   }
 
-  public func start(relayURL: String, token: String) {
+  public func start(
+    relayURL: String,
+    deviceMid: String,
+    existingDeviceSid: String?,
+    deviceName: String,
+    appVersion: String = RemoteControlDefaults.appVersion,
+    jwtProvider: @escaping @Sendable () -> String?
+  ) {
     stop()
     self.activeURLString = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
-    self.token = token
+    self.deviceMid = deviceMid
+    self.deviceSid = existingDeviceSid
+    self.deviceName = deviceName
+    self.appVersion = appVersion
+    self.jwtProvider = jwtProvider
     self.shouldStayConnected = true
     self.retryAttempt = 0
     connect()
@@ -587,6 +828,8 @@ public final class CloudRelayWebSocketClient: @unchecked Sendable {
 
   public func stop() {
     shouldStayConnected = false
+    connectTask?.cancel()
+    connectTask = nil
     reconnectTask?.cancel()
     reconnectTask = nil
     pingTask?.cancel()
@@ -605,40 +848,73 @@ public final class CloudRelayWebSocketClient: @unchecked Sendable {
     guard let data = try? encoder.encode(snapshotProvider()),
       let json = String(data: data, encoding: .utf8)
     else { return }
-    let envelope = "{\"type\":\"snapshot\",\"payload\":\(json)}"
+    let envelope = CloudRelayV2Protocol.buildDataEnvelopeJSON(snapshotJSON: json)
     socket.send(.string(envelope)) { _ in }
   }
 
   private func connect() {
     guard shouldStayConnected else { return }
-    guard let url = URL(string: activeURLString),
-      url.scheme == "wss" || url.scheme == "ws"
-    else {
-      onStatusChange(.error, "Invalid relay WebSocket URL.")
-      return
-    }
-
     onStatusChange(retryAttempt == 0 ? .connecting : .reconnecting, nil)
-    var request = URLRequest(url: url)
-    if !token.isEmpty {
-      request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    }
-    let task = session.webSocketTask(with: request)
-    socket = task
-    task.resume()
 
-    // Perform an initial ping handshake before declaring connected.
-    task.sendPing { [weak self] error in
+    connectTask?.cancel()
+    connectTask = Task { [weak self] in
       guard let self else { return }
-      if let error {
-        self.scheduleReconnect(errorMessage: error.localizedDescription)
+      guard let jwt = self.jwtProvider()?.trimmingCharacters(in: .whitespacesAndNewlines), !jwt.isEmpty else {
+        self.onStatusChange(.error, CloudRelayV2Error.missingJWT.localizedDescription)
         return
       }
-      self.retryAttempt = 0
-      self.onStatusChange(.connected, nil)
-      self.sendSnapshot()
-      self.startHeartbeat()
-      self.startReceiving()
+      let origin = CloudRelayV2HTTPClient.deriveOrigin(from: self.activeURLString)
+      do {
+        // 1. Register device_mid to obtain authoritative device_sid if not yet registered.
+        let sid: String
+        if let existing = self.deviceSid, !existing.isEmpty {
+          sid = existing
+        } else {
+          sid = try await CloudRelayV2HTTPClient.registerDevice(
+            origin: origin,
+            deviceMid: self.deviceMid,
+            jwt: jwt
+          )
+          self.deviceSid = sid
+          self.onRegistered(sid)
+        }
+        guard !Task.isCancelled, self.shouldStayConnected else { return }
+
+        // 2. Mint one-time WebSocket pairing token (`role: "device"`).
+        let wsToken = try await CloudRelayV2HTTPClient.fetchDeviceToken(
+          origin: origin,
+          jwt: jwt
+        )
+        guard !Task.isCancelled, self.shouldStayConnected else { return }
+
+        // 3. Connect to wss://.../api/v1/remote/ws2?token=<wsToken>&mid=<deviceMid>
+        guard let wsURL = CloudRelayV2Protocol.buildWebSocketURL(
+          baseURL: self.activeURLString,
+          token: wsToken,
+          deviceMid: self.deviceMid
+        ) else {
+          self.onStatusChange(.error, CloudRelayV2Error.invalidURL.localizedDescription)
+          return
+        }
+        let task = self.session.webSocketTask(with: wsURL)
+        self.socket = task
+        task.resume()
+
+        // 4. Send `auth_init` handshake and wait for `auth_ack`.
+        let authInit = CloudRelayV2Protocol.buildAuthInitJSON(
+          deviceSid: sid,
+          deviceName: self.deviceName,
+          version: self.appVersion
+        )
+        try await task.send(.string(authInit))
+        self.startReceiving()
+      } catch CloudRelayV2Error.authRequired {
+        self.onStatusChange(.error, CloudRelayV2Error.authRequired.localizedDescription)
+      } catch {
+        if !Task.isCancelled {
+          self.scheduleReconnect(errorMessage: error.localizedDescription)
+        }
+      }
     }
   }
 
@@ -648,7 +924,8 @@ public final class CloudRelayWebSocketClient: @unchecked Sendable {
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(20))
         guard !Task.isCancelled, let self, let socket = self.socket else { break }
-        socket.sendPing { [weak self] error in
+        let query = CloudRelayV2Protocol.buildPairStatusQueryJSON()
+        socket.send(.string(query)) { [weak self] error in
           if let error {
             self?.scheduleReconnect(errorMessage: error.localizedDescription)
           }
@@ -685,14 +962,50 @@ public final class CloudRelayWebSocketClient: @unchecked Sendable {
     guard let json = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
       let type = json["type"] as? String
     else { return }
-    if type == "request_snapshot" {
+
+    switch type {
+    case "auth_ack":
+      retryAttempt = 0
+      if let ackSid = json["device_sid"] as? String, !ackSid.isEmpty {
+        deviceSid = ackSid
+        onRegistered(ackSid)
+      }
+      onStatusChange(.connected, nil)
       sendSnapshot()
-    } else if type == "prompt",
-      let prompt = (json["prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-      !prompt.isEmpty,
-      !snapshotProvider().readOnly
-    {
-      onPromptReceived(prompt)
+      startHeartbeat()
+
+    case "pair_status_ack":
+      if let status = json["pair_status"] as? String, status == "matched" {
+        sendSnapshot()
+      }
+
+    case "error":
+      let code = (json["code"] as? String) ?? "INTERNAL"
+      let message = (json["message"] as? String) ?? code
+      if code == "AUTH_FAILED" || code == "WRONG_PARAM" {
+        // Drop cached sid so next manual retry re-registers cleanly.
+        deviceSid = nil
+        onStatusChange(.error, "Relay error (\(code)): \(message)")
+      } else {
+        scheduleReconnect(errorMessage: "Relay error (\(code)): \(message)")
+      }
+
+    case "data":
+      if let payload = json["payload"] as? [String: Any] {
+        let innerType = payload["type"] as? String
+        if innerType == "request_snapshot" {
+          sendSnapshot()
+        } else if innerType == "prompt",
+          let prompt = (payload["prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !prompt.isEmpty,
+          !snapshotProvider().readOnly
+        {
+          onPromptReceived(prompt)
+        }
+      }
+
+    default:
+      break
     }
   }
 

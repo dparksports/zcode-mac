@@ -589,8 +589,9 @@ struct InAppSettingsView: View {
       }
 
       settingsCard(title: "Pair Mobile Device") {
+        let needsRegistration = viewModel.remoteControlMode == .cloudRelay && (viewModel.remoteControlDeviceSid?.isEmpty ?? true)
         HStack(alignment: .top, spacing: 16) {
-          if let qr = generateQRCodeImage(from: viewModel.remoteControlPairingURL) {
+          if !needsRegistration, let qr = generateQRCodeImage(from: viewModel.remoteControlPairingURL) {
             Image(nsImage: qr)
               .interpolation(.none)
               .resizable()
@@ -598,11 +599,33 @@ struct InAppSettingsView: View {
               .frame(width: 132, height: 132)
               .padding(6)
               .background(RoundedRectangle(cornerRadius: 8).fill(Color.white))
+          } else if needsRegistration {
+            VStack(spacing: 6) {
+              Image(systemName: "qrcode")
+                .font(.system(size: 36))
+                .foregroundStyle(.tertiary)
+              Text("Start to register")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            }
+            .frame(width: 144, height: 144)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
           }
           VStack(alignment: .leading, spacing: 8) {
-            Text("Scan this QR code from your phone to monitor projects (exact desktop order), active tasks, and subagent status.")
-              .font(.system(size: 12))
-              .foregroundStyle(.secondary)
+            if needsRegistration {
+              Text("Click Start Remote Control above to register this Mac with Z.AI Cloud Relay (`remote-relay-v2`) and generate a valid `sid`/`mid` QR code for `zcode.z.ai/remote/v4`.")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            } else {
+              Text("Scan this QR code from your phone to monitor projects (exact desktop order), active tasks, and subagent status.")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            }
+            if viewModel.remoteControlMode == .cloudRelay, let sid = viewModel.remoteControlDeviceSid, !sid.isEmpty {
+              Text("Device SID: \(sid)")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.tertiary)
+            }
             Text(viewModel.remoteControlPairingURL)
               .font(.system(size: 11, design: .monospaced))
               .foregroundStyle(.tertiary)
@@ -613,6 +636,7 @@ struct InAppSettingsView: View {
                 viewModel.copyRemoteControlPairingURL()
               }
               .controlSize(.small)
+              .disabled(needsRegistration)
               Button("Rotate Token / Revoke") {
                 viewModel.rotateRemoteControlToken()
               }
