@@ -104,6 +104,7 @@ apps/zcode-mac/
 │   │   ├── ZCodeStorage.swift         # setting.json, RO tasks/history SQLite, NativeSessionStore, Keychain
 │   │   ├── PtyTerminalSession.swift   # Native Darwin forkpty interactive shell
 │   │   ├── NativeWorkspaceTools.swift # Read, Outline, Glob, Grep, Edit, Write, Bash + safety classifier
+│   │   ├── MarkdownParser.swift     # Pure Swift block Markdown parser (headings, code, lists, tables, images)
 │   │   ├── DirectLLMClient.swift      # URLSession SSE streaming + tool_use/tool_calls + retries
 │   │   ├── NativeAgentEngine.swift    # Pure Swift multi-turn tool-calling agent loop + Token Saver pipeline
 │   │   └── ZCodeCLIBridge.swift       # Optional hardened CLI bridge (direct Node / ELECTRON_RUN_AS_NODE)
@@ -113,7 +114,8 @@ apps/zcode-mac/
 │       ├── ZCodeMacApp.swift          # App entry, WindowGroup, Settings scene, MenuBar commands
 │       ├── AppViewModel.swift         # @MainActor @Observable workspace, auth & conversation coordinator
 │       ├── SidebarView.swift          # Translucent macOS sidebar (workspaces, native + CLI tasks)
-│       ├── ConversationView.swift     # Native chat timeline, reasoning & tool cards, composer, context popover
+│       ├── ConversationView.swift     # Native chat timeline, reasoning & tool cards, composer, model switcher
+│       ├── MarkdownView.swift         # Native SwiftUI block Markdown renderer + Rendered/Raw toggle
 │       ├── TokenTelemetryView.swift   # Live rollout model-io-*.jsonl analytics dashboard
 │       ├── OutlineExplorerView.swift  # Interactive workspace structural outliner
 │       ├── InspectorAndTerminalView.swift # Collapsible workspace inspector & native PTY drawer
@@ -132,7 +134,7 @@ apps/zcode-mac/
 - **Layout**: Standard 3-column `NavigationSplitView` with collapsible sidebar (`⌘B`), collapsible inspector (`⌘I`), and toggleable bottom PTY terminal drawer (`⌘T`).
 - **Chrome & Materials**: Native macOS unified toolbar (`.windowToolbarStyle(.unified)`), translucent sidebar vibrancy, SF Symbols, system semantic colors, and automatic Light/Dark/accent-color adaptation.
 - **Typography**: System SF Pro hierarchy with `.monospacedDigit()` (`tabular-nums`) on all token counts, byte sizes, cache percentages, and line numbers; SF Mono for code, diffs, outlines, and terminal output.
-- **Controls**: macOS segmented `Picker` for `Standard` | `Token Saver`, native Sign In with Z.AI / BigModel OAuth buttons + one-click `~/.zcode` credential import in `Settings` (`⌘,`), and a quiet composer `Context Usage` popover with a non-intrusive `>150K` `/compact` cue.
+- **Controls**: macOS segmented `Picker` for `Standard` | `Token Saver`, inline composer `Menu` for mid-session model & provider switching (plus `/model <id>`), native block Markdown rendering (`MarkdownBlockParser` + `MarkdownContentView`) with per-message Rendered/Raw toggle and code-block copy buttons, native Sign In with Z.AI / BigModel OAuth buttons + one-click `~/.zcode` credential import in `Settings` (`⌘,`), and a quiet composer `Context Usage` popover with a non-intrusive `>150K` `/compact` cue.
 - **Keyboard First**: `⌘N` new task, `⌘O` open workspace folder, `⌘,` Settings, `⌘B` sidebar, `⌘I` inspector, `⌘T` terminal, `⌘↩` send prompt, `Esc` cancel stream.
 
 ---

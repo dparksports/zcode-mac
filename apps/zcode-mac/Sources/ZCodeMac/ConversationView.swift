@@ -14,7 +14,7 @@ struct ConversationView: View {
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
               ForEach(viewModel.messages) { msg in
-                MessageRowView(message: msg)
+                MessageRowView(message: msg, workspacePath: viewModel.selectedWorkspacePath)
                   .id(msg.id)
               }
             }
@@ -199,10 +199,52 @@ struct ConversationView: View {
 
           Spacer()
 
-          Text(viewModel.composerEngineLabel)
-            .font(.system(size: 11))
-            .foregroundStyle(.tertiary)
-            .lineLimit(1)
+          if viewModel.engineMode == .nativeSwiftDirect {
+            Menu {
+              ForEach(viewModel.availableModelGroups, id: \.provider) { group in
+                Section(group.provider.displayName) {
+                  ForEach(group.models, id: \.self) { model in
+                    Button {
+                      viewModel.selectSessionModel(model, provider: group.provider)
+                    } label: {
+                      if group.provider == viewModel.directProvider && model == viewModel.directModel {
+                        Label(model, systemImage: "checkmark")
+                      } else {
+                        Text(model)
+                      }
+                    }
+                  }
+                }
+              }
+              Divider()
+              SettingsLink {
+                Label("Configure Providers & Custom Model…", systemImage: "gearshape")
+              }
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: "cpu")
+                  .font(.system(size: 10.5))
+                Text(viewModel.directModel)
+                  .font(.system(size: 11, weight: .medium))
+                  .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                  .font(.system(size: 9))
+              }
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 8)
+              .padding(.vertical, 3.5)
+              .background(Capsule().fill(Color.primary.opacity(0.05)))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(viewModel.isGenerating)
+            .help("Switch model for next turn (or type /model <id>)")
+          } else {
+            Text(viewModel.composerEngineLabel)
+              .font(.system(size: 11))
+              .foregroundStyle(.tertiary)
+              .lineLimit(1)
+          }
 
           if viewModel.isGenerating {
             Button {
@@ -250,10 +292,19 @@ struct ConversationView: View {
   }
 }
 
+@MainActor
+@Observable
+private final class MessageRenderState {
+  var showRawMarkdown = false
+}
+
 private struct MessageRowView: View {
   let message: ChatMessage
+  let workspacePath: String
+  private let renderState = MessageRenderState()
 
   var body: some View {
+    @Bindable var state = renderState
     HStack(alignment: .top, spacing: 10) {
       Image(systemName: avatarSymbol)
         .font(.system(size: 13, weight: .semibold))
@@ -265,6 +316,14 @@ private struct MessageRowView: View {
         HStack(spacing: 6) {
           Text(roleLabel)
             .font(.system(size: 12.5, weight: .semibold))
+          if let model = message.model, !model.isEmpty {
+            Text(model)
+              .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 1)
+              .background(Capsule().fill(Color.primary.opacity(0.06)))
+          }
           Text(message.timestamp, style: .time)
             .font(.system(size: 11))
             .foregroundStyle(.tertiary)
@@ -280,6 +339,18 @@ private struct MessageRowView: View {
               .padding(.vertical, 1)
               .background(Capsule().fill(Color.primary.opacity(0.06)))
           }
+          Spacer()
+          if message.role != .user && !message.text.isEmpty {
+            Button {
+              state.showRawMarkdown.toggle()
+            } label: {
+              Image(systemName: state.showRawMarkdown ? "doc.richtext" : "doc.plaintext")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(state.showRawMarkdown ? "Show Rendered Markdown" : "Show Raw Markdown")
+          }
         }
 
         if let reasoning = message.reasoning, !reasoning.isEmpty {
@@ -287,10 +358,14 @@ private struct MessageRowView: View {
         }
 
         if !message.text.isEmpty {
-          Text(LocalizedStringKey(message.text))
-            .font(.system(size: 13.5))
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
+          if message.role == .user || state.showRawMarkdown {
+            Text(message.text)
+              .font(state.showRawMarkdown ? .system(size: 12, design: .monospaced) : .system(size: 13.5))
+              .textSelection(.enabled)
+              .fixedSize(horizontal: false, vertical: true)
+          } else {
+            MarkdownContentView(text: message.text, workspacePath: workspacePath)
+          }
         }
 
         ForEach(message.toolCalls) { tool in

@@ -506,4 +506,52 @@ struct ZCodeCoreTests {
     let resolved = ZCodeCLIBridge.resolveNodeExecutable(home: fakeHome.path)
     #expect(resolved?.path == directNode.path)
   }
+
+  @Test("MarkdownBlockParser parses headings, code blocks, lists, tables, blockquotes, and images")
+  func markdownBlockParserParsesAllBlocks() {
+    let md = """
+    # Remaining Items
+
+    Here is a summary:
+
+    - First item
+    - Second item
+      1. Nested ordered
+
+    > Important note
+
+    | Item | Status |
+    | --- | --- |
+    | Model Switcher | Done |
+
+    ```swift
+    let x = 1
+    ```
+
+    ![Architecture](docs/assets/token-saver-architecture.png)
+
+    ---
+
+    ```python
+    # unclosed streaming fence
+    print("hi")
+    """
+
+    let blocks = MarkdownBlockParser.parse(md)
+    #expect(blocks.contains { if case .heading(_, 1, "Remaining Items") = $0 { return true }; return false })
+    #expect(blocks.contains { if case .list(_, let items) = $0 { return items.count == 3 && items[2].indentLevel == 1 }; return false })
+    #expect(blocks.contains { if case .blockquote(_, "Important note") = $0 { return true }; return false })
+    #expect(blocks.contains { if case .table(_, let h, let r) = $0 { return h == ["Item", "Status"] && r == [["Model Switcher", "Done"]] }; return false })
+    #expect(blocks.contains { if case .codeBlock(_, "swift"?, "let x = 1", true) = $0 { return true }; return false })
+    #expect(blocks.contains { if case .image(_, "Architecture", "docs/assets/token-saver-architecture.png") = $0 { return true }; return false })
+    #expect(blocks.contains { if case .thematicBreak = $0 { return true }; return false })
+    #expect(blocks.contains { if case .codeBlock(_, "python"?, _, false) = $0 { return true }; return false })
+  }
+
+  @Test("DirectProviderKind reports accurate context window sizes per model")
+  func directProviderContextWindowSizes() {
+    #expect(DirectProviderKind.contextWindow(forModel: "GLM-5.4") == 200_000)
+    #expect(DirectProviderKind.contextWindow(forModel: "gpt-4.1") == 1_000_000)
+    #expect(DirectProviderKind.contextWindow(forModel: "glm-4-plus") == 128_000)
+  }
 }
