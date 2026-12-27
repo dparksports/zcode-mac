@@ -1236,4 +1236,83 @@ struct ZCodeCoreTests {
     #expect(apify.downloadURL == "https://cdn-zcode.z.ai/apify.zip")
     #expect(apify.sha256 == "def456")
   }
+
+  @Test("ZCodeTaskGrouping surfaces unassigned default-workspace tasks and respects project boundaries and filter")
+  func unassignedTasksGrouping() throws {
+    let defaultPath = ZCodeStoragePaths.defaultWorkspaceURL.standardizedFileURL.path
+    #expect(defaultPath.hasSuffix("/workspace/default"))
+
+    let now = Date()
+    let projectPath = "/tmp/registered-project"
+    let t1 = TaskRecord(
+      id: "sess_unassigned_old",
+      workspacePath: defaultPath,
+      title: "Assess Pasted Text",
+      status: "completed",
+      mode: "build",
+      model: "GLM-5.4",
+      provider: nil,
+      pinned: false,
+      archived: false,
+      updatedAt: now.addingTimeInterval(-100),
+      source: .zcodeIndex
+    )
+    let t2 = TaskRecord(
+      id: "native_unassigned_pinned",
+      workspacePath: defaultPath,
+      title: "Pinned Quick Question",
+      status: "completed",
+      mode: "autonomous",
+      model: "GLM-5.4",
+      provider: nil,
+      pinned: true,
+      archived: false,
+      updatedAt: now.addingTimeInterval(-200),
+      source: .native
+    )
+    let t3 = TaskRecord(
+      id: "sess_in_project",
+      workspacePath: projectPath,
+      title: "Project Task",
+      status: "completed",
+      mode: "build",
+      model: "GLM-5.4",
+      provider: nil,
+      pinned: false,
+      archived: false,
+      updatedAt: now,
+      source: .zcodeIndex
+    )
+    let t4 = TaskRecord(
+      id: "sess_archived",
+      workspacePath: defaultPath,
+      title: "Archived Task",
+      status: "completed",
+      mode: "build",
+      model: "GLM-5.4",
+      provider: nil,
+      pinned: false,
+      archived: true,
+      updatedAt: now,
+      source: .zcodeIndex
+    )
+
+    let grouped: [String: [TaskRecord]] = [
+      defaultPath: [t1, t2, t4],
+      projectPath: [t3],
+    ]
+
+    let unassigned = ZCodeTaskGrouping.unassignedTasks(
+      from: grouped,
+      registeredProjectPaths: [projectPath]
+    )
+    #expect(unassigned.map(\.id) == ["native_unassigned_pinned", "sess_unassigned_old"])
+
+    let filtered = ZCodeTaskGrouping.unassignedTasks(
+      from: grouped,
+      registeredProjectPaths: [projectPath],
+      filter: "pasted"
+    )
+    #expect(filtered.map(\.id) == ["sess_unassigned_old"])
+  }
 }

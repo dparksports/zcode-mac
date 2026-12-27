@@ -42,6 +42,41 @@ public enum ZCodeStoragePaths {
   public static var rolloutDirURL: URL {
     zcodeHome.appendingPathComponent("cli/rollout", isDirectory: true)
   }
+
+  /// Default workspace folder used by ZCode for unassigned ("Tasks") conversations not bound to a project.
+  public static var defaultWorkspaceURL: URL {
+    zcodeHome.appendingPathComponent("workspace/default", isDirectory: true)
+  }
+}
+
+/// Pure helpers for grouping tasks matching upstream `project-sidebar/view.ts` (`projectId: null` semantics).
+public enum ZCodeTaskGrouping {
+  public static func unassignedTasks(
+    from tasksByWorkspace: [String: [TaskRecord]],
+    registeredProjectPaths: Set<String>,
+    filter: String = ""
+  ) -> [TaskRecord] {
+    let normalizedProjects = Set(
+      registeredProjectPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+    )
+    let query = filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+    var collected: [TaskRecord] = []
+    for (workspacePath, taskList) in tasksByWorkspace {
+      let std = URL(fileURLWithPath: workspacePath).standardizedFileURL.path
+      guard !normalizedProjects.contains(std) else { continue }
+      for task in taskList where !task.archived {
+        if query.isEmpty || task.title.lowercased().contains(query) {
+          collected.append(task)
+        }
+      }
+    }
+
+    return collected.sorted { a, b in
+      if a.pinned != b.pinned { return a.pinned }
+      return a.updatedAt > b.updatedAt
+    }
+  }
 }
 
 /// Preserves every existing key in `~/.zcode/v2/setting.json` while reading/updating
