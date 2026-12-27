@@ -649,6 +649,64 @@ public struct NativeSessionStore: Sendable {
     _ = sqlite3_step(stmt)
   }
 
+  /// Lists projects that were soft-removed (`hidden = 1`) from ZCode Native's sidebar.
+  public func loadRemovedProjects() -> [WorkspaceProject] {
+    guard FileManager.default.fileExists(atPath: databaseURL.path),
+      let db = try? openWritableDB()
+    else { return [] }
+    defer { sqlite3_close(db) }
+
+    let sql = """
+      SELECT id, name, root_path, pinned
+      FROM native_projects
+      WHERE hidden = 1
+      ORDER BY updated_at DESC, name COLLATE NOCASE ASC;
+      """
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+    defer { sqlite3_finalize(stmt) }
+
+    var items: [WorkspaceProject] = []
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      guard
+        let id = Self.columnText(stmt, 0),
+        let name = Self.columnText(stmt, 1),
+        let rootPath = Self.columnText(stmt, 2),
+        !rootPath.isEmpty
+      else { continue }
+      items.append(WorkspaceProject(id: id, name: name, rootPath: rootPath, pinned: sqlite3_column_int(stmt, 3) != 0))
+    }
+    return items
+  }
+
+  /// Restores a previously removed project back to the active sidebar.
+  public func restoreProject(rootPath: String, name: String) {
+    try? upsertProject(name: name, rootPath: rootPath, pinned: false)
+  }
+
+  /// Permanently removes a soft-deleted project and its native sessions from `~/.zcode/native/sessions.sqlite`.
+  /// Never touches Electron/CLI databases or files on disk.
+  public func permanentlyDeleteProject(rootPath: String) {
+    guard FileManager.default.fileExists(atPath: databaseURL.path),
+      let db = try? openWritableDB()
+    else { return }
+    defer { sqlite3_close(db) }
+
+    let normalizedPath = URL(fileURLWithPath: rootPath).standardizedFileURL.path
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+    for sql in [
+      "DELETE FROM native_sessions WHERE workspace_path = ?;",
+      "DELETE FROM native_projects WHERE root_path = ?;",
+    ] {
+      var stmt: OpaquePointer?
+      guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { continue }
+      defer { sqlite3_finalize(stmt) }
+      sqlite3_bind_text(stmt, 1, normalizedPath, -1, transient)
+      _ = sqlite3_step(stmt)
+    }
+  }
+
   private func openWritableDB() throws -> OpaquePointer {
     var db: OpaquePointer?
     guard sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK,

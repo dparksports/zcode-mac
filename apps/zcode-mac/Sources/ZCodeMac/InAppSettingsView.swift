@@ -469,6 +469,31 @@ struct InAppSettingsView: View {
           .buttonStyle(.plain)
         }
       }
+      if !viewModel.removedProjects.isEmpty {
+        Divider()
+        Text("Removed Projects")
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(.secondary)
+        ForEach(viewModel.removedProjects) { project in
+          HStack {
+            VStack(alignment: .leading, spacing: 2) {
+              Text(project.name).font(.system(size: 13, weight: .medium))
+              Text(project.rootPath)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Restore") {
+              viewModel.restoreProject(project)
+            }
+            .controlSize(.small)
+            Button("Delete Permanently", role: .destructive) {
+              viewModel.permanentlyDeleteProject(project)
+            }
+            .controlSize(.small)
+          }
+        }
+      }
     }
   }
 
