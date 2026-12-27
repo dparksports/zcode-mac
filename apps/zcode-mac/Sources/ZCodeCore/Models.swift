@@ -31,35 +31,107 @@ public enum ToolSearchMode: String, Codable, Sendable, CaseIterable, Identifiabl
 }
 
 public enum AgentInteractionMode: String, Codable, Sendable, CaseIterable, Identifiable {
-  case build
   case plan
-  case ask
+  case askBeforeChanges
+  case autonomous
+  case fullAccess
 
   public var id: String { rawValue }
 
   public var displayName: String {
     switch self {
-    case .build: return "Agent"
-    case .plan: return "Plan"
-    case .ask: return "Ask"
+    case .plan: return "Plan mode"
+    case .askBeforeChanges: return "Ask before changes"
+    case .autonomous: return "Autonomous mode"
+    case .fullAccess: return "Full access"
+    }
+  }
+
+  public var subtitle: String {
+    switch self {
+    case .plan: return "Plan before editing."
+    case .askBeforeChanges: return "Ask before file changes."
+    case .autonomous: return "Ask when there's risk"
+    case .fullAccess: return "Run with fewer confirmations."
     }
   }
 
   public var symbolName: String {
     switch self {
-    case .build: return "sparkles"
-    case .plan: return "list.bullet.rectangle"
-    case .ask: return "bubble.left"
+    case .plan: return "lightbulb"
+    case .askBeforeChanges: return "hand.raised"
+    case .autonomous: return "checkmark.shield"
+    case .fullAccess: return "exclamationmark.shield"
     }
+  }
+
+  public var isElevatedAccess: Bool {
+    self == .fullAccess
+  }
+
+  public var allowsFileMutations: Bool {
+    self != .plan
   }
 
   public var capabilitySummary: String {
     switch self {
-    case .build: return "Full workspace tools (Read, Outline, Glob, Grep, Edit, Write, Bash)"
-    case .plan: return "Read-only exploration & safe shell inspection"
-    case .ask: return "Read-only file inspection (no edits or shell commands)"
+    case .plan:
+      return "Read-only exploration & safe shell inspection; present a clear implementation plan before any edits"
+    case .askBeforeChanges:
+      return "Read-only tools run automatically; file edits, writes, and shell mutations require user approval"
+    case .autonomous:
+      return "Workspace edits and safe dev commands run automatically; risky operations require user approval"
+    case .fullAccess:
+      return "Full workspace tools and shell commands run with minimal confirmations (catastrophic commands remain blocked)"
     }
   }
+
+  /// Decodes both current raw values and legacy `"build"` / `"ask"` values seamlessly.
+  public static func fromStoredRawValue(_ raw: String) -> AgentInteractionMode? {
+    if let exact = AgentInteractionMode(rawValue: raw) {
+      return exact
+    }
+    switch raw {
+    case "build": return .autonomous
+    case "ask": return .askBeforeChanges
+    default: return nil
+    }
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.singleValueContainer()
+    let raw = try container.decode(String.self)
+    self = Self.fromStoredRawValue(raw) ?? .autonomous
+  }
+}
+
+public enum ToolRiskLevel: Sendable, Equatable {
+  case readOnly
+  case workspaceMutation
+  case risky(reason: String)
+  case blocked(reason: String)
+}
+
+public struct ToolApprovalRequest: Identifiable, Sendable, Equatable {
+  public let id: String
+  public let toolName: String
+  public let summary: String
+  public let detail: String
+  public let riskReason: String
+
+  public init(id: String, toolName: String, summary: String, detail: String, riskReason: String) {
+    self.id = id
+    self.toolName = toolName
+    self.summary = summary
+    self.detail = detail
+    self.riskReason = riskReason
+  }
+}
+
+public enum ToolApprovalDecision: Sendable, Equatable {
+  case allowOnce
+  case allowForSession
+  case deny(reason: String? = nil)
 }
 
 public enum ExecutionEngineMode: String, Codable, Sendable, CaseIterable, Identifiable {

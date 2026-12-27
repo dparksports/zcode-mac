@@ -258,6 +258,10 @@ private struct ComposerBarView: View {
         .padding(.horizontal, 4)
       }
 
+      if let approval = viewModel.pendingToolApproval {
+        toolApprovalCard(approval)
+      }
+
       if !viewModel.queuedPrompts.isEmpty {
         queuedPromptsStrip
       }
@@ -326,14 +330,32 @@ private struct ComposerBarView: View {
           .buttonStyle(.plain)
           .help("Attach files or images")
 
-          Picker("Mode", selection: $viewModel.interactionMode) {
-            ForEach(AgentInteractionMode.allCases) { mode in
-              Label(mode.displayName, systemImage: mode.symbolName).tag(mode)
+          Button {
+            viewModel.showModePopover.toggle()
+          } label: {
+            HStack(spacing: 5) {
+              Image(systemName: viewModel.interactionMode.symbolName)
+                .font(.system(size: 11.5, weight: .medium))
+              Text(viewModel.interactionMode.displayName)
+                .font(.system(size: 11.5, weight: .medium))
+                .lineLimit(1)
+              Image(systemName: "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .opacity(0.75)
             }
+            .foregroundStyle(viewModel.interactionMode.isElevatedAccess ? Color.orange : Color.primary.opacity(0.85))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+              RoundedRectangle(cornerRadius: 7)
+                .fill(viewModel.interactionMode.isElevatedAccess ? Color.orange.opacity(0.11) : Color.primary.opacity(0.05))
+            )
           }
-          .pickerStyle(.menu)
-          .labelsHidden()
-          .frame(width: 96)
+          .buttonStyle(.plain)
+          .help("Switch permission mode (\(viewModel.interactionMode.subtitle))")
+          .popover(isPresented: $viewModel.showModePopover, arrowEdge: .top) {
+            ModePickerPopoverView(viewModel: viewModel)
+          }
 
           Button {
             viewModel.showContextPopover.toggle()
@@ -537,6 +559,61 @@ private struct ComposerBarView: View {
     .padding(.horizontal, 20)
     .padding(.vertical, 14)
     .background(Color(nsColor: .windowBackgroundColor))
+  }
+
+  private func toolApprovalCard(_ approval: ToolApprovalRequest) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(alignment: .top, spacing: 8) {
+        Image(systemName: "exclamationmark.shield.fill")
+          .font(.system(size: 14))
+          .foregroundStyle(.orange)
+          .padding(.top, 1)
+        VStack(alignment: .leading, spacing: 2) {
+          HStack(spacing: 6) {
+            Text("Approve \(approval.toolName)?")
+              .font(.system(size: 12.5, weight: .semibold))
+            Text(approval.riskReason)
+              .font(.system(size: 11))
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          }
+          Text(approval.detail)
+            .font(.system(size: 11.5, design: .monospaced))
+            .foregroundStyle(.primary.opacity(0.9))
+            .lineLimit(3)
+            .textSelection(.enabled)
+        }
+        Spacer(minLength: 8)
+      }
+
+      HStack(spacing: 8) {
+        Spacer()
+        Button("Deny") {
+          viewModel.resolveToolApproval(.deny(reason: "Declined by user"))
+        }
+        .controlSize(.small)
+
+        Button("Always allow \(approval.toolName)") {
+          viewModel.resolveToolApproval(.allowForSession)
+        }
+        .controlSize(.small)
+
+        Button("Allow") {
+          viewModel.resolveToolApproval(.allowOnce)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+      }
+    }
+    .padding(11)
+    .background(
+      RoundedRectangle(cornerRadius: 10)
+        .fill(Color.orange.opacity(0.08))
+        .overlay(
+          RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
+        )
+    )
   }
 
   private var queuedPromptsStrip: some View {
@@ -851,6 +928,64 @@ private struct ToolCallDisclosureCard: View {
     case "Write": return "square.and.pencil"
     default: return "terminal"
     }
+  }
+}
+
+private struct ModePickerPopoverView: View {
+  let viewModel: AppViewModel
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 2) {
+      modeRow(.plan)
+      Divider()
+        .padding(.vertical, 4)
+      modeRow(.askBeforeChanges)
+      modeRow(.autonomous)
+      modeRow(.fullAccess)
+    }
+    .padding(8)
+    .frame(width: 264)
+  }
+
+  private func modeRow(_ mode: AgentInteractionMode) -> some View {
+    let isSelected = viewModel.interactionMode == mode
+    return Button {
+      viewModel.selectInteractionMode(mode)
+    } label: {
+      HStack(alignment: .top, spacing: 10) {
+        Image(systemName: mode.symbolName)
+          .font(.system(size: 13.5, weight: .medium))
+          .foregroundStyle(mode.isElevatedAccess ? Color.orange : Color.primary.opacity(0.85))
+          .frame(width: 18, alignment: .center)
+          .padding(.top, 2)
+
+        VStack(alignment: .leading, spacing: 2) {
+          Text(mode.displayName)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.primary)
+          Text(mode.subtitle)
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+        }
+
+        Spacer(minLength: 8)
+
+        if isSelected {
+          Image(systemName: "checkmark")
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(Color.accentColor)
+            .padding(.top, 3)
+        }
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 7)
+      .contentShape(Rectangle())
+      .background(
+        RoundedRectangle(cornerRadius: 7)
+          .fill(isSelected ? Color.primary.opacity(0.07) : Color.clear)
+      )
+    }
+    .buttonStyle(.plain)
   }
 }
 

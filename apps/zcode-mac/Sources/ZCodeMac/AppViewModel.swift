@@ -89,11 +89,13 @@ public final class AppViewModel {
   public var showTerminal = false
   public var showContextPopover = false
   public var showQuotaPopover = false
+  public var showModePopover = false
   public var sidebarFilter = ""
 
   // Shared ZCode preferences (~/.zcode/v2/setting.json)
   public var preferences: ZCodeAppPreferences
-  public var interactionMode: AgentInteractionMode = .build
+  public var interactionMode: AgentInteractionMode = .autonomous
+  public var pendingToolApproval: ToolApprovalRequest?
   public var engineMode: ExecutionEngineMode
   public var directProvider: DirectProviderKind
   public var directEndpoint: String
@@ -170,6 +172,7 @@ public final class AppViewModel {
   @ObservationIgnored private var pendingTextDelta = ""
   @ObservationIgnored private var pendingReasoningDelta = ""
   @ObservationIgnored private var deltaFlushTask: Task<Void, Never>?
+  @ObservationIgnored private var pendingApprovalContinuation: CheckedContinuation<ToolApprovalDecision, Never>?
 
   private let defaults = UserDefaults.standard
 
@@ -191,6 +194,8 @@ public final class AppViewModel {
     self.directAPIKey = KeychainSecretStore.load(account: "direct_api_key_\(savedProvider.rawValue)") ?? ""
     self.reasoningEffort = defaults.string(forKey: "zcode.mac.reasoningEffort")
       .flatMap(ReasoningEffort.init(rawValue:)) ?? .off
+    self.interactionMode = defaults.string(forKey: "zcode.mac.interactionMode")
+      .flatMap(AgentInteractionMode.fromStoredRawValue) ?? .autonomous
 
     self.zaiAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .zai)
     self.bigmodelAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .bigmodel)
@@ -929,7 +934,33 @@ public final class AppViewModel {
     messages.append(ChatMessage(role: .system, text: note))
   }
 
+  public func selectInteractionMode(_ mode: AgentInteractionMode) {
+    interactionMode = mode
+    defaults.set(mode.rawValue, forKey: "zcode.mac.interactionMode")
+    showModePopover = false
+  }
+
+  public func resolveToolApproval(_ decision: ToolApprovalDecision) {
+    let continuation = pendingApprovalContinuation
+    pendingApprovalContinuation = nil
+    pendingToolApproval = nil
+    continuation?.resume(returning: decision)
+  }
+
+  private func requestToolApproval(_ request: ToolApprovalRequest) async -> ToolApprovalDecision {
+    // If an older continuation somehow exists, deny it cleanly before replacing.
+    if let existing = pendingApprovalContinuation {
+      pendingApprovalContinuation = nil
+      existing.resume(returning: .deny(reason: "Superseded"))
+    }
+    return await withCheckedContinuation { continuation in
+      self.pendingToolApproval = request
+      self.pendingApprovalContinuation = continuation
+    }
+  }
+
   public func cancelGeneration() {
+    resolveToolApproval(.deny(reason: "Cancelled"))
     commitInterruptedStreamingBuffer(note: "\n\n_(cancelled)_")
     activeStreamTask?.cancel()
     activeStreamTask = nil
@@ -985,6 +1016,7 @@ public final class AppViewModel {
 
   private func interruptAndSend(text: String, attachments: [PromptAttachment]) {
     if isGenerating {
+      resolveToolApproval(.deny(reason: "Interrupted by new prompt"))
       commitInterruptedStreamingBuffer(note: "\n\n_(interrupted by new prompt)_")
       activeStreamTask?.cancel()
       activeStreamTask = nil
@@ -1299,6 +1331,10 @@ public final class AppViewModel {
       history: history,
       attachedImages: attachedImages,
       steeringInbox: steeringInbox,
+      approvalHandler: { [weak self] request in
+        guard let self else { return .deny(reason: "Session ended") }
+        return await self.requestToolApproval(request)
+      },
       tokenMode: tokenMode,
       interactionMode: interactionMode
     )

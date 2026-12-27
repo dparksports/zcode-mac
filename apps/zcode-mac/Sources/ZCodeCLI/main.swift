@@ -128,7 +128,7 @@ struct ZCodeSwiftCLI {
       workspaceSnapshot: snapshot,
       history: [ChatMessage(role: .user, text: prompt)],
       tokenMode: .saver,
-      interactionMode: .build
+      interactionMode: .autonomous
     )
 
     do {
