@@ -1001,3 +1001,329 @@ public struct ByteFormatter: Sendable {
     return String(format: "%.2fM", Double(tokens) / 1_000_000.0)
   }
 }
+
+// MARK: - Appearance, Plugins, Automations, Memory & In-App Settings Models
+
+public enum AppThemePreference: String, Codable, Sendable, CaseIterable, Identifiable {
+  case system
+  case light
+  case dark
+
+  public var id: String { rawValue }
+
+  public var displayName: String {
+    switch self {
+    case .system: return "System"
+    case .light: return "Light"
+    case .dark: return "Dark"
+    }
+  }
+
+  public var symbolName: String {
+    switch self {
+    case .system: return "desktopcomputer"
+    case .light: return "sun.max"
+    case .dark: return "moon"
+    }
+  }
+}
+
+public enum InterfaceZoomLevel: Int, Codable, Sendable, CaseIterable, Identifiable {
+  case z90 = 90
+  case z100 = 100
+  case z110 = 110
+  case z125 = 125
+
+  public var id: Int { rawValue }
+
+  public var displayName: String { "\(rawValue)%" }
+
+  public var scaleFactor: Double { Double(rawValue) / 100.0 }
+}
+
+public enum PluginScope: String, Codable, Sendable, CaseIterable, Identifiable {
+  case publicCatalog
+  case community
+  case personal
+
+  public var id: String { rawValue }
+
+  public var displayName: String {
+    switch self {
+    case .publicCatalog: return "Public"
+    case .community: return "Community"
+    case .personal: return "Personal"
+    }
+  }
+}
+
+public struct NativePluginItem: Identifiable, Codable, Hashable, Sendable {
+  public let id: String
+  public var name: String
+  public var summary: String
+  public var scope: PluginScope
+  public var symbolName: String
+  public var accentColorName: String
+  public var instructions: String
+  public var tryPrompt: String
+  public var sourcePath: String?
+  public var isEnabled: Bool
+
+  public init(
+    id: String,
+    name: String,
+    summary: String,
+    scope: PluginScope,
+    symbolName: String,
+    accentColorName: String,
+    instructions: String,
+    tryPrompt: String,
+    sourcePath: String? = nil,
+    isEnabled: Bool = false
+  ) {
+    self.id = id
+    self.name = name
+    self.summary = summary
+    self.scope = scope
+    self.symbolName = symbolName
+    self.accentColorName = accentColorName
+    self.instructions = instructions
+    self.tryPrompt = tryPrompt
+    self.sourcePath = sourcePath
+    self.isEnabled = isEnabled
+  }
+}
+
+public enum AutomationSchedule: String, Codable, Sendable, CaseIterable, Identifiable {
+  case manual
+  case everyHour
+  case daily
+  case weekly
+
+  public var id: String { rawValue }
+
+  public var displayName: String {
+    switch self {
+    case .manual: return "Manual only"
+    case .everyHour: return "Every hour"
+    case .daily: return "Daily"
+    case .weekly: return "Weekly"
+    }
+  }
+
+  public var intervalSeconds: TimeInterval? {
+    switch self {
+    case .manual: return nil
+    case .everyHour: return 3_600
+    case .daily: return 86_400
+    case .weekly: return 604_800
+    }
+  }
+}
+
+public struct NativeAutomation: Identifiable, Codable, Hashable, Sendable {
+  public let id: String
+  public var name: String
+  public var workspacePath: String
+  public var prompt: String
+  public var schedule: AutomationSchedule
+  public var isEnabled: Bool
+  public var lastRunAt: Date?
+  public var lastRunStatus: String?
+  public let createdAt: Date
+
+  public init(
+    id: String = UUID().uuidString,
+    name: String,
+    workspacePath: String,
+    prompt: String,
+    schedule: AutomationSchedule = .daily,
+    isEnabled: Bool = true,
+    lastRunAt: Date? = nil,
+    lastRunStatus: String? = nil,
+    createdAt: Date = Date()
+  ) {
+    self.id = id
+    self.name = name
+    self.workspacePath = workspacePath
+    self.prompt = prompt
+    self.schedule = schedule
+    self.isEnabled = isEnabled
+    self.lastRunAt = lastRunAt
+    self.lastRunStatus = lastRunStatus
+    self.createdAt = createdAt
+  }
+}
+
+public struct NativeMemoryEntry: Identifiable, Codable, Hashable, Sendable {
+  public let id: String
+  public var title: String
+  public var content: String
+  public var scope: String
+  public var updatedAt: Date
+
+  public init(
+    id: String = UUID().uuidString,
+    title: String,
+    content: String,
+    scope: String = "global",
+    updatedAt: Date = Date()
+  ) {
+    self.id = id
+    self.title = title
+    self.content = content
+    self.scope = scope
+    self.updatedAt = updatedAt
+  }
+}
+
+public struct DiscoveredCapabilityItem: Identifiable, Hashable, Sendable {
+  public let id: String
+  public let name: String
+  public let detail: String
+  public let sourcePath: String
+
+  public init(id: String = UUID().uuidString, name: String, detail: String, sourcePath: String) {
+    self.id = id
+    self.name = name
+    self.detail = detail
+    self.sourcePath = sourcePath
+  }
+}
+
+public struct GitWorktreeInfo: Identifiable, Hashable, Sendable {
+  public let id: String
+  public let path: String
+  public let branch: String
+  public let headCommit: String
+
+  public init(path: String, branch: String, headCommit: String) {
+    self.id = path
+    self.path = path
+    self.branch = branch
+    self.headCommit = headCommit
+  }
+}
+
+public enum SettingsSectionCategory: String, CaseIterable, Identifiable, Sendable {
+  case basics
+  case agentCapabilities
+  case dataAndStats
+
+  public var id: String { rawValue }
+
+  public var title: String {
+    switch self {
+    case .basics: return "Basics"
+    case .agentCapabilities: return "Agent capabilities"
+    case .dataAndStats: return "Data and statistics"
+    }
+  }
+}
+
+public enum AppSettingsSection: String, CaseIterable, Identifiable, Sendable {
+  // Basics
+  case general
+  case appearance
+  case modelSettings
+  case browserUse
+  case computerUse
+  case remoteDevices
+  case keyboardShortcuts
+
+  // Agent capabilities
+  case personalization
+  case behaviorAndTools
+  case memory
+  case subagents
+  case plugins
+  case mcpServers
+  case skills
+  case commands
+  case hooks
+
+  // Data and statistics
+  case dataSync
+  case usageStats
+  case projectManagement
+  case worktrees
+  case archiveManagement
+  case shares
+
+  public var id: String { rawValue }
+
+  public var category: SettingsSectionCategory {
+    switch self {
+    case .general, .appearance, .modelSettings, .browserUse, .computerUse, .remoteDevices, .keyboardShortcuts:
+      return .basics
+    case .personalization, .behaviorAndTools, .memory, .subagents, .plugins, .mcpServers, .skills, .commands, .hooks:
+      return .agentCapabilities
+    case .dataSync, .usageStats, .projectManagement, .worktrees, .archiveManagement, .shares:
+      return .dataAndStats
+    }
+  }
+
+  public var title: String {
+    switch self {
+    case .general: return "General"
+    case .appearance: return "Appearance"
+    case .modelSettings: return "Model settings"
+    case .browserUse: return "Browser Use"
+    case .computerUse: return "Computer Use"
+    case .remoteDevices: return "Remote devices"
+    case .keyboardShortcuts: return "Keyboard Shortcuts"
+    case .personalization: return "Personalization"
+    case .behaviorAndTools: return "Behavior and tools"
+    case .memory: return "Memory"
+    case .subagents: return "Subagents"
+    case .plugins: return "Plugins"
+    case .mcpServers: return "MCP Servers"
+    case .skills: return "Skills"
+    case .commands: return "Commands"
+    case .hooks: return "Hooks"
+    case .dataSync: return "Data sync"
+    case .usageStats: return "Usage stats"
+    case .projectManagement: return "Project Management"
+    case .worktrees: return "Worktrees"
+    case .archiveManagement: return "Archive management"
+    case .shares: return "Shares"
+    }
+  }
+
+  public var symbolName: String {
+    switch self {
+    case .general: return "slider.horizontal.3"
+    case .appearance: return "paintpalette"
+    case .modelSettings: return "cube"
+    case .browserUse: return "globe"
+    case .computerUse: return "desktopcomputer"
+    case .remoteDevices: return "externaldrive.connected.to.line.below"
+    case .keyboardShortcuts: return "keyboard"
+    case .personalization: return "person"
+    case .behaviorAndTools: return "switch.2"
+    case .memory: return "brain"
+    case .subagents: return "cpu"
+    case .plugins: return "square.grid.2x2"
+    case .mcpServers: return "powerplug"
+    case .skills: return "wand.and.stars"
+    case .commands: return "terminal"
+    case .hooks: return "link"
+    case .dataSync: return "arrow.triangle.2.circlepath"
+    case .usageStats: return "chart.bar"
+    case .projectManagement: return "folder"
+    case .worktrees: return "arrow.triangle.branch"
+    case .archiveManagement: return "archivebox"
+    case .shares: return "square.and.arrow.up"
+    }
+  }
+
+  public static func sections(in category: SettingsSectionCategory, matching query: String) -> [AppSettingsSection] {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return allCases.filter { section in
+      guard section.category == category else { return false }
+      if trimmed.isEmpty { return true }
+      return section.title.lowercased().contains(trimmed)
+        || section.category.title.lowercased().contains(trimmed)
+    }
+  }
+}

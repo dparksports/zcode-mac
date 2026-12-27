@@ -135,7 +135,10 @@ public enum NativePromptBuilder {
     workspacePath: String? = nil,
     workspaceSnapshot: WorkspaceSnapshot?,
     tokenMode: TokenOptimizationMode,
-    interactionMode: AgentInteractionMode = .autonomous
+    interactionMode: AgentInteractionMode = .autonomous,
+    personalization: String? = nil,
+    activePluginInstructions: [String] = [],
+    memories: [NativeMemoryEntry] = []
   ) -> String {
     var parts: [String] = [
       """
@@ -172,6 +175,23 @@ public enum NativePromptBuilder {
 
     if let workspacePath, let instructions = loadWorkspaceInstructions(workspacePath: workspacePath) {
       parts.append("# workspaceInstructions\n\(instructions)")
+    }
+
+    if let personalization {
+      let trimmed = personalization.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty {
+        parts.append("# userPersonalization\n\(String(trimmed.prefix(3_000)))")
+      }
+    }
+
+    if !memories.isEmpty {
+      let lines = memories.prefix(12).map { "- **\($0.title)**: \($0.content)" }
+      parts.append("# savedMemories\n" + lines.joined(separator: "\n"))
+    }
+
+    if !activePluginInstructions.isEmpty {
+      let combined = activePluginInstructions.prefix(6).joined(separator: "\n\n")
+      parts.append("# enabledPlugins\n\(String(combined.prefix(4_000)))")
     }
 
     return parts.joined(separator: "\n\n")
@@ -280,6 +300,9 @@ public enum NativeAgentEngine {
     attachedImages: [AttachedImagePayload] = [],
     steeringInbox: SteeringInbox? = nil,
     approvalHandler: ToolApprovalHandler? = nil,
+    personalization: String? = nil,
+    activePluginInstructions: [String] = [],
+    memories: [NativeMemoryEntry] = [],
     tokenMode: TokenOptimizationMode,
     interactionMode: AgentInteractionMode,
     maxTurns: Int? = 64,
@@ -294,7 +317,10 @@ public enum NativeAgentEngine {
             workspacePath: workspacePath,
             workspaceSnapshot: workspaceSnapshot,
             tokenMode: tokenMode,
-            interactionMode: interactionMode
+            interactionMode: interactionMode,
+            personalization: personalization,
+            activePluginInstructions: activePluginInstructions,
+            memories: memories
           )
           let tools = NativeWorkspaceTools.definitions(for: interactionMode)
 

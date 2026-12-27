@@ -120,8 +120,13 @@ struct RootWorkspaceView: View {
     .navigationSubtitle(viewModel.workspaceSnapshot?.gitBranch.map { "⎇ \($0)" } ?? viewModel.selectedWorkspacePath)
     .toolbar {
       ToolbarItemGroup(placement: .navigation) {
-        Picker("Section", selection: $viewModel.activeSection) {
-          ForEach(WorkspaceSection.allCases) { section in
+        Picker("Section", selection: Binding(
+          get: {
+            WorkspaceSection.toolbarTabs.contains(viewModel.activeSection) ? viewModel.activeSection : .chat
+          },
+          set: { viewModel.activeSection = $0 }
+        )) {
+          ForEach(WorkspaceSection.toolbarTabs) { section in
             Label(section.title, systemImage: section.symbolName)
               .tag(section)
           }
@@ -163,6 +168,15 @@ struct RootWorkspaceView: View {
         .help("Toggle Workspace Inspector (⌘I)")
       }
     }
+    .preferredColorScheme(preferredScheme)
+  }
+
+  private var preferredScheme: ColorScheme? {
+    switch viewModel.appTheme {
+    case .system: return nil
+    case .light: return .light
+    case .dark: return .dark
+    }
   }
 
   @ViewBuilder
@@ -170,6 +184,12 @@ struct RootWorkspaceView: View {
     switch viewModel.activeSection {
     case .chat:
       ConversationView(viewModel: viewModel)
+    case .automations:
+      AutomationsView(viewModel: viewModel)
+    case .plugins:
+      PluginMarketplaceView(viewModel: viewModel)
+    case .settings:
+      InAppSettingsView(viewModel: viewModel)
     case .telemetry:
       TokenTelemetryView(viewModel: viewModel)
     case .outline:
