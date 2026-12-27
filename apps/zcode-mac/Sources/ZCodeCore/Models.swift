@@ -81,6 +81,143 @@ public enum LLMWireProtocol: String, Codable, Sendable {
   case openAIChatCompletions
 }
 
+public enum ReasoningEffort: String, Codable, Sendable, CaseIterable, Identifiable {
+  case off
+  case low
+  case medium
+  case high
+  case max
+
+  public var id: String { rawValue }
+
+  public var displayName: String {
+    switch self {
+    case .off: return "Off"
+    case .low: return "Low"
+    case .medium: return "Medium"
+    case .high: return "High"
+    case .max: return "Max"
+    }
+  }
+
+  /// Anthropic extended-thinking token budget (nil when `.off`).
+  public var anthropicBudgetTokens: Int? {
+    switch self {
+    case .off: return nil
+    case .low: return 2_048
+    case .medium: return 6_144
+    case .high: return 12_288
+    case .max: return 24_576
+    }
+  }
+
+  /// OpenAI `reasoning_effort` value (nil when `.off`).
+  public var openAIReasoningEffort: String? {
+    switch self {
+    case .off: return nil
+    case .low: return "low"
+    case .medium: return "medium"
+    case .high, .max: return "high"
+    }
+  }
+}
+
+public struct PromptAttachment: Identifiable, Hashable, Sendable {
+  public let id: String
+  public let url: URL
+  public let displayName: String
+  public let isImage: Bool
+  public let mimeType: String
+  public let byteCount: Int
+
+  public init(
+    id: String = UUID().uuidString,
+    url: URL,
+    displayName: String? = nil,
+    isImage: Bool? = nil,
+    mimeType: String? = nil,
+    byteCount: Int? = nil
+  ) {
+    self.id = id
+    self.url = url
+    self.displayName = displayName ?? url.lastPathComponent
+    let ext = url.pathExtension.lowercased()
+    let detectedImage = ["png", "jpg", "jpeg", "webp", "gif"].contains(ext)
+    self.isImage = isImage ?? detectedImage
+    if let mimeType {
+      self.mimeType = mimeType
+    } else {
+      switch ext {
+      case "png": self.mimeType = "image/png"
+      case "jpg", "jpeg": self.mimeType = "image/jpeg"
+      case "webp": self.mimeType = "image/webp"
+      case "gif": self.mimeType = "image/gif"
+      default: self.mimeType = "text/plain"
+      }
+    }
+    if let byteCount {
+      self.byteCount = byteCount
+    } else {
+      let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+      self.byteCount = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+    }
+  }
+}
+
+public struct AttachedImagePayload: Sendable, Equatable {
+  public let mimeType: String
+  public let base64Data: String
+
+  public init(mimeType: String, base64Data: String) {
+    self.mimeType = mimeType
+    self.base64Data = base64Data
+  }
+}
+
+public struct CodingPlanQuotaBucket: Sendable, Equatable, Identifiable {
+  public let id: String
+  public let title: String
+  public let remainingPercentage: Double
+  public let nextResetTime: Date?
+
+  public init(
+    id: String,
+    title: String,
+    remainingPercentage: Double,
+    nextResetTime: Date? = nil
+  ) {
+    self.id = id
+    self.title = title
+    self.remainingPercentage = max(0, min(100, remainingPercentage))
+    self.nextResetTime = nextResetTime
+  }
+}
+
+public struct CodingPlanQuotaSnapshot: Sendable, Equatable {
+  public let fiveHours: CodingPlanQuotaBucket?
+  public let weekly: CodingPlanQuotaBucket?
+  public let mcp: CodingPlanQuotaBucket?
+  public let fetchedAt: Date
+
+  public init(
+    fiveHours: CodingPlanQuotaBucket? = nil,
+    weekly: CodingPlanQuotaBucket? = nil,
+    mcp: CodingPlanQuotaBucket? = nil,
+    fetchedAt: Date = Date()
+  ) {
+    self.fiveHours = fiveHours
+    self.weekly = weekly
+    self.mcp = mcp
+    self.fetchedAt = fetchedAt
+  }
+
+  public var minimumRemainingRatio: Double {
+    let values = [fiveHours, weekly, mcp].compactMap { $0?.remainingPercentage }
+    guard let lowest = values.min() else { return 1.0 }
+    return max(0, min(1, lowest / 100.0))
+  }
+}
+
 public enum ZCodeOAuthProvider: String, Codable, Sendable, CaseIterable, Identifiable {
   case zai
   case bigmodel

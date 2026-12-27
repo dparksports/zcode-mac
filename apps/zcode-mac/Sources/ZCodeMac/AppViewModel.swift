@@ -35,6 +35,7 @@ public final class AppViewModel {
   public var showInspector = true
   public var showTerminal = false
   public var showContextPopover = false
+  public var showQuotaPopover = false
   public var sidebarFilter = ""
 
   // Shared ZCode preferences (~/.zcode/v2/setting.json)
@@ -45,6 +46,15 @@ public final class AppViewModel {
   public var directEndpoint: String
   public var directModel: String
   public var directAPIKey: String
+  public var reasoningEffort: ReasoningEffort
+
+  // Coding Plan Usage Remaining Quota (Z.AI / BigModel)
+  public var quotaSnapshot: CodingPlanQuotaSnapshot?
+  public var isLoadingQuota = false
+  public var quotaError: String?
+
+  // Pending composer file/image attachments
+  public var pendingAttachments: [PromptAttachment] = []
 
   // Native OAuth & Credential Import State (Zero Node)
   public var zaiAccount: ZCodeOAuthAccount?
@@ -57,8 +67,17 @@ public final class AppViewModel {
   public var projects: [WorkspaceProject] = []
   public var selectedWorkspacePath: String = ""
   public var tasks: [TaskRecord] = []
+  public var tasksByWorkspace: [String: [TaskRecord]] = [:]
+  public var expandedProjectPaths: Set<String> = []
   public var selectedTaskID: String?
   private var activeNativeSessionID: String = "native_\(UUID().uuidString)"
+
+  // New Project sheet state
+  public var showNewProjectSheet = false
+  public var newProjectName = ""
+  public var newProjectParentPath = ""
+  public var newProjectInitGit = true
+  public var newProjectError: String?
 
   // Conversation state
   public var messages: [ChatMessage] = []
@@ -109,12 +128,17 @@ public final class AppViewModel {
     let initialModel = defaults.string(forKey: "zcode.mac.directModel") ?? savedProvider.defaultModel
     self.directModel = initialModel
     self.directAPIKey = KeychainSecretStore.load(account: "direct_api_key_\(savedProvider.rawValue)") ?? ""
+    self.reasoningEffort = defaults.string(forKey: "zcode.mac.reasoningEffort")
+      .flatMap(ReasoningEffort.init(rawValue:)) ?? .off
 
     self.zaiAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .zai)
     self.bigmodelAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .bigmodel)
     self.contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: initialModel)
 
     reloadFromDisk()
+    if savedProvider.oauthProvider != nil && hasActiveCredentials {
+      refreshCodingPlanQuota(force: false)
+    }
   }
 
   public var hasActiveCredentials: Bool {
@@ -192,9 +216,93 @@ public final class AppViewModel {
     }
   }
 
+  public func setReasoningEffort(_ effort: ReasoningEffort) {
+    reasoningEffort = effort
+    defaults.set(effort.rawValue, forKey: "zcode.mac.reasoningEffort")
+  }
+
+  // MARK: - Composer File & Image Attachments
+
+  public func attachFilesPanel() {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = false
+    panel.canChooseFiles = true
+    panel.allowsMultipleSelection = true
+    panel.prompt = "Attach"
+    panel.message = "Attach source files, Markdown docs, or images to your prompt"
+    if !selectedWorkspacePath.isEmpty {
+      panel.directoryURL = URL(fileURLWithPath: selectedWorkspacePath, isDirectory: true)
+    }
+    if panel.runModal() == .OK {
+      for url in panel.urls {
+        let std = url.standardizedFileURL
+        guard !pendingAttachments.contains(where: { $0.url == std }) else { continue }
+        pendingAttachments.append(PromptAttachment(url: std))
+      }
+    }
+  }
+
+  public func removeAttachment(id: String) {
+    pendingAttachments.removeAll { $0.id == id }
+  }
+
+  // MARK: - Coding Plan Usage Remaining Quota
+
+  public func refreshCodingPlanQuota(force: Bool = false) {
+    if !force, let existing = quotaSnapshot, Date().timeIntervalSince(existing.fetchedAt) < 60 {
+      return
+    }
+    guard let oauth = directProvider.oauthProvider else {
+      quotaSnapshot = nil
+      quotaError = "Switch to Z.AI or BigModel Coding Plan to view Usage Remaining."
+      return
+    }
+    let manualKey = directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    let provider = directProvider
+    isLoadingQuota = true
+    quotaError = nil
+
+    Task {
+      do {
+        let key: String?
+        if !manualKey.isEmpty {
+          key = manualKey
+        } else if let loginToken = ZCodeNativeAuthStore.loadOAuthAccessToken(provider: oauth) {
+          key = try await patResolver.resolvePAT(provider: oauth, loginToken: loginToken, forceRefresh: false)
+        } else {
+          key = ZCodeNativeAuthStore.resolveEnvAPIKey(for: provider)
+        }
+
+        guard let resolvedKey = key, !resolvedKey.isEmpty else {
+          quotaSnapshot = nil
+          quotaError = "Sign in to \(oauth.displayName) in Settings to load Usage Remaining."
+          isLoadingQuota = false
+          return
+        }
+
+        let snapshot = try await CodingPlanQuotaClient.fetchQuota(provider: oauth, apiKey: resolvedKey)
+        quotaSnapshot = snapshot
+        quotaError = nil
+      } catch {
+        quotaError = error.localizedDescription
+      }
+      isLoadingQuota = false
+    }
+  }
+
   public var filteredTasks: [TaskRecord] {
     let query = sidebarFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return tasks.filter { task in
+      guard !task.archived else { return false }
+      if query.isEmpty { return true }
+      return task.title.lowercased().contains(query) || task.workspacePath.lowercased().contains(query)
+    }
+  }
+
+  public func filteredTasks(forWorkspace path: String) -> [TaskRecord] {
+    let query = sidebarFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let list = tasksByWorkspace[path] ?? []
+    return list.filter { task in
       guard !task.archived else { return false }
       if query.isEmpty { return true }
       return task.title.lowercased().contains(query) || task.workspacePath.lowercased().contains(query)
@@ -208,16 +316,43 @@ public final class AppViewModel {
 
   public func reloadFromDisk() {
     preferences = settingsStore.load()
-    var loadedProjects = taskStore.loadProjects()
+    let hiddenPaths = nativeSessionStore.loadHiddenProjectPaths()
+    let nativeProjects = nativeSessionStore.loadProjects()
+    var loadedProjects: [WorkspaceProject] = []
+    var seenPaths = Set<String>()
 
-    // Merge recentProjects from setting.json if not already present in SQLite.
-    let existingPaths = Set(loadedProjects.map(\.rootPath))
-    for path in preferences.recentProjects where !existingPaths.contains(path) && FileManager.default.fileExists(atPath: path) {
+    // 1. Native persisted projects take precedence (preserve custom pin state)
+    for proj in nativeProjects {
+      let std = URL(fileURLWithPath: proj.rootPath).standardizedFileURL.path
+      guard !hiddenPaths.contains(std), FileManager.default.fileExists(atPath: std), !seenPaths.contains(std) else {
+        continue
+      }
+      seenPaths.insert(std)
+      loadedProjects.append(WorkspaceProject(id: proj.id, name: proj.name, rootPath: std, pinned: proj.pinned))
+    }
+
+    // 2. Read-only projects from ~/.zcode/v2/tasks-index.sqlite
+    for proj in taskStore.loadProjects() {
+      let std = URL(fileURLWithPath: proj.rootPath).standardizedFileURL.path
+      guard !hiddenPaths.contains(std), FileManager.default.fileExists(atPath: std), !seenPaths.contains(std) else {
+        continue
+      }
+      seenPaths.insert(std)
+      loadedProjects.append(WorkspaceProject(id: proj.id, name: proj.name, rootPath: std, pinned: proj.pinned))
+    }
+
+    // 3. Merge recentProjects from setting.json if not already present
+    for path in preferences.recentProjects {
+      let std = URL(fileURLWithPath: path).standardizedFileURL.path
+      guard !hiddenPaths.contains(std), FileManager.default.fileExists(atPath: std), !seenPaths.contains(std) else {
+        continue
+      }
+      seenPaths.insert(std)
       loadedProjects.append(
         WorkspaceProject(
-          id: "recent:\(path)",
-          name: URL(fileURLWithPath: path).lastPathComponent,
-          rootPath: path
+          id: "recent:\(std)",
+          name: URL(fileURLWithPath: std).lastPathComponent,
+          rootPath: std
         )
       )
     }
@@ -229,26 +364,35 @@ public final class AppViewModel {
       )
     }
 
+    loadedProjects.sort { a, b in
+      if a.pinned != b.pinned { return a.pinned }
+      return false
+    }
     projects = loadedProjects
-    if selectedWorkspacePath.isEmpty {
+
+    if selectedWorkspacePath.isEmpty || !FileManager.default.fileExists(atPath: selectedWorkspacePath) {
       if let last = preferences.lastActiveWorkspace, FileManager.default.fileExists(atPath: last) {
-        selectedWorkspacePath = last
+        selectedWorkspacePath = URL(fileURLWithPath: last).standardizedFileURL.path
       } else {
         selectedWorkspacePath = loadedProjects.first?.rootPath ?? FileManager.default.currentDirectoryPath
       }
     }
 
+    expandedProjectPaths.insert(selectedWorkspacePath)
+    reloadAllProjectTasks()
     selectWorkspace(selectedWorkspacePath)
     refreshBenchmark()
   }
 
   public func selectWorkspace(_ path: String) {
-    selectedWorkspacePath = path
-    reloadTasksForWorkspace(path)
-    discoveredCLI = ZCodeCLIBridge.discoverEndpoint(workspacePath: path)
+    let std = URL(fileURLWithPath: path).standardizedFileURL.path
+    selectedWorkspacePath = std
+    expandedProjectPaths.insert(std)
+    reloadTasksForWorkspace(std)
+    discoveredCLI = ZCodeCLIBridge.discoverEndpoint(workspacePath: std)
     refreshWorkspaceSnapshot()
     refreshWorkspaceFiles()
-    preferences.lastActiveWorkspace = path
+    preferences.lastActiveWorkspace = std
     persistPreferences()
 
     if showTerminal {
@@ -256,16 +400,33 @@ public final class AppViewModel {
     }
   }
 
-  private func reloadTasksForWorkspace(_ path: String) {
-    let nativeTasks = nativeSessionStore.loadSessions(workspacePath: path, limit: 30)
-    var indexedTasks = taskStore.loadTasks(workspacePath: path, limit: 40)
-    if nativeTasks.isEmpty && indexedTasks.isEmpty {
-      indexedTasks = taskStore.loadTasks(workspacePath: nil, limit: 40)
+  private func reloadAllProjectTasks() {
+    let allNative = nativeSessionStore.loadSessions(workspacePath: nil, limit: 200)
+    let allIndexed = taskStore.loadTasks(workspacePath: nil, limit: 200)
+    var grouped: [String: [TaskRecord]] = [:]
+    for task in allNative + allIndexed {
+      let key = URL(fileURLWithPath: task.workspacePath).standardizedFileURL.path
+      grouped[key, default: []].append(task)
     }
-    tasks = (nativeTasks + indexedTasks).sorted { a, b in
+    for (key, list) in grouped {
+      grouped[key] = list.sorted { a, b in
+        if a.pinned != b.pinned { return a.pinned }
+        return a.updatedAt > b.updatedAt
+      }
+    }
+    tasksByWorkspace = grouped
+  }
+
+  private func reloadTasksForWorkspace(_ path: String) {
+    let std = URL(fileURLWithPath: path).standardizedFileURL.path
+    let nativeTasks = nativeSessionStore.loadSessions(workspacePath: std, limit: 50)
+    let indexedTasks = taskStore.loadTasks(workspacePath: std, limit: 50)
+    let merged = (nativeTasks + indexedTasks).sorted { a, b in
       if a.pinned != b.pinned { return a.pinned }
       return a.updatedAt > b.updatedAt
     }
+    tasksByWorkspace[std] = merged
+    tasks = merged
   }
 
   public func openWorkspacePanel() {
@@ -273,18 +434,144 @@ public final class AppViewModel {
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
     panel.allowsMultipleSelection = false
-    panel.prompt = "Open Workspace"
-    panel.message = "Choose a local project folder for ZCode"
+    panel.prompt = "Open Project"
+    panel.message = "Choose an existing local project folder to add to ZCode Native"
     if panel.runModal() == .OK, let url = panel.url {
       let path = url.standardizedFileURL.path
+      let name = url.lastPathComponent
+      try? nativeSessionStore.upsertProject(name: name, rootPath: path, pinned: false)
       if !projects.contains(where: { $0.rootPath == path }) {
         projects.insert(
-          WorkspaceProject(id: "local:\(path)", name: url.lastPathComponent, rootPath: path),
+          WorkspaceProject(id: "native:\(path)", name: name, rootPath: path),
           at: 0
         )
       }
       selectWorkspace(path)
     }
+  }
+
+  public func presentNewProjectSheet() {
+    newProjectName = ""
+    newProjectError = nil
+    newProjectInitGit = true
+    if !selectedWorkspacePath.isEmpty {
+      newProjectParentPath = URL(fileURLWithPath: selectedWorkspacePath).deletingLastPathComponent().path
+    } else {
+      newProjectParentPath = FileManager.default.homeDirectoryForCurrentUser.path
+    }
+    showNewProjectSheet = true
+  }
+
+  public func browseNewProjectParentPanel() {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.allowsMultipleSelection = false
+    panel.prompt = "Choose Parent Folder"
+    if !newProjectParentPath.isEmpty {
+      panel.directoryURL = URL(fileURLWithPath: newProjectParentPath, isDirectory: true)
+    }
+    if panel.runModal() == .OK, let url = panel.url {
+      newProjectParentPath = url.standardizedFileURL.path
+    }
+  }
+
+  public func createNewProject() {
+    let trimmedName = newProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedName.isEmpty else {
+      newProjectError = "Enter a project folder name."
+      return
+    }
+    guard !trimmedName.contains("/") && trimmedName != "." && trimmedName != ".." else {
+      newProjectError = "Project name cannot contain '/' or relative path segments."
+      return
+    }
+    let parent = newProjectParentPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !parent.isEmpty else {
+      newProjectError = "Choose a parent folder."
+      return
+    }
+
+    let projectURL = URL(fileURLWithPath: parent, isDirectory: true)
+      .appendingPathComponent(trimmedName, isDirectory: true)
+      .standardizedFileURL
+    let fm = FileManager.default
+    do {
+      try fm.createDirectory(at: projectURL, withIntermediateDirectories: true)
+      if newProjectInitGit && !fm.fileExists(atPath: projectURL.appendingPathComponent(".git").path) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        proc.arguments = ["init", "-q"]
+        proc.currentDirectoryURL = projectURL
+        try? proc.run()
+        proc.waitUntilExit()
+      }
+      try nativeSessionStore.upsertProject(name: trimmedName, rootPath: projectURL.path, pinned: false)
+      showNewProjectSheet = false
+      newProjectError = nil
+      if !projects.contains(where: { $0.rootPath == projectURL.path }) {
+        projects.insert(
+          WorkspaceProject(id: "native:\(projectURL.path)", name: trimmedName, rootPath: projectURL.path),
+          at: 0
+        )
+      }
+      startNewTask(inWorkspace: projectURL.path)
+    } catch {
+      newProjectError = "Could not create project: \(error.localizedDescription)"
+    }
+  }
+
+  public func startNewTask(inWorkspace path: String) {
+    cancelGeneration()
+    let std = URL(fileURLWithPath: path).standardizedFileURL.path
+    if selectedWorkspacePath != std {
+      selectWorkspace(std)
+    } else {
+      expandedProjectPaths.insert(std)
+    }
+    selectedTaskID = nil
+    activeNativeSessionID = "native_\(UUID().uuidString)"
+    messages = []
+    contextUsage = ContextUsageState(contextWindow: DirectProviderKind.contextWindow(forModel: directModel))
+    statusBanner = nil
+    activeSection = .chat
+  }
+
+  public func toggleProjectExpanded(_ path: String) {
+    let std = URL(fileURLWithPath: path).standardizedFileURL.path
+    if expandedProjectPaths.contains(std) {
+      expandedProjectPaths.remove(std)
+    } else {
+      expandedProjectPaths.insert(std)
+      reloadTasksForWorkspace(std)
+    }
+  }
+
+  public func togglePinProject(_ project: WorkspaceProject) {
+    nativeSessionStore.setProjectPinned(rootPath: project.rootPath, name: project.name, pinned: !project.pinned)
+    reloadFromDisk()
+  }
+
+  public func removeProjectFromSidebar(_ project: WorkspaceProject) {
+    nativeSessionStore.removeProject(rootPath: project.rootPath, name: project.name)
+    projects.removeAll { $0.rootPath == project.rootPath }
+    expandedProjectPaths.remove(project.rootPath)
+    if selectedWorkspacePath == project.rootPath, let next = projects.first {
+      selectWorkspace(next.rootPath)
+    }
+  }
+
+  public func revealInFinder(_ path: String) {
+    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+  }
+
+  public func deleteNativeTask(_ task: TaskRecord) {
+    guard task.source == .native else { return }
+    nativeSessionStore.deleteSession(sessionID: task.id)
+    if selectedTaskID == task.id {
+      startNewConversation()
+    }
+    reloadTasksForWorkspace(task.workspacePath)
   }
 
   // MARK: - Native OAuth Sign-In & Credential Import (Zero Node)
@@ -572,15 +859,57 @@ public final class AppViewModel {
 
   public func sendComposerPrompt() {
     let prompt = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !prompt.isEmpty, !isGenerating else { return }
+    guard (!prompt.isEmpty || !pendingAttachments.isEmpty), !isGenerating else { return }
     composerText = ""
-    sendPrompt(prompt)
+    let effectivePrompt = prompt.isEmpty ? "Please inspect the attached file(s)." : prompt
+    sendPrompt(effectivePrompt)
   }
 
   public func sendPrompt(_ prompt: String) {
     activeSection = .chat
     statusBanner = nil
-    messages.append(ChatMessage(role: .user, text: prompt))
+
+    // Consume pending attachments (text files injected as bounded context; images sent as base64 blocks)
+    let attachments = pendingAttachments
+    pendingAttachments = []
+
+    var attachedTextBlocks: [String] = []
+    var attachedImages: [AttachedImagePayload] = []
+    let maxTextBytes = 32_000
+    let maxImageBytes = 8_000_000
+
+    for item in attachments {
+      if item.isImage {
+        if let data = try? Data(contentsOf: item.url), data.count <= maxImageBytes {
+          attachedImages.append(
+            AttachedImagePayload(mimeType: item.mimeType, base64Data: data.base64EncodedString())
+          )
+        }
+      } else if let text = try? String(contentsOf: item.url, encoding: .utf8) {
+        let clipped: String
+        if text.utf8.count > maxTextBytes {
+          let prefix = String(data: Data(text.utf8.prefix(maxTextBytes)), encoding: .utf8) ?? String(text.prefix(maxTextBytes))
+          clipped = prefix + "\n… (truncated to 32 KB)"
+        } else {
+          clipped = text
+        }
+        attachedTextBlocks.append("<attached_file name=\"\(item.displayName)\" path=\"\(item.url.path)\">\n\(clipped)\n</attached_file>")
+      }
+    }
+
+    let displayPrompt: String
+    if attachments.isEmpty {
+      displayPrompt = prompt
+    } else {
+      let names = attachments.map { "`\($0.displayName)`" }.joined(separator: ", ")
+      displayPrompt = "\(prompt)\n\n_Attached: \(names)_"
+    }
+
+    let wirePrompt = attachedTextBlocks.isEmpty
+      ? prompt
+      : "\(prompt)\n\n" + attachedTextBlocks.joined(separator: "\n\n")
+
+    messages.append(ChatMessage(role: .user, text: displayPrompt))
 
     // Built-in instant native commands (zero network latency)
     if prompt.hasPrefix("!") {
@@ -673,10 +1002,14 @@ public final class AppViewModel {
     let currentInteractionMode = interactionMode
     let cliEndpoint = discoveredCLI ?? ZCodeCLIBridge.discoverEndpoint(workspacePath: workspace)
     let snapshot = workspaceSnapshot ?? WorkspaceSnapshotter.capture(workspacePath: workspace)
-    let historySnapshot = Array(messages.dropLast())
+    var historySnapshot = Array(messages.dropLast())
+    if !attachedTextBlocks.isEmpty, let lastIdx = historySnapshot.indices.last, historySnapshot[lastIdx].role == .user {
+      historySnapshot[lastIdx].text = wirePrompt
+    }
     let provider = directProvider
     let endpointURL = directEndpoint
     let model = directModel
+    let effort = reasoningEffort
     let manualAPIKey = directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
 
     activeStreamTask = Task {
@@ -727,10 +1060,11 @@ public final class AppViewModel {
           do {
             try await executePureSwiftAgent(
               assistantID: assistantID,
-              config: DirectLLMConfig(provider: provider, endpointURL: endpointURL, model: model, apiKey: apiKey),
+              config: DirectLLMConfig(provider: provider, endpointURL: endpointURL, model: model, apiKey: apiKey, reasoningEffort: effort),
               workspace: workspace,
               snapshot: snapshot,
               history: historySnapshot,
+              attachedImages: attachedImages,
               tokenMode: tokenMode,
               interactionMode: currentInteractionMode
             )
@@ -747,10 +1081,11 @@ public final class AppViewModel {
             }
             try await executePureSwiftAgent(
               assistantID: assistantID,
-              config: DirectLLMConfig(provider: provider, endpointURL: endpointURL, model: model, apiKey: refreshedKey),
+              config: DirectLLMConfig(provider: provider, endpointURL: endpointURL, model: model, apiKey: refreshedKey, reasoningEffort: effort),
               workspace: workspace,
               snapshot: snapshot,
               history: historySnapshot,
+              attachedImages: attachedImages,
               tokenMode: tokenMode,
               interactionMode: currentInteractionMode
             )
@@ -797,6 +1132,7 @@ public final class AppViewModel {
     workspace: String,
     snapshot: WorkspaceSnapshot,
     history: [ChatMessage],
+    attachedImages: [AttachedImagePayload],
     tokenMode: TokenOptimizationMode,
     interactionMode: AgentInteractionMode
   ) async throws {
@@ -805,6 +1141,7 @@ public final class AppViewModel {
       workspacePath: workspace,
       workspaceSnapshot: snapshot,
       history: history,
+      attachedImages: attachedImages,
       tokenMode: tokenMode,
       interactionMode: interactionMode
     )
@@ -914,6 +1251,9 @@ public final class AppViewModel {
     activeStreamTask = nil
     if persist {
       persistActiveNativeSession()
+      if directProvider.oauthProvider != nil && hasActiveCredentials {
+        refreshCodingPlanQuota(force: true)
+      }
     }
   }
 

@@ -887,3 +887,113 @@ public enum ZCodeNativeAuthStore {
     return nil
   }
 }
+
+// MARK: - Coding Plan Usage Remaining Quota Client
+
+public enum CodingPlanQuotaError: Error, LocalizedError, Equatable {
+  case unsupportedProvider
+  case httpStatus(Int)
+  case invalidResponse
+
+  public var errorDescription: String? {
+    switch self {
+    case .unsupportedProvider:
+      return "Usage Remaining is available for Z.AI and BigModel Coding Plan accounts."
+    case .httpStatus(let code):
+      return "Quota check failed (HTTP \(code))."
+    case .invalidResponse:
+      return "Unexpected response from Coding Plan quota endpoint."
+    }
+  }
+}
+
+/// Pure Swift client for `GET {origin}/api/monitor/usage/quota/limit`
+/// (bare `Authorization: <PAT or API Key>`, no `Bearer` prefix).
+public enum CodingPlanQuotaClient {
+  public static func fetchQuota(
+    provider: ZCodeOAuthProvider,
+    apiKey: String,
+    session: URLSession = .shared
+  ) async throws -> CodingPlanQuotaSnapshot {
+    let cleaned = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+      .replacingOccurrences(of: "^Bearer\\s+", with: "", options: [.regularExpression, .caseInsensitive])
+    guard let url = URL(string: "\(provider.apiOrigin)/api/monitor/usage/quota/limit") else {
+      throw CodingPlanQuotaError.invalidResponse
+    }
+
+    var request = URLRequest(url: url)
+    request.httpMethod = "GET"
+    request.timeoutInterval = 15
+    // ZCode quota API expects the bare Coding Plan API key / PAT with NO "Bearer " prefix.
+    request.setValue(cleaned, forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+    let (body, response) = try await session.data(for: request)
+    guard let http = response as? HTTPURLResponse else {
+      throw CodingPlanQuotaError.invalidResponse
+    }
+    guard (200...299).contains(http.statusCode) else {
+      throw CodingPlanQuotaError.httpStatus(http.statusCode)
+    }
+    return try parseQuotaResponse(body)
+  }
+
+  /// Parses Z.AI / BigModel Coding Plan quota response JSON into the 3 UI buckets.
+  public static func parseQuotaResponse(_ data: Data, now: Date = Date()) throws -> CodingPlanQuotaSnapshot {
+    guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      throw CodingPlanQuotaError.invalidResponse
+    }
+    let container = (root["data"] as? [String: Any]) ?? root
+    guard let limits = container["limits"] as? [[String: Any]] else {
+      throw CodingPlanQuotaError.invalidResponse
+    }
+
+    var fiveHours: CodingPlanQuotaBucket?
+    var weekly: CodingPlanQuotaBucket?
+    var mcp: CodingPlanQuotaBucket?
+
+    for item in limits {
+      let type = (item["type"] as? String) ?? ""
+      let unit = (item["unit"] as? NSNumber)?.intValue
+      let number = (item["number"] as? NSNumber)?.intValue
+      let usedPct = (item["percentage"] as? NSNumber)?.doubleValue ?? 0
+      let remainingPct = max(0, min(100, 100.0 - usedPct))
+
+      var resetDate: Date?
+      if let rawReset = (item["nextResetTime"] as? NSNumber)?.doubleValue, rawReset > 0 {
+        let sec = rawReset > 10_000_000_000 ? rawReset / 1000.0 : rawReset
+        resetDate = Date(timeIntervalSince1970: sec)
+      }
+
+      if type == "TOKENS_LIMIT" && unit == 3 && number == 5 {
+        fiveHours = CodingPlanQuotaBucket(
+          id: "fiveHours",
+          title: "5 hours",
+          remainingPercentage: remainingPct,
+          nextResetTime: resetDate
+        )
+      } else if type == "TOKENS_LIMIT" && unit == 6 {
+        weekly = CodingPlanQuotaBucket(
+          id: "weekly",
+          title: "Weekly",
+          remainingPercentage: remainingPct,
+          nextResetTime: resetDate
+        )
+      } else if (type == "TIME_LIMIT" && unit == 5 && number == 1) || type == "MCP_USAGE_LIMIT" {
+        mcp = CodingPlanQuotaBucket(
+          id: "mcp",
+          title: "ZCode MCP",
+          remainingPercentage: remainingPct,
+          nextResetTime: resetDate
+        )
+      }
+    }
+
+    return CodingPlanQuotaSnapshot(
+      fiveHours: fiveHours,
+      weekly: weekly,
+      mcp: mcp,
+      fetchedAt: now
+    )
+  }
+}

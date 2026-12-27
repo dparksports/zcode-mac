@@ -194,6 +194,7 @@ public enum NativeAgentEngine {
     workspacePath: String,
     workspaceSnapshot: WorkspaceSnapshot?,
     history: [ChatMessage],
+    attachedImages: [AttachedImagePayload] = [],
     tokenMode: TokenOptimizationMode,
     interactionMode: AgentInteractionMode,
     maxTurns: Int = 16,
@@ -223,6 +224,12 @@ public enum NativeAgentEngine {
             case .system:
               return nil
             }
+          }
+          if !attachedImages.isEmpty, let lastUserIdx = wireMessages.lastIndex(where: {
+            if case .user = $0 { return true }
+            return false
+          }), case .user(let lastText, _) = wireMessages[lastUserIdx] {
+            wireMessages[lastUserIdx] = .user(lastText, images: attachedImages)
           }
 
           var totalTurns = 0

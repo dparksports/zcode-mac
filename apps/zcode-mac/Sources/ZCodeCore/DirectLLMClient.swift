@@ -6,19 +6,22 @@ public struct DirectLLMConfig: Sendable, Equatable {
   public var model: String
   public var apiKey: String
   public var maxTokens: Int
+  public var reasoningEffort: ReasoningEffort
 
   public init(
     provider: DirectProviderKind = .zaiCodingPlan,
     endpointURL: String? = nil,
     model: String? = nil,
     apiKey: String = "",
-    maxTokens: Int = 8192
+    maxTokens: Int = 8192,
+    reasoningEffort: ReasoningEffort = .off
   ) {
     self.provider = provider
     self.endpointURL = endpointURL ?? provider.defaultEndpoint
     self.model = model ?? provider.defaultModel
     self.apiKey = apiKey
     self.maxTokens = maxTokens
+    self.reasoningEffort = reasoningEffort
   }
 }
 
@@ -37,7 +40,7 @@ public struct ToolResultPayload: Sendable, Equatable {
 }
 
 public enum AgentWireMessage: Sendable, Equatable {
-  case user(String)
+  case user(String, images: [AttachedImagePayload] = [])
   case assistant(text: String, toolCalls: [ToolCallRequest])
   case toolResults([ToolResultPayload])
 }
@@ -455,8 +458,24 @@ public enum DirectLLMClient {
 
       let encodedMessages: [[String: Any]] = messages.compactMap { msg in
         switch msg {
-        case .user(let text):
-          return ["role": "user", "content": text]
+        case .user(let text, let images):
+          if images.isEmpty {
+            return ["role": "user", "content": text]
+          }
+          var blocks: [[String: Any]] = images.map { img in
+            [
+              "type": "image",
+              "source": [
+                "type": "base64",
+                "media_type": img.mimeType,
+                "data": img.base64Data,
+              ],
+            ]
+          }
+          if !text.isEmpty {
+            blocks.append(["type": "text", "text": text])
+          }
+          return ["role": "user", "content": blocks]
         case .assistant(let text, let toolCalls):
           var blocks: [[String: Any]] = []
           if !text.isEmpty {
@@ -485,9 +504,16 @@ public enum DirectLLMClient {
         }
       }
 
+      let effectiveMaxTokens: Int
+      if let budget = config.reasoningEffort.anthropicBudgetTokens {
+        effectiveMaxTokens = max(config.maxTokens, budget + 4096)
+      } else {
+        effectiveMaxTokens = config.maxTokens
+      }
+
       var body: [String: Any] = [
         "model": config.model,
-        "max_tokens": config.maxTokens,
+        "max_tokens": effectiveMaxTokens,
         "stream": true,
         "system": [
           [
@@ -498,6 +524,12 @@ public enum DirectLLMClient {
         ],
         "messages": encodedMessages,
       ]
+      if let budget = config.reasoningEffort.anthropicBudgetTokens {
+        body["thinking"] = [
+          "type": "enabled",
+          "budget_tokens": budget,
+        ]
+      }
       if !tools.isEmpty {
         body["tools"] = tools.enumerated().map { idx, tool in
           tool.toAnthropicDict(cacheControl: idx == tools.count - 1)
@@ -513,8 +545,22 @@ public enum DirectLLMClient {
       ]
       for msg in messages {
         switch msg {
-        case .user(let text):
-          encodedMessages.append(["role": "user", "content": text])
+        case .user(let text, let images):
+          if images.isEmpty {
+            encodedMessages.append(["role": "user", "content": text])
+          } else {
+            var parts: [[String: Any]] = []
+            if !text.isEmpty {
+              parts.append(["type": "text", "text": text])
+            }
+            for img in images {
+              parts.append([
+                "type": "image_url",
+                "image_url": ["url": "data:\(img.mimeType);base64,\(img.base64Data)"],
+              ])
+            }
+            encodedMessages.append(["role": "user", "content": parts])
+          }
         case .assistant(let text, let toolCalls):
           var entry: [String: Any] = ["role": "assistant", "content": text]
           if !toolCalls.isEmpty {
@@ -547,6 +593,9 @@ public enum DirectLLMClient {
         "stream_options": ["include_usage": true],
         "messages": encodedMessages,
       ]
+      if let effort = config.reasoningEffort.openAIReasoningEffort {
+        body["reasoning_effort"] = effort
+      }
       if !tools.isEmpty {
         body["tools"] = tools.map { $0.toOpenAIDict() }
       }
