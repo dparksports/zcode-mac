@@ -29,6 +29,12 @@ cp "$MAC_BIN" "$APP_BUNDLE/Contents/MacOS/ZCodeMac"
 cp "$CLI_BIN" "$APP_BUNDLE/Contents/MacOS/zcode-swift"
 strip -x "$APP_BUNDLE/Contents/MacOS/ZCodeMac" "$APP_BUNDLE/Contents/MacOS/zcode-swift" || true
 
+# Copy bundled plugin icons into Contents/Resources/PluginIcons
+PLUGIN_ICONS_SRC="$PKG_DIR/Sources/ZCodeMac/Resources/PluginIcons"
+if [ -d "$PLUGIN_ICONS_SRC" ]; then
+  cp -R "$PLUGIN_ICONS_SRC" "$APP_BUNDLE/Contents/Resources/PluginIcons"
+fi
+
 # Generate native AppIcon.icns from ZCode's 1024x1024 logo
 if [ -f "$ICON_SRC" ]; then
   ICONSET_DIR="$DIST_DIR/AppIcon.iconset"
