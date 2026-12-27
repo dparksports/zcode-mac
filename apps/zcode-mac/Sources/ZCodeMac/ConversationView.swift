@@ -1264,10 +1264,24 @@ private struct ContextUsagePopoverView: View {
             .monospacedDigit()
         }
         GridRow {
-          Text("Tool Bytes Saved").foregroundStyle(.secondary)
-          Text(ByteFormatter.format(viewModel.contextUsage.toolBytesSaved))
+          Text("Compaction Saved").foregroundStyle(.secondary)
+          Text(ByteFormatter.format(viewModel.contextUsage.totalBytesSaved))
             .foregroundStyle(.green)
             .monospacedDigit()
+        }
+        GridRow {
+          Text("Est. Tokens Saved").foregroundStyle(.secondary)
+          HStack(spacing: 5) {
+            Text(ByteFormatter.formatTokens(viewModel.contextUsage.estimatedTokensSaved))
+              .foregroundStyle(.green)
+              .fontWeight(.semibold)
+              .monospacedDigit()
+            if viewModel.contextUsage.estimatedSavingsRatio > 0.01 {
+              Text(String(format: "(%.0f%%)", viewModel.contextUsage.estimatedSavingsRatio * 100))
+                .foregroundStyle(.green)
+                .monospacedDigit()
+            }
+          }
         }
       }
       .font(.system(size: 12))

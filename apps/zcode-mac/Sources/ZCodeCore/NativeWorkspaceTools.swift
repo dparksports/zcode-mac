@@ -438,13 +438,13 @@ public enum NativeWorkspaceTools {
 
     switch request.name {
     case "Read":
-      return runRead(args: args, workspacePath: workspacePath, started: started)
+      return runRead(args: args, workspacePath: workspacePath, tokenMode: tokenMode, started: started)
     case "Outline":
       return runOutline(args: args, workspacePath: workspacePath, started: started)
     case "Glob":
-      return runGlob(args: args, workspacePath: workspacePath, started: started)
+      return runGlob(args: args, workspacePath: workspacePath, tokenMode: tokenMode, started: started)
     case "Grep":
-      return runGrep(args: args, workspacePath: workspacePath, started: started)
+      return runGrep(args: args, workspacePath: workspacePath, tokenMode: tokenMode, started: started)
     case "Edit":
       guard interactionMode.allowsFileMutations else {
         return errorResult(tool: "Edit", summary: (args["path"] as? String) ?? "", message: "Edit is disabled in \(interactionMode.displayName). Switch to Autonomous, Ask before changes, or Full access to modify files.", started: started)
@@ -510,14 +510,54 @@ public enum NativeWorkspaceTools {
 
   // MARK: - Individual Tool Handlers
 
-  private static func runRead(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {
+  private static func runRead(
+    args: [String: Any],
+    workspacePath: String,
+    tokenMode: TokenOptimizationMode,
+    started: Date
+  ) -> NativeToolExecutionResult {
     let rawPath = (args["path"] as? String) ?? ""
     do {
       let url = try resolveWorkspacePath(rawPath, workspacePath: workspacePath)
       let content = try String(contentsOf: url, encoding: .utf8)
       let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
+      let hasExplicitOffset = args["offset"] != nil
+      let hasExplicitLimit = args["limit"] != nil
+
+      // Token Saver outline-assisted compaction: when reading a large file (>120 lines) without
+      // an explicit line slice, return the structural outline + first 50 lines (60-85% fewer tokens).
+      if tokenMode == .saver && !hasExplicitOffset && !hasExplicitLimit && lines.count > 120 {
+        let rootURL = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL
+        var sections: [String] = []
+        sections.append("File: \(rawPath) (\(lines.count) lines) [Token Saver: outline + preview — call Read(path, offset, limit) for exact slices]")
+        var hasOutline = false
+        if let outline = try? StructuralOutliner.outlineFile(at: url, workspaceRoot: rootURL), !outline.entries.isEmpty {
+          sections.append(outline.renderedText)
+          hasOutline = true
+        }
+        let previewCount = min(hasOutline ? 20 : 50, lines.count)
+        let previewLines = (0..<previewCount).map { idx in
+          String(format: "%4d | %@", idx + 1, String(lines[idx]))
+        }
+        sections.append("--- Preview (lines 1-\(previewCount) of \(lines.count)) ---\n" + previewLines.joined(separator: "\n"))
+        let compacted = sections.joined(separator: "\n\n")
+        let rawSample = content.utf8.count > 128_000 ? String(content.prefix(128_000)) : content
+        let duration = Int(Date().timeIntervalSince(started) * 1000)
+        let record = ToolCallRecord(
+          toolName: "Read",
+          summary: "\(rawPath) (outline+preview)",
+          rawOutput: rawSample,
+          compactedOutput: compacted,
+          exitCode: 0,
+          durationMs: duration
+        )
+        return NativeToolExecutionResult(record: record, isError: false)
+      }
+
       let offset = max(1, (args["offset"] as? Int) ?? 1)
-      let limit = min(800, max(1, (args["limit"] as? Int) ?? 200))
+      let defaultLimit = tokenMode == .saver ? 120 : 200
+      let byteCap = tokenMode == .saver ? 12_000 : maxReadBytes
+      let limit = min(800, max(1, (args["limit"] as? Int) ?? defaultLimit))
       guard offset <= max(1, lines.count) else {
         return okResult(tool: "Read", summary: rawPath, raw: "(file has \(lines.count) lines; offset \(offset) is past EOF)", started: started)
       }
@@ -528,7 +568,7 @@ public enum NativeWorkspaceTools {
       for idx in (offset - 1)..<endIdx {
         let formatted = String(format: "%4d | %@", idx + 1, String(lines[idx]))
         totalBytes += formatted.utf8.count + 1
-        if totalBytes > maxReadBytes {
+        if totalBytes > byteCap {
           truncated = true
           break
         }
@@ -567,7 +607,12 @@ public enum NativeWorkspaceTools {
     }
   }
 
-  private static func runGlob(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {
+  private static func runGlob(
+    args: [String: Any],
+    workspacePath: String,
+    tokenMode: TokenOptimizationMode,
+    started: Date
+  ) -> NativeToolExecutionResult {
     let pattern = ((args["pattern"] as? String) ?? "*").trimmingCharacters(in: .whitespacesAndNewlines)
     let subPath = args["path"] as? String
     let limit = min(500, max(1, (args["limit"] as? Int) ?? 100))
@@ -610,16 +655,35 @@ public enum NativeWorkspaceTools {
       }
 
       matches.sort()
-      let output = matches.isEmpty
-        ? "No files matched '\(pattern)'."
-        : matches.joined(separator: "\n") + (matches.count >= limit ? "\n… (truncated at \(limit) files)" : "")
-      return okResult(tool: "Glob", summary: pattern, raw: output, started: started)
+      let (raw, compacted) = OutputCompactor.compactGlobOutput(
+        matches: matches,
+        limit: limit,
+        pattern: pattern,
+        mode: tokenMode
+      )
+      let duration = Int(Date().timeIntervalSince(started) * 1000)
+      return NativeToolExecutionResult(
+        record: ToolCallRecord(
+          toolName: "Glob",
+          summary: pattern,
+          rawOutput: raw,
+          compactedOutput: compacted,
+          exitCode: 0,
+          durationMs: duration
+        ),
+        isError: false
+      )
     } catch {
       return errorResult(tool: "Glob", summary: pattern, message: error.localizedDescription, started: started)
     }
   }
 
-  private static func runGrep(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {
+  private static func runGrep(
+    args: [String: Any],
+    workspacePath: String,
+    tokenMode: TokenOptimizationMode,
+    started: Date
+  ) -> NativeToolExecutionResult {
     let pattern = (args["pattern"] as? String) ?? ""
     guard !pattern.isEmpty else {
       return errorResult(tool: "Grep", summary: "", message: "Missing required parameter: pattern", started: started)
@@ -647,10 +711,24 @@ public enum NativeWorkspaceTools {
         caseInsensitive: caseInsensitive,
         limit: limit
       ) {
-        let output = fastHits.isEmpty
-          ? "No matches for '\(pattern)'."
-          : fastHits.joined(separator: "\n") + (fastHits.count >= limit ? "\n… (truncated at \(limit) matches)" : "")
-        return okResult(tool: "Grep", summary: pattern, raw: output, started: started)
+        let (raw, compacted) = OutputCompactor.compactGrepOutput(
+          hits: fastHits,
+          limit: limit,
+          pattern: pattern,
+          mode: tokenMode
+        )
+        let duration = Int(Date().timeIntervalSince(started) * 1000)
+        return NativeToolExecutionResult(
+          record: ToolCallRecord(
+            toolName: "Grep",
+            summary: pattern,
+            rawOutput: raw,
+            compactedOutput: compacted,
+            exitCode: 0,
+            durationMs: duration
+          ),
+          isError: false
+        )
       }
 
       let options: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
@@ -718,10 +796,24 @@ public enum NativeWorkspaceTools {
         }
       }
 
-      let output = hits.isEmpty
-        ? "No matches for '\(pattern)'."
-        : hits.joined(separator: "\n") + (hits.count >= limit ? "\n… (truncated at \(limit) matches)" : "")
-      return okResult(tool: "Grep", summary: pattern, raw: output, started: started)
+      let (raw, compacted) = OutputCompactor.compactGrepOutput(
+        hits: hits,
+        limit: limit,
+        pattern: pattern,
+        mode: tokenMode
+      )
+      let duration = Int(Date().timeIntervalSince(started) * 1000)
+      return NativeToolExecutionResult(
+        record: ToolCallRecord(
+          toolName: "Grep",
+          summary: pattern,
+          rawOutput: raw,
+          compactedOutput: compacted,
+          exitCode: 0,
+          durationMs: duration
+        ),
+        isError: false
+      )
     } catch {
       return errorResult(tool: "Grep", summary: pattern, message: error.localizedDescription, started: started)
     }

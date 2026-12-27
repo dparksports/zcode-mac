@@ -88,7 +88,8 @@ public enum NativeShellRunner {
             stdout: stdout,
             stderr: stderr,
             exitCode: exitCode,
-            workspacePath: workspacePath
+            workspacePath: workspacePath,
+            maxBytes: OutputCompactor.saverInlineBytes
           ).compactedText
         } else {
           modelOutput = rawCombined
@@ -207,9 +208,58 @@ public enum NativeAgentEvent: Sendable {
   case toolCallStarted(id: String, name: String)
   case toolResult(ToolCallRecord)
   case usage(input: Int, output: Int, cacheRead: Int, cacheWrite: Int)
+  case microcompacted(bytesReclaimed: Int)
   case turnLimitReached(turns: Int)
   case loopDetected(toolName: String, repeats: Int)
   case finished(turns: Int, toolCalls: Int)
+}
+
+/// Rolling in-loop compactor that prevents `O(T²)` input-token explosion during multi-turn tool loops
+/// by stubbing older `.toolResults` waves beyond the most recent `keepRecentToolWaves`.
+public enum WireHistoryCompactor {
+  public static func compactOldToolResults(
+    in wireMessages: inout [AgentWireMessage],
+    keepRecentToolWaves: Int = 2,
+    minBytesToCompact: Int = 600
+  ) -> Int {
+    var toolWaveIndices: [Int] = []
+    for (idx, msg) in wireMessages.enumerated() {
+      if case .toolResults = msg {
+        toolWaveIndices.append(idx)
+      }
+    }
+    guard toolWaveIndices.count > keepRecentToolWaves else { return 0 }
+    let compactableCount = toolWaveIndices.count - keepRecentToolWaves
+    var reclaimed = 0
+
+    for idx in toolWaveIndices.prefix(compactableCount) {
+      guard case .toolResults(let results) = wireMessages[idx] else { continue }
+      var changed = false
+      let updated: [ToolResultPayload] = results.map { res in
+        let rawBytes = res.content.utf8.count
+        guard rawBytes >= minBytesToCompact, !res.content.hasPrefix("[Compacted earlier ") else {
+          return res
+        }
+        let stub = "[Compacted earlier \(res.toolName) output: \(ByteFormatter.format(rawBytes)) omitted; re-run if needed]"
+        let saved = max(0, rawBytes - stub.utf8.count)
+        if saved > 0 {
+          reclaimed += saved
+          changed = true
+          return ToolResultPayload(
+            toolCallID: res.toolCallID,
+            toolName: res.toolName,
+            content: stub,
+            isError: res.isError
+          )
+        }
+        return res
+      }
+      if changed {
+        wireMessages[idx] = .toolResults(updated)
+      }
+    }
+    return reclaimed
+  }
 }
 
 /// Pure repeated-call detector that catches stuck tool loops without imposing a low hard step ceiling.
@@ -482,6 +532,13 @@ public enum NativeAgentEngine {
             }
 
             wireMessages.append(.toolResults(toolResults))
+
+            if tokenMode == .saver {
+              let reclaimed = WireHistoryCompactor.compactOldToolResults(in: &wireMessages)
+              if reclaimed > 0 {
+                continuation.yield(.microcompacted(bytesReclaimed: reclaimed))
+              }
+            }
 
             switch loopDetector.recordWave(turnToolCalls) {
             case .ok:

@@ -36,14 +36,33 @@ struct WorkspaceInspectorView: View {
             .labelsHidden()
 
             HStack {
-              Text("Session saved")
+              Text("Bytes compacted")
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
               Spacer()
-              Text(ByteFormatter.format(viewModel.contextUsage.toolBytesSaved))
+              Text(ByteFormatter.format(viewModel.contextUsage.totalBytesSaved))
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.green)
                 .monospacedDigit()
+            }
+
+            HStack {
+              Text("Est. tokens saved")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+              Spacer()
+              HStack(spacing: 4) {
+                Text(ByteFormatter.formatTokens(viewModel.contextUsage.estimatedTokensSaved))
+                  .font(.system(size: 11.5, weight: .semibold))
+                  .foregroundStyle(.green)
+                  .monospacedDigit()
+                if viewModel.contextUsage.estimatedSavingsRatio > 0.01 {
+                  Text(String(format: "(%.0f%%)", viewModel.contextUsage.estimatedSavingsRatio * 100))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.green)
+                    .monospacedDigit()
+                }
+              }
             }
           }
           .padding(4)

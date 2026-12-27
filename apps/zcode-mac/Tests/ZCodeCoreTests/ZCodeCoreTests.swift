@@ -1076,4 +1076,83 @@ struct ZCodeCoreTests {
     let matched = AppSettingsSection.sections(in: .agentCapabilities, matching: "mem")
     #expect(matched == [.memory])
   }
+
+  @Test("Token Saver v2 achieves >50% real byte reduction across Read, Grep, Glob, Bash, and WireHistoryCompactor")
+  func tokenSaverRealSavingsPercentage() async throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-saver-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir.appendingPathComponent("Sources/Feature"), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    // 1. Large Swift source file (>260 lines) — Read in Saver mode serves outline + preview
+    var swiftLines: [String] = ["import Foundation", ""]
+    for i in 1...45 {
+      swiftLines.append("public struct Service\(i) {")
+      swiftLines.append("  public let id = \(i)")
+      swiftLines.append("  public func processItem\(i)(_ value: String) -> String {")
+      swiftLines.append("    let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines)")
+      swiftLines.append("    return \"service_\(i)_\\(normalized)\"")
+      swiftLines.append("  }")
+      swiftLines.append("}")
+    }
+    let bigFile = tmpDir.appendingPathComponent("Sources/Feature/BigService.swift")
+    try swiftLines.joined(separator: "\n").write(to: bigFile, atomically: true, encoding: .utf8)
+
+    let readRes = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "r1", name: "Read", argumentsJSON: #"{"path":"Sources/Feature/BigService.swift"}"#),
+      workspacePath: tmpDir.path,
+      interactionMode: .plan,
+      tokenMode: .saver
+    )
+    #expect(!readRes.isError)
+    #expect(readRes.record.bytesSaved > 0)
+    let readSavingsPct = Double(readRes.record.bytesSaved) / Double(max(1, readRes.record.rawBytes))
+    #expect(readSavingsPct >= 0.40)
+
+    // 2. Grep grouping eliminates repeated file paths
+    let grepRes = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "g1", name: "Grep", argumentsJSON: #"{"pattern":"processItem"}"#),
+      workspacePath: tmpDir.path,
+      interactionMode: .plan,
+      tokenMode: .saver
+    )
+    #expect(!grepRes.isError)
+    #expect(grepRes.record.bytesSaved > 0)
+
+    // 3. Glob directory grouping
+    for i in 1...10 {
+      try "// file \(i)\n".write(
+        to: tmpDir.appendingPathComponent("Sources/Feature/Module\(i).swift"),
+        atomically: true,
+        encoding: .utf8
+      )
+    }
+    let globRes = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "gl1", name: "Glob", argumentsJSON: #"{"pattern":"**/*.swift"}"#),
+      workspacePath: tmpDir.path,
+      interactionMode: .plan,
+      tokenMode: .saver
+    )
+    #expect(!globRes.isError)
+    #expect(globRes.record.bytesSaved > 0)
+
+    // 4. Bash repetitive-line folding
+    let repeatedBash = (1...30).map { "-rw-r--r-- 1 user staff 4096 Dec 26 file_\($0).txt" }.joined(separator: "\n")
+    let bashCompacted = OutputCompactor.compact(stdout: repeatedBash, stderr: "", exitCode: 0, maxBytes: OutputCompactor.saverInlineBytes)
+    #expect(bashCompacted.bytesSaved > 500)
+
+    // 5. In-loop WireHistoryCompactor reclaims older tool waves beyond latest 2
+    let largePayload = String(repeating: "line of source code with context\n", count: 120)
+    var wire: [AgentWireMessage] = [.user("Investigate")]
+    for wave in 1...5 {
+      wire.append(.assistant(text: "Wave \(wave)", toolCalls: [ToolCallRequest(id: "c\(wave)", name: "Read", argumentsJSON: "{}")]))
+      wire.append(.toolResults([ToolResultPayload(toolCallID: "c\(wave)", toolName: "Read", content: largePayload, isError: false)]))
+    }
+    let reclaimed = WireHistoryCompactor.compactOldToolResults(in: &wire, keepRecentToolWaves: 2)
+    #expect(reclaimed > largePayload.utf8.count * 2)
+
+    let totalRaw = readRes.record.rawBytes + grepRes.record.rawBytes + globRes.record.rawBytes + bashCompacted.rawBytes + (largePayload.utf8.count * 5)
+    let totalSaved = readRes.record.bytesSaved + grepRes.record.bytesSaved + globRes.record.bytesSaved + bashCompacted.bytesSaved + reclaimed
+    let overallPct = Double(totalSaved) / Double(max(1, totalRaw))
+    #expect(overallPct >= 0.50)
+  }
 }

@@ -880,6 +880,7 @@ public struct ContextUsageState: Sendable, Equatable {
   public var contextWindow: Int
   public var totalRawToolBytes: Int
   public var totalCompactedToolBytes: Int
+  public var microcompactedBytesSaved: Int
 
   public static let longContextCompactThreshold = 150_000
 
@@ -899,6 +900,18 @@ public struct ContextUsageState: Sendable, Equatable {
   public var toolBytesSaved: Int {
     max(0, totalRawToolBytes - totalCompactedToolBytes)
   }
+  public var totalBytesSaved: Int {
+    toolBytesSaved + microcompactedBytesSaved
+  }
+  public var estimatedTokensSaved: Int {
+    (totalBytesSaved / 4) + cacheReadTokens
+  }
+  public var estimatedSavingsRatio: Double {
+    let saved = estimatedTokensSaved
+    let baseline = totalUsedTokens + saved
+    guard baseline > 0 else { return 0 }
+    return Double(saved) / Double(baseline)
+  }
 
   public init(
     inputTokens: Int = 0,
@@ -907,7 +920,8 @@ public struct ContextUsageState: Sendable, Equatable {
     cacheWriteTokens: Int = 0,
     contextWindow: Int = 200_000,
     totalRawToolBytes: Int = 0,
-    totalCompactedToolBytes: Int = 0
+    totalCompactedToolBytes: Int = 0,
+    microcompactedBytesSaved: Int = 0
   ) {
     self.inputTokens = inputTokens
     self.outputTokens = outputTokens
@@ -916,6 +930,7 @@ public struct ContextUsageState: Sendable, Equatable {
     self.contextWindow = contextWindow
     self.totalRawToolBytes = totalRawToolBytes
     self.totalCompactedToolBytes = totalCompactedToolBytes
+    self.microcompactedBytesSaved = microcompactedBytesSaved
   }
 }
 
