@@ -3,16 +3,25 @@ import Foundation
 import Observation
 import ZCodeCore
 
-public enum WorkspaceSection: String, CaseIterable, Identifiable {
+public enum WorkspaceSection: String, CaseIterable, Identifiable, Sendable {
   case chat
+  case automations
+  case plugins
+  case settings
   case telemetry
   case outline
 
   public var id: String { rawValue }
 
+  /// Primary toolbar tabs shown in the unified window toolbar.
+  public static let toolbarTabs: [WorkspaceSection] = [.chat, .telemetry, .outline]
+
   public var title: String {
     switch self {
     case .chat: return "Chat"
+    case .automations: return "Automations"
+    case .plugins: return "Plugin Marketplace"
+    case .settings: return "Settings"
     case .telemetry: return "Token Telemetry"
     case .outline: return "Code Outline"
     }
@@ -21,6 +30,9 @@ public enum WorkspaceSection: String, CaseIterable, Identifiable {
   public var symbolName: String {
     switch self {
     case .chat: return "bubble.left.and.text.bubble.right"
+    case .automations: return "calendar.badge.clock"
+    case .plugins: return "square.grid.2x2"
+    case .settings: return "gearshape"
     case .telemetry: return "gauge.with.dots.needle.67percent"
     case .outline: return "list.bullet.indent"
     }
@@ -92,7 +104,26 @@ public final class AppViewModel {
   public var showContextPopover = false
   public var showQuotaPopover = false
   public var showModePopover = false
+  public var showUserMenuPopover = false
+  public var showSidebarSearch = false
   public var sidebarFilter = ""
+
+  // In-app Settings sidebar & Appearance preferences
+  public var selectedSettingsSection: AppSettingsSection = .general
+  public var settingsSearchQuery = ""
+  public var appTheme: AppThemePreference = .system
+  public var interfaceZoom: InterfaceZoomLevel = .z100
+
+  // Plugins, Automations, Memory, Personalization & Discovered Capabilities
+  public var plugins: [NativePluginItem] = []
+  public var automations: [NativeAutomation] = []
+  public var memories: [NativeMemoryEntry] = []
+  public var personalizationText: String = ""
+  public var discoveredSkills: [DiscoveredCapabilityItem] = []
+  public var discoveredSubagents: [DiscoveredCapabilityItem] = []
+  public var discoveredMCPServers: [DiscoveredCapabilityItem] = []
+  public var gitWorktrees: [GitWorktreeInfo] = []
+  public var showNewAutomationSheet = false
 
   // Shared ZCode preferences (~/.zcode/v2/setting.json)
   public var preferences: ZCodeAppPreferences
@@ -168,10 +199,12 @@ public final class AppViewModel {
   private let settingsStore = ZCodeSettingsStore()
   private let taskStore = ZCodeTaskIndexStore()
   private let nativeSessionStore = NativeSessionStore()
+  private let capabilitiesStore = NativeCapabilitiesStore()
   private let patResolver = CodingPlanPATResolver()
   private var activeStreamTask: Task<Void, Never>?
   private var activeOAuthTask: Task<Void, Never>?
   private var activeSteeringInbox: SteeringInbox?
+  private var automationSchedulerTask: Task<Void, Never>?
 
   // 30 Hz (~33 ms) streaming delta coalescing buffers (not @Observable — zero SwiftUI work per token)
   @ObservationIgnored private var pendingTextDelta = ""
@@ -213,16 +246,220 @@ public final class AppViewModel {
     } else {
       self.maxAgentSteps = .steps64
     }
+    self.appTheme = defaults.string(forKey: "zcode.mac.appTheme")
+      .flatMap(AppThemePreference.init(rawValue:)) ?? .system
+    if defaults.object(forKey: "zcode.mac.interfaceZoom") != nil,
+      let savedZoom = InterfaceZoomLevel(rawValue: defaults.integer(forKey: "zcode.mac.interfaceZoom"))
+    {
+      self.interfaceZoom = savedZoom
+    } else {
+      self.interfaceZoom = .z100
+    }
 
     self.zaiAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .zai)
     self.bigmodelAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .bigmodel)
     self.contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: initialModel)
 
     reloadFromDisk()
+    reloadCapabilities()
+    startAutomationScheduler()
     if savedProvider.oauthProvider != nil && hasActiveCredentials {
       refreshCodingPlanQuota(force: false)
     }
     prewarmRuntimeConnection()
+  }
+
+  // MARK: - User Account, Appearance, In-App Settings, Plugins, Automations & Memory
+
+  public var activeUserDisplayName: String {
+    if let acct = zaiAccount ?? bigmodelAccount {
+      return acct.displayLabel
+    }
+    return NSFullUserName().isEmpty ? "Sign In…" : NSFullUserName()
+  }
+
+  public var activeUserInitial: String {
+    let name = activeUserDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+    return String((name.first ?? "Z")).uppercased()
+  }
+
+  public var activeUserID: String? {
+    (zaiAccount ?? bigmodelAccount)?.userID
+  }
+
+  public var activePlanBadge: String? {
+    quotaSnapshot?.planLevel?.capitalized
+  }
+
+  public func openInAppSettings(_ section: AppSettingsSection = .general) {
+    selectedSettingsSection = section
+    activeSection = .settings
+    showUserMenuPopover = false
+    refreshDiscoveredCapabilities()
+  }
+
+  public func returnToWorkspace() {
+    activeSection = .chat
+  }
+
+  public func setAppTheme(_ theme: AppThemePreference) {
+    appTheme = theme
+    defaults.set(theme.rawValue, forKey: "zcode.mac.appTheme")
+  }
+
+  public func setInterfaceZoom(_ zoom: InterfaceZoomLevel) {
+    interfaceZoom = zoom
+    defaults.set(zoom.rawValue, forKey: "zcode.mac.interfaceZoom")
+  }
+
+  public func copyActiveUserID() {
+    guard let id = activeUserID, !id.isEmpty else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(id, forType: .string)
+  }
+
+  public func disconnectActiveAccount() {
+    showUserMenuPopover = false
+    if zaiAccount != nil { signOutOAuth(provider: .zai) }
+    if bigmodelAccount != nil { signOutOAuth(provider: .bigmodel) }
+  }
+
+  public func reloadCapabilities() {
+    plugins = capabilitiesStore.loadPlugins()
+    automations = capabilitiesStore.loadAutomations()
+    memories = capabilitiesStore.loadMemories()
+    personalizationText = capabilitiesStore.loadPersonalization()
+    refreshDiscoveredCapabilities()
+  }
+
+  public func refreshDiscoveredCapabilities() {
+    let workspace = selectedWorkspacePath
+    Task.detached(priority: .utility) {
+      let skills = NativeCapabilitiesStore.discoverSkills(workspacePath: workspace)
+      let subagents = NativeCapabilitiesStore.discoverSubagents()
+      let mcps = NativeCapabilitiesStore.discoverMCPServers()
+      let worktrees = NativeCapabilitiesStore.listGitWorktrees(workspacePath: workspace)
+      await MainActor.run {
+        self.discoveredSkills = skills
+        self.discoveredSubagents = subagents
+        self.discoveredMCPServers = mcps
+        self.gitWorktrees = worktrees
+      }
+    }
+  }
+
+  public func togglePlugin(id: String) {
+    guard let idx = plugins.firstIndex(where: { $0.id == id }) else { return }
+    let next = !plugins[idx].isEnabled
+    plugins[idx].isEnabled = next
+    try? capabilitiesStore.setPluginEnabled(id: id, enabled: next)
+  }
+
+  public func openPluginQuickTask(id: String) {
+    guard let plugin = plugins.first(where: { $0.id == id }) else { return }
+    if !plugin.isEnabled {
+      togglePlugin(id: id)
+    }
+    startNewConversation()
+    composerDraft.text = plugin.tryPrompt
+  }
+
+  public func importLocalPluginPanel() {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.allowsMultipleSelection = false
+    panel.prompt = "Import Plugin Folder"
+    if panel.runModal() == .OK, let url = panel.url {
+      _ = try? capabilitiesStore.importLocalPlugin(from: url)
+      plugins = capabilitiesStore.loadPlugins()
+      refreshDiscoveredCapabilities()
+    }
+  }
+
+  public func createAutomation(
+    name: String,
+    workspacePath: String,
+    prompt: String,
+    schedule: AutomationSchedule
+  ) {
+    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedName.isEmpty, !trimmedPrompt.isEmpty else { return }
+    let item = NativeAutomation(
+      name: trimmedName,
+      workspacePath: workspacePath.isEmpty ? selectedWorkspacePath : workspacePath,
+      prompt: trimmedPrompt,
+      schedule: schedule,
+      isEnabled: true
+    )
+    try? capabilitiesStore.upsertAutomation(item)
+    automations = capabilitiesStore.loadAutomations()
+  }
+
+  public func toggleAutomation(id: String) {
+    guard let idx = automations.firstIndex(where: { $0.id == id }) else { return }
+    automations[idx].isEnabled.toggle()
+    try? capabilitiesStore.upsertAutomation(automations[idx])
+  }
+
+  public func deleteAutomation(id: String) {
+    try? capabilitiesStore.deleteAutomation(id: id)
+    automations.removeAll { $0.id == id }
+  }
+
+  public func runAutomationNow(id: String) {
+    guard let idx = automations.firstIndex(where: { $0.id == id }) else { return }
+    var item = automations[idx]
+    item.lastRunAt = Date()
+    item.lastRunStatus = "Running"
+    automations[idx] = item
+    try? capabilitiesStore.upsertAutomation(item)
+
+    if !item.workspacePath.isEmpty && FileManager.default.fileExists(atPath: item.workspacePath) {
+      startNewTask(inWorkspace: item.workspacePath)
+    } else {
+      startNewConversation()
+    }
+    sendPrompt(item.prompt)
+  }
+
+  private func startAutomationScheduler() {
+    automationSchedulerTask?.cancel()
+    automationSchedulerTask = Task { @MainActor [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(nanoseconds: 60_000_000_000)
+        guard !Task.isCancelled, let self, !self.isGenerating else { continue }
+        let now = Date()
+        for item in self.automations where item.isEnabled {
+          guard let interval = item.schedule.intervalSeconds else { continue }
+          let last = item.lastRunAt ?? item.createdAt
+          if now.timeIntervalSince(last) >= interval {
+            self.runAutomationNow(id: item.id)
+            break
+          }
+        }
+      }
+    }
+  }
+
+  public func savePersonalization(_ text: String) {
+    personalizationText = text
+    try? capabilitiesStore.savePersonalization(text)
+  }
+
+  public func addMemory(title: String, content: String, scope: String = "global") {
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let c = content.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !t.isEmpty, !c.isEmpty else { return }
+    let entry = NativeMemoryEntry(title: t, content: c, scope: scope)
+    try? capabilitiesStore.upsertMemory(entry)
+    memories = capabilitiesStore.loadMemories()
+  }
+
+  public func deleteMemory(id: String) {
+    try? capabilitiesStore.deleteMemory(id: id)
+    memories.removeAll { $0.id == id }
   }
 
   /// Silently warms DNS + TLS + HTTP/2 connection pool and caches the OAuth Coding Plan PAT
@@ -1450,6 +1687,9 @@ public final class AppViewModel {
   ) async throws {
     let steeringInbox = SteeringInbox()
     activeSteeringInbox = steeringInbox
+    let activePluginInstructions = plugins
+      .filter(\.isEnabled)
+      .map { "[\($0.name)] \($0.instructions)" }
     let stream = NativeAgentEngine.runAgentLoop(
       config: config,
       workspacePath: workspace,
@@ -1461,6 +1701,9 @@ public final class AppViewModel {
         guard let self else { return .deny(reason: "Session ended") }
         return await self.requestToolApproval(request)
       },
+      personalization: personalizationText,
+      activePluginInstructions: activePluginInstructions,
+      memories: memories,
       tokenMode: tokenMode,
       interactionMode: interactionMode,
       maxTurns: maxTurns

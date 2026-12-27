@@ -1027,4 +1027,53 @@ struct ZCodeCoreTests {
     }
     #expect(limitHit == 2)
   }
+
+  @Test("NativeCapabilitiesStore persists plugins, automations, memories, personalization, and settings search")
+  func capabilitiesStoreAndSettingsSearch() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-cap-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let store = NativeCapabilitiesStore(
+      databaseURL: tmpDir.appendingPathComponent("sessions.sqlite"),
+      nativeDirURL: tmpDir
+    )
+
+    // Plugins toggle persists
+    let initialPlugins = store.loadPlugins()
+    #expect(initialPlugins.contains { $0.id == "builtin.pdf" && $0.isEnabled })
+    try store.setPluginEnabled(id: "builtin.pdf", enabled: false)
+    let afterToggle = store.loadPlugins()
+    #expect(afterToggle.contains { $0.id == "builtin.pdf" && !$0.isEnabled })
+
+    // Automations CRUD
+    let auto = NativeAutomation(name: "Daily Audit", workspacePath: tmpDir.path, prompt: "Check status", schedule: .daily)
+    try store.upsertAutomation(auto)
+    #expect(store.loadAutomations().count == 1)
+    try store.deleteAutomation(id: auto.id)
+    #expect(store.loadAutomations().isEmpty)
+
+    // Memories CRUD + Personalization + Prompt injection
+    let mem = NativeMemoryEntry(title: "Test Command", content: "Use swift test")
+    try store.upsertMemory(mem)
+    #expect(store.loadMemories().count == 1)
+    try store.savePersonalization("Prefer concise Swift 6 code.")
+    #expect(store.loadPersonalization() == "Prefer concise Swift 6 code.")
+
+    let sysPrompt = NativePromptBuilder.buildSystemPrompt(
+      workspaceSnapshot: nil,
+      tokenMode: .saver,
+      interactionMode: .autonomous,
+      personalization: store.loadPersonalization(),
+      activePluginInstructions: ["[PDF] Extract page numbers."],
+      memories: store.loadMemories()
+    )
+    #expect(sysPrompt.contains("Prefer concise Swift 6 code."))
+    #expect(sysPrompt.contains("Test Command"))
+    #expect(sysPrompt.contains("[PDF] Extract page numbers."))
+
+    // In-app Settings search filter
+    let matched = AppSettingsSection.sections(in: .agentCapabilities, matching: "mem")
+    #expect(matched == [.memory])
+  }
 }

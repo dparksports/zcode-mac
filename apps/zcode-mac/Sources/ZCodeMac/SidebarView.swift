@@ -5,85 +5,329 @@ struct SidebarView: View {
   @Bindable var viewModel: AppViewModel
 
   var body: some View {
-    List {
-      Section {
-        ForEach(WorkspaceSection.allCases) { section in
-          Button {
-            viewModel.activeSection = section
-          } label: {
-            Label(section.title, systemImage: section.symbolName)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .padding(.vertical, 2)
+    if viewModel.activeSection == .settings {
+      settingsSidebar
+    } else {
+      workspaceSidebar
+    }
+  }
+
+  // MARK: - 3-Zone Workspace Sidebar (Top Actions · Task List & Projects · User & Settings Footer)
+
+  private var workspaceSidebar: some View {
+    VStack(spacing: 0) {
+      // Top Primary Actions
+      VStack(spacing: 3) {
+        Button {
+          viewModel.startNewConversation()
+        } label: {
+          HStack(spacing: 9) {
+            Image(systemName: "plus.bubble")
+              .font(.system(size: 13.5))
+              .frame(width: 18)
+            Text("New task")
+              .font(.system(size: 13, weight: .medium))
+            Spacer()
+            Text("⌘ N")
+              .font(.system(size: 11))
+              .foregroundStyle(.tertiary)
           }
-          .buttonStyle(.plain)
-          .listRowBackground(
-            viewModel.activeSection == section
-              ? RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.16))
-              : nil
+          .padding(.horizontal, 10)
+          .padding(.vertical, 7)
+          .contentShape(Rectangle())
+          .background(
+            RoundedRectangle(cornerRadius: 8)
+              .fill(Color.clear)
           )
         }
+        .buttonStyle(.plain)
+
+        topNavRow(title: "Automations", symbol: "calendar.badge.clock", section: .automations)
+        topNavRow(title: "Plugin Marketplace", symbol: "square.grid.2x2", section: .plugins)
+      }
+      .padding(.horizontal, 10)
+      .padding(.top, 10)
+      .padding(.bottom, 8)
+
+      Divider()
+        .opacity(0.5)
+
+      // Inline Task Search when toggled
+      if viewModel.showSidebarSearch {
+        HStack(spacing: 6) {
+          Image(systemName: "magnifyingglass")
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+          TextField("Filter tasks…", text: $viewModel.sidebarFilter)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12))
+          if !viewModel.sidebarFilter.isEmpty {
+            Button {
+              viewModel.sidebarFilter = ""
+            } label: {
+              Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+            }
+            .buttonStyle(.plain)
+          }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.06)))
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
       }
 
-      Section {
-        ForEach(viewModel.projects) { project in
-          projectGroup(project)
-        }
-
-        HStack(spacing: 12) {
-          Button {
-            viewModel.presentNewProjectSheet()
-          } label: {
-            Label("New Project…", systemImage: "folder.badge.plus")
-              .font(.system(size: 12))
-              .foregroundStyle(.secondary)
+      // Middle Scrollable Task List & Projects Tree
+      List {
+        Section {
+          ForEach(viewModel.projects) { project in
+            projectGroup(project)
           }
-          .buttonStyle(.plain)
 
-          Button {
-            viewModel.openWorkspacePanel()
-          } label: {
-            Label("Open Folder…", systemImage: "folder")
-              .font(.system(size: 12))
-              .foregroundStyle(.secondary)
-          }
-          .buttonStyle(.plain)
-        }
-        .padding(.top, 2)
-      } header: {
-        HStack {
-          Text("Projects & Tasks")
-          Spacer()
-          Menu {
+          HStack(spacing: 12) {
             Button {
               viewModel.presentNewProjectSheet()
             } label: {
               Label("New Project…", systemImage: "folder.badge.plus")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
             }
+            .buttonStyle(.plain)
+
             Button {
               viewModel.openWorkspacePanel()
             } label: {
-              Label("Open Existing Folder…", systemImage: "folder")
+              Label("Open Folder…", systemImage: "folder")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
             }
-            Divider()
-            Button {
-              viewModel.startNewConversation()
-            } label: {
-              Label("New Task in \(viewModel.activeWorkspaceName)", systemImage: "square.and.pencil")
-            }
-          } label: {
-            Image(systemName: "plus")
-              .font(.system(size: 11, weight: .semibold))
+            .buttonStyle(.plain)
           }
-          .menuStyle(.borderlessButton)
-          .fixedSize()
-          .help("Add Project or New Task")
+          .padding(.top, 2)
+        } header: {
+          HStack(spacing: 8) {
+            Text("Task list")
+              .font(.system(size: 11.5, weight: .semibold))
+              .foregroundStyle(.secondary)
+            Spacer()
+            Button {
+              viewModel.showSidebarSearch.toggle()
+              if !viewModel.showSidebarSearch {
+                viewModel.sidebarFilter = ""
+              }
+            } label: {
+              Image(systemName: "magnifyingglass")
+                .font(.system(size: 11))
+                .foregroundStyle(viewModel.showSidebarSearch ? Color.accentColor : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Search tasks")
+
+            Menu {
+              Button {
+                viewModel.presentNewProjectSheet()
+              } label: {
+                Label("New Project…", systemImage: "folder.badge.plus")
+              }
+              Button {
+                viewModel.openWorkspacePanel()
+              } label: {
+                Label("Open Existing Folder…", systemImage: "folder")
+              }
+              Divider()
+              Button {
+                viewModel.startNewConversation()
+              } label: {
+                Label("New Task in \(viewModel.activeWorkspaceName)", systemImage: "square.and.pencil")
+              }
+            } label: {
+              Image(systemName: "plus")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Add Project or New Task")
+          }
         }
       }
+      .listStyle(.sidebar)
+
+      Divider()
+        .opacity(0.5)
+
+      // Bottom Pinned User Profile & Settings Footer
+      HStack(spacing: 8) {
+        Button {
+          viewModel.showUserMenuPopover.toggle()
+        } label: {
+          HStack(spacing: 8) {
+            Text(viewModel.activeUserInitial)
+              .font(.system(size: 12, weight: .semibold))
+              .foregroundStyle(.white)
+              .frame(width: 24, height: 24)
+              .background(Circle().fill(Color.green.opacity(0.82)))
+
+            Text(viewModel.activeUserDisplayName)
+              .font(.system(size: 12.5, weight: .medium))
+              .lineLimit(1)
+              .truncationMode(.tail)
+
+            Spacer(minLength: 0)
+          }
+          .padding(.horizontal, 6)
+          .padding(.vertical, 5)
+          .contentShape(Rectangle())
+          .background(
+            RoundedRectangle(cornerRadius: 8)
+              .fill(viewModel.showUserMenuPopover ? Color.primary.opacity(0.08) : Color.clear)
+          )
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $viewModel.showUserMenuPopover, arrowEdge: .top) {
+          UserAccountPopoverView(viewModel: viewModel)
+        }
+
+        Button {
+          viewModel.openInAppSettings(.general)
+        } label: {
+          Image(systemName: "gearshape")
+            .font(.system(size: 13.5))
+            .foregroundStyle(.secondary)
+            .frame(width: 28, height: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Open Settings")
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 8)
     }
-    .listStyle(.sidebar)
-    .searchable(text: $viewModel.sidebarFilter, placement: .sidebar, prompt: "Filter tasks")
     .sheet(isPresented: $viewModel.showNewProjectSheet) {
       NewProjectSheetView(viewModel: viewModel)
+    }
+  }
+
+  private func topNavRow(title: String, symbol: String, section: WorkspaceSection) -> some View {
+    let isActive = viewModel.activeSection == section
+    return Button {
+      viewModel.activeSection = section
+    } label: {
+      HStack(spacing: 9) {
+        Image(systemName: symbol)
+          .font(.system(size: 13.5))
+          .frame(width: 18)
+        Text(title)
+          .font(.system(size: 13, weight: isActive ? .semibold : .medium))
+        Spacer()
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 7)
+      .contentShape(Rectangle())
+      .background(
+        RoundedRectangle(cornerRadius: 8)
+          .fill(isActive ? Color.primary.opacity(0.10) : Color.clear)
+      )
+    }
+    .buttonStyle(.plain)
+  }
+
+  // MARK: - In-App Settings Sidebar (Back to Workspace · Search · Basics / Agent capabilities / Data & stats)
+
+  private var settingsSidebar: some View {
+    VStack(spacing: 0) {
+      VStack(spacing: 8) {
+        Button {
+          viewModel.returnToWorkspace()
+        } label: {
+          HStack(spacing: 8) {
+            Image(systemName: "arrow.left")
+              .font(.system(size: 12, weight: .semibold))
+            Text("Back to workspace")
+              .font(.system(size: 12.5, weight: .medium))
+            Spacer()
+          }
+          .padding(.horizontal, 10)
+          .padding(.vertical, 7)
+          .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.08)))
+        }
+        .buttonStyle(.plain)
+
+        HStack(spacing: 6) {
+          Image(systemName: "magnifyingglass")
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+          TextField("Search settings", text: $viewModel.settingsSearchQuery)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12.5))
+          if !viewModel.settingsSearchQuery.isEmpty {
+            Button {
+              viewModel.settingsSearchQuery = ""
+            } label: {
+              Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+            }
+            .buttonStyle(.plain)
+          }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(
+          RoundedRectangle(cornerRadius: 8)
+            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+        )
+      }
+      .padding(.horizontal, 10)
+      .padding(.top, 10)
+      .padding(.bottom, 6)
+
+      ScrollView {
+        VStack(alignment: .leading, spacing: 14) {
+          ForEach(SettingsSectionCategory.allCases) { category in
+            let sections = AppSettingsSection.sections(in: category, matching: viewModel.settingsSearchQuery)
+            if !sections.isEmpty {
+              VStack(alignment: .leading, spacing: 2) {
+                Text(category.title)
+                  .font(.system(size: 11, weight: .semibold))
+                  .foregroundStyle(.secondary)
+                  .padding(.horizontal, 10)
+                  .padding(.bottom, 3)
+
+                ForEach(sections) { section in
+                  let isSelected = viewModel.selectedSettingsSection == section
+                  Button {
+                    viewModel.selectedSettingsSection = section
+                  } label: {
+                    HStack(spacing: 9) {
+                      Image(systemName: section.symbolName)
+                        .font(.system(size: 13))
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                        .frame(width: 18)
+                      Text(section.title)
+                        .font(.system(size: 13, weight: isSelected ? .medium : .regular))
+                        .foregroundStyle(.primary)
+                      Spacer()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6.5)
+                    .contentShape(Rectangle())
+                    .background(
+                      RoundedRectangle(cornerRadius: 8)
+                        .fill(isSelected ? Color.primary.opacity(0.10) : Color.clear)
+                    )
+                  }
+                  .buttonStyle(.plain)
+                }
+              }
+            }
+          }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+      }
     }
   }
 
@@ -298,5 +542,161 @@ private struct NewProjectSheetView: View {
     }
     .padding(18)
     .frame(width: 440)
+  }
+}
+
+private struct UserAccountPopoverView: View {
+  @Bindable var viewModel: AppViewModel
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      // User Header
+      HStack(spacing: 10) {
+        Text(viewModel.activeUserInitial)
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(.white)
+          .frame(width: 34, height: 34)
+          .background(Circle().fill(Color.green.opacity(0.82)))
+
+        VStack(alignment: .leading, spacing: 2) {
+          HStack(spacing: 6) {
+            Text(viewModel.activeUserDisplayName)
+              .font(.system(size: 13.5, weight: .semibold))
+              .lineLimit(1)
+            if let badge = viewModel.activePlanBadge {
+              Text(badge)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+            }
+          }
+          if let userID = viewModel.activeUserID, !userID.isEmpty {
+            HStack(spacing: 4) {
+              Text("ID: \(userID)")
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+              Button {
+                viewModel.copyActiveUserID()
+              } label: {
+                Image(systemName: "doc.on.doc")
+                  .font(.system(size: 10))
+                  .foregroundStyle(.secondary)
+              }
+              .buttonStyle(.plain)
+              .help("Copy account ID")
+            }
+          } else {
+            Text(viewModel.activeAuthSummary)
+              .font(.system(size: 11))
+              .foregroundStyle(.secondary)
+          }
+        }
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 8)
+      .padding(.vertical, 6)
+
+      Divider()
+
+      // Appearance & Quick Navigation
+      Menu {
+        ForEach(AppThemePreference.allCases) { theme in
+          Button {
+            viewModel.setAppTheme(theme)
+          } label: {
+            if viewModel.appTheme == theme {
+              Label(theme.displayName, systemImage: "checkmark")
+            } else {
+              Label(theme.displayName, systemImage: theme.symbolName)
+            }
+          }
+        }
+      } label: {
+        popoverRowLabel(title: "App theme", symbol: "paintpalette", trailing: viewModel.appTheme.displayName)
+      }
+      .menuStyle(.borderlessButton)
+
+      Menu {
+        ForEach(InterfaceZoomLevel.allCases) { zoom in
+          Button {
+            viewModel.setInterfaceZoom(zoom)
+          } label: {
+            if viewModel.interfaceZoom == zoom {
+              Label(zoom.displayName, systemImage: "checkmark")
+            } else {
+              Text(zoom.displayName)
+            }
+          }
+        }
+      } label: {
+        popoverRowLabel(title: "Interface zoom", symbol: "plus.magnifyingglass", trailing: viewModel.interfaceZoom.displayName)
+      }
+      .menuStyle(.borderlessButton)
+
+      Divider()
+
+      Button {
+        viewModel.openInAppSettings(.usageStats)
+      } label: {
+        popoverRowLabel(title: "Usage stats", symbol: "chart.bar", trailing: nil)
+      }
+      .buttonStyle(.plain)
+
+      Button {
+        viewModel.openInAppSettings(.general)
+      } label: {
+        popoverRowLabel(title: "All settings", symbol: "gearshape", trailing: nil)
+      }
+      .buttonStyle(.plain)
+
+      Divider()
+
+      if viewModel.zaiAccount != nil || viewModel.bigmodelAccount != nil {
+        Button {
+          viewModel.disconnectActiveAccount()
+        } label: {
+          popoverRowLabel(title: "Disconnect", symbol: "rectangle.portrait.and.arrow.right", trailing: nil)
+        }
+        .buttonStyle(.plain)
+      } else {
+        Button {
+          viewModel.showUserMenuPopover = false
+          viewModel.startOAuthLogin(provider: .zai)
+        } label: {
+          popoverRowLabel(title: "Sign in with Z.AI", symbol: "person.badge.key", trailing: nil)
+        }
+        .buttonStyle(.plain)
+      }
+    }
+    .padding(10)
+    .frame(width: 268)
+  }
+
+  private func popoverRowLabel(title: String, symbol: String, trailing: String?) -> some View {
+    HStack(spacing: 9) {
+      Image(systemName: symbol)
+        .font(.system(size: 13))
+        .foregroundStyle(.secondary)
+        .frame(width: 18)
+      Text(title)
+        .font(.system(size: 13))
+        .foregroundStyle(.primary)
+      Spacer()
+      if let trailing {
+        Text(trailing)
+          .font(.system(size: 11.5))
+          .foregroundStyle(.tertiary)
+        Image(systemName: "chevron.right")
+          .font(.system(size: 10))
+          .foregroundStyle(.tertiary)
+      }
+    }
+    .padding(.horizontal, 8)
+    .padding(.vertical, 5.5)
+    .contentShape(Rectangle())
   }
 }
