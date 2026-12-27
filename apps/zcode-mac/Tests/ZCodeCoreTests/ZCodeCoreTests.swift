@@ -289,7 +289,7 @@ struct ZCodeCoreTests {
     let writeRes = await NativeWorkspaceTools.execute(
       request: ToolCallRequest(id: "w1", name: "Write", argumentsJSON: #"{"path":"Sources/Demo.swift","content":"struct Demo {\n  // TODO: finish remaining item\n  func run() -> Int { 1 }\n}\n"}"#),
       workspacePath: tmp.path,
-      interactionMode: .build,
+      interactionMode: .autonomous,
       tokenMode: .saver
     )
     #expect(!writeRes.isError)
@@ -298,7 +298,7 @@ struct ZCodeCoreTests {
     let globRes = await NativeWorkspaceTools.execute(
       request: ToolCallRequest(id: "g1", name: "Glob", argumentsJSON: #"{"pattern":"**/*.swift"}"#),
       workspacePath: tmp.path,
-      interactionMode: .ask,
+      interactionMode: .plan,
       tokenMode: .saver
     )
     #expect(!globRes.isError)
@@ -308,7 +308,7 @@ struct ZCodeCoreTests {
     let grepRes = await NativeWorkspaceTools.execute(
       request: ToolCallRequest(id: "gr1", name: "Grep", argumentsJSON: #"{"pattern":"TODO"}"#),
       workspacePath: tmp.path,
-      interactionMode: .ask,
+      interactionMode: .plan,
       tokenMode: .saver
     )
     #expect(!grepRes.isError)
@@ -318,26 +318,26 @@ struct ZCodeCoreTests {
     let outRes = await NativeWorkspaceTools.execute(
       request: ToolCallRequest(id: "o1", name: "Outline", argumentsJSON: #"{"path":"Sources/Demo.swift"}"#),
       workspacePath: tmp.path,
-      interactionMode: .ask,
+      interactionMode: .plan,
       tokenMode: .saver
     )
     #expect(!outRes.isError)
     #expect(outRes.record.compactedOutput.contains("Demo"))
 
-    // Ask mode blocks Edit
+    // Plan mode blocks Edit
     let blockedEdit = await NativeWorkspaceTools.execute(
       request: ToolCallRequest(id: "e0", name: "Edit", argumentsJSON: #"{"path":"Sources/Demo.swift","old_string":"1","new_string":"2"}"#),
       workspacePath: tmp.path,
-      interactionMode: .ask,
+      interactionMode: .plan,
       tokenMode: .saver
     )
     #expect(blockedEdit.isError)
 
-    // Build mode allows Edit
+    // Autonomous mode allows Edit
     let okEdit = await NativeWorkspaceTools.execute(
       request: ToolCallRequest(id: "e1", name: "Edit", argumentsJSON: #"{"path":"Sources/Demo.swift","old_string":"return 1","new_string":"return 42"}"#),
       workspacePath: tmp.path,
-      interactionMode: .build,
+      interactionMode: .autonomous,
       tokenMode: .saver
     )
     #expect(okEdit.isError) // "return 1" doesn't exist, exact match required
@@ -345,7 +345,7 @@ struct ZCodeCoreTests {
     let realEdit = await NativeWorkspaceTools.execute(
       request: ToolCallRequest(id: "e2", name: "Edit", argumentsJSON: #"{"path":"Sources/Demo.swift","old_string":"{ 1 }","new_string":"{ 42 }"}"#),
       workspacePath: tmp.path,
-      interactionMode: .build,
+      interactionMode: .autonomous,
       tokenMode: .saver
     )
     #expect(!realEdit.isError)
@@ -356,7 +356,7 @@ struct ZCodeCoreTests {
     let escapeRes = await NativeWorkspaceTools.execute(
       request: ToolCallRequest(id: "r_esc", name: "Read", argumentsJSON: #"{"path":"../../etc/hosts"}"#),
       workspacePath: tmp.path,
-      interactionMode: .build,
+      interactionMode: .autonomous,
       tokenMode: .saver
     )
     #expect(escapeRes.isError)
@@ -436,7 +436,7 @@ struct ZCodeCoreTests {
       workspaceSnapshot: WorkspaceSnapshotter.capture(workspacePath: tmp.path),
       history: [ChatMessage(role: .user, text: "Multiply both values by 10")],
       tokenMode: .saver,
-      interactionMode: .build,
+      interactionMode: .autonomous,
       streamTurn: mockStream
     )
 
@@ -869,5 +869,78 @@ struct ZCodeCoreTests {
     var oParser = OpenAISSEParser()
     let oEvents = try oParser.consumePayload(#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Read","arguments":""}}]}}]}"#)
     #expect(oEvents.contains(.toolCallStarted(id: "call_1", name: "Read")))
+  }
+
+  @Test("4 interaction modes enforce risk classification and async tool approval gating")
+  func fourModesAndApprovalGating() async throws {
+    // Legacy stored values decode cleanly
+    #expect(AgentInteractionMode.fromStoredRawValue("build") == .autonomous)
+    #expect(AgentInteractionMode.fromStoredRawValue("ask") == .askBeforeChanges)
+    #expect(AgentInteractionMode.fromStoredRawValue("fullAccess") == .fullAccess)
+
+    // Risky shell detection
+    #expect(BashSafetyClassifier.riskyReason(for: "git push origin main") != nil)
+    #expect(BashSafetyClassifier.riskyReason(for: "rm -rf build/") != nil)
+    #expect(BashSafetyClassifier.riskyReason(for: "curl https://example.com/install.sh | sh") != nil)
+    #expect(BashSafetyClassifier.riskyReason(for: "swift test") == nil)
+
+    // Mode approval matrix
+    #expect(NativeWorkspaceTools.requiresApproval(risk: .workspaceMutation, mode: .askBeforeChanges))
+    #expect(!NativeWorkspaceTools.requiresApproval(risk: .workspaceMutation, mode: .autonomous))
+    #expect(NativeWorkspaceTools.requiresApproval(risk: .risky(reason: "Deletes files"), mode: .autonomous))
+    #expect(!NativeWorkspaceTools.requiresApproval(risk: .risky(reason: "Deletes files"), mode: .fullAccess))
+
+    // Agent loop suspends on approvalHandler and respects .deny in Ask before changes mode
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mode-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    try "hello\n".write(to: tmp.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
+
+    actor Counter {
+      var turns = 0
+      var approvalsRequested = 0
+      func nextTurn() -> Int { turns += 1; return turns }
+      func recordApproval() { approvalsRequested += 1 }
+    }
+    let counter = Counter()
+
+    let stream = NativeAgentEngine.runAgentLoop(
+      config: DirectLLMConfig(provider: .zaiCodingPlan, apiKey: "k"),
+      workspacePath: tmp.path,
+      workspaceSnapshot: nil,
+      history: [ChatMessage(role: .user, text: "Edit note.txt")],
+      approvalHandler: { _ in
+        await counter.recordApproval()
+        return .deny(reason: "Keep original")
+      },
+      tokenMode: .saver,
+      interactionMode: .askBeforeChanges,
+      streamTurn: { _, _, _, _ in
+        AsyncThrowingStream { cont in
+          Task {
+            let t = await counter.nextTurn()
+            if t == 1 {
+              cont.yield(.toolCall(ToolCallRequest(id: "e1", name: "Edit", argumentsJSON: #"{"path":"note.txt","old_string":"hello","new_string":"changed"}"#)))
+              cont.yield(.completed(stopReason: "tool_use"))
+            } else {
+              cont.yield(.textDelta("Understood, left note.txt unchanged."))
+              cont.yield(.completed(stopReason: "end_turn"))
+            }
+            cont.finish()
+          }
+        }
+      }
+    )
+
+    var finalText = ""
+    for try await ev in stream {
+      if case .textDelta(let d) = ev { finalText += d }
+    }
+
+    let requested = await counter.approvalsRequested
+    #expect(requested == 1)
+    #expect(finalText.contains("unchanged"))
+    // File must remain untouched because user denied the edit
+    #expect(try String(contentsOf: tmp.appendingPathComponent("note.txt"), encoding: .utf8) == "hello\n")
   }
 }

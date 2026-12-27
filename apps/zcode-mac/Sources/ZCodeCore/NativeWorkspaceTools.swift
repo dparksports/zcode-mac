@@ -87,10 +87,37 @@ public enum BashSafetyClassifier {
     "describe", "tag", "remote", "blame", "shortlog", "config",
   ]
 
+  private static let riskyPatterns: [(pattern: String, reason: String)] = [
+    (#"(?:^|[;&|]\s*)rm\s+"#, "Deletes files or directories"),
+    (#"(?:^|[;&|]\s*)git\s+(?:push|reset|clean|rebase)\b"#, "Modifies git history, working tree, or remote branch"),
+    (#"(?:^|[;&|]\s*)git\s+checkout\s+--"#, "Discards uncommitted file changes"),
+    (#"(?:^|[;&|]\s*)git\s+branch\s+-D\b"#, "Force-deletes a git branch"),
+    (#"\b(?:curl|wget)\b[^|]*\|\s*(?:sh|bash|zsh)\b"#, "Pipes remote script directly into a shell"),
+    (#"(?:^|[;&|]\s*)(?:chmod|chown|chflags)\s+"#, "Changes filesystem permissions or ownership"),
+    (#"(?:^|[;&|]\s*)(?:kill|pkill|killall)\s+"#, "Terminates running processes"),
+    (#"(?:^|[;&|]\s*)(?:npm|pnpm)\s+publish\b"#, "Publishes a package to a remote registry"),
+    (#"(?:^|[;&|]\s*)brew\s+(?:uninstall|remove)\b"#, "Uninstalls system packages"),
+    (#"(?:^|[;&|]\s*)(?:launchctl|defaults\s+delete)\b"#, "Modifies macOS system services or preferences"),
+  ]
+
   /// Returns a human-readable reason if the command is considered catastrophically destructive.
   public static func destructiveReason(for command: String) -> String? {
     let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
     for (pattern, reason) in destructivePatterns {
+      if trimmed.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
+        return reason
+      }
+    }
+    return nil
+  }
+
+  /// Returns a human-readable risk reason for commands that should prompt in Autonomous mode.
+  public static func riskyReason(for command: String) -> String? {
+    let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let destructive = destructiveReason(for: trimmed) {
+      return destructive
+    }
+    for (pattern, reason) in riskyPatterns {
       if trimmed.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
         return reason
       }
@@ -281,13 +308,95 @@ public enum NativeWorkspaceTools {
     ]
 
     switch mode {
-    case .ask:
-      return readOnlyTools
     case .plan:
       return readOnlyTools + [bashTool]
-    case .build:
+    case .askBeforeChanges, .autonomous, .fullAccess:
       return readOnlyTools + mutationTools + [bashTool]
     }
+  }
+
+  /// Classifies the risk level of a tool call for mode-based approval gating.
+  public static func classifyRisk(
+    request: ToolCallRequest,
+    workspacePath: String
+  ) -> ToolRiskLevel {
+    let args = request.parsedArguments
+    switch request.name {
+    case "Read", "Outline", "Glob", "Grep":
+      return .readOnly
+    case "Edit", "Write":
+      let rawPath = (args["path"] as? String) ?? ""
+      if (try? resolveWorkspacePath(rawPath, workspacePath: workspacePath)) == nil {
+        return .blocked(reason: "Path '\(rawPath)' is outside the active workspace.")
+      }
+      return .workspaceMutation
+    case "Bash":
+      let cmd = ((args["command"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if let blocked = BashSafetyClassifier.destructiveReason(for: cmd) {
+        return .blocked(reason: blocked)
+      }
+      if BashSafetyClassifier.isReadOnlyCommand(cmd) {
+        return .readOnly
+      }
+      if let risky = BashSafetyClassifier.riskyReason(for: cmd) {
+        return .risky(reason: risky)
+      }
+      return .workspaceMutation
+    default:
+      return .risky(reason: "Unknown tool '\(request.name)'")
+    }
+  }
+
+  /// Determines whether a classified tool call requires interactive user confirmation in `mode`.
+  public static func requiresApproval(
+    risk: ToolRiskLevel,
+    mode: AgentInteractionMode
+  ) -> Bool {
+    switch risk {
+    case .readOnly, .blocked:
+      return false
+    case .workspaceMutation:
+      return mode == .askBeforeChanges
+    case .risky:
+      return mode == .askBeforeChanges || mode == .autonomous
+    }
+  }
+
+  /// Builds a concise user-facing approval request for a tool call that needs confirmation.
+  public static func makeApprovalRequest(
+    for request: ToolCallRequest,
+    risk: ToolRiskLevel
+  ) -> ToolApprovalRequest {
+    let args = request.parsedArguments
+    let summary: String
+    let detail: String
+    switch request.name {
+    case "Edit", "Write":
+      let path = (args["path"] as? String) ?? "(unknown path)"
+      summary = path
+      detail = request.name == "Write" ? "Create or overwrite \(path)" : "Edit \(path)"
+    case "Bash":
+      let cmd = ((args["command"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      summary = cmd.count > 96 ? String(cmd.prefix(96)) + "…" : cmd
+      detail = cmd
+    default:
+      summary = request.name
+      detail = request.argumentsJSON
+    }
+    let riskReason: String
+    switch risk {
+    case .risky(let reason): riskReason = reason
+    case .workspaceMutation: riskReason = "Modifies workspace files or runs a shell command"
+    case .blocked(let reason): riskReason = reason
+    case .readOnly: riskReason = "Read-only inspection"
+    }
+    return ToolApprovalRequest(
+      id: request.id,
+      toolName: request.name,
+      summary: summary,
+      detail: detail,
+      riskReason: riskReason
+    )
   }
 
   /// Classifies a tool call for `ParallelToolScheduler` wave partitioning.
@@ -337,22 +446,19 @@ public enum NativeWorkspaceTools {
     case "Grep":
       return runGrep(args: args, workspacePath: workspacePath, started: started)
     case "Edit":
-      guard interactionMode == .build else {
-        return errorResult(tool: "Edit", summary: (args["path"] as? String) ?? "", message: "Edit is disabled in \(interactionMode.displayName) mode. Switch to Agent mode to modify files.", started: started)
+      guard interactionMode.allowsFileMutations else {
+        return errorResult(tool: "Edit", summary: (args["path"] as? String) ?? "", message: "Edit is disabled in \(interactionMode.displayName). Switch to Autonomous, Ask before changes, or Full access to modify files.", started: started)
       }
       return runEdit(args: args, workspacePath: workspacePath, started: started)
     case "Write":
-      guard interactionMode == .build else {
-        return errorResult(tool: "Write", summary: (args["path"] as? String) ?? "", message: "Write is disabled in \(interactionMode.displayName) mode. Switch to Agent mode to create/overwrite files.", started: started)
+      guard interactionMode.allowsFileMutations else {
+        return errorResult(tool: "Write", summary: (args["path"] as? String) ?? "", message: "Write is disabled in \(interactionMode.displayName). Switch to Autonomous, Ask before changes, or Full access to create/overwrite files.", started: started)
       }
       return runWrite(args: args, workspacePath: workspacePath, started: started)
     case "Bash":
       let command = ((args["command"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       guard !command.isEmpty else {
         return errorResult(tool: "Bash", summary: "", message: "Missing required parameter: command", started: started)
-      }
-      if interactionMode == .ask {
-        return errorResult(tool: "Bash", summary: command, message: "Bash is disabled in Ask mode.", started: started)
       }
       if interactionMode == .plan && !BashSafetyClassifier.isReadOnlyCommand(command) {
         return errorResult(tool: "Bash", summary: command, message: "Only strictly read-only Bash commands are allowed in Plan mode.", started: started)

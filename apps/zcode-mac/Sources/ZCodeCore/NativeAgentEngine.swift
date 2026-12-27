@@ -135,7 +135,7 @@ public enum NativePromptBuilder {
     workspacePath: String? = nil,
     workspaceSnapshot: WorkspaceSnapshot?,
     tokenMode: TokenOptimizationMode,
-    interactionMode: AgentInteractionMode = .build
+    interactionMode: AgentInteractionMode = .autonomous
   ) -> String {
     var parts: [String] = [
       """
@@ -144,6 +144,16 @@ public enum NativePromptBuilder {
       Use your workspace tools proactively to inspect actual files, git status, specs, or TODOs before answering workspace-specific questions. Never guess file contents you have not read.
       """,
     ]
+
+    if interactionMode == .plan {
+      parts.append(
+        """
+        # Plan Mode
+        - You are in read-only Plan mode. Do NOT attempt to edit files or run mutating shell commands.
+        - Inspect the codebase, then present a concise, actionable step-by-step implementation plan for the user to approve.
+        """
+      )
+    }
 
     if tokenMode == .saver {
       parts.append(
@@ -208,9 +218,11 @@ public actor SteeringInbox {
   }
 }
 
+public typealias ToolApprovalHandler = @Sendable (ToolApprovalRequest) async -> ToolApprovalDecision
+
 public enum NativeAgentEngine {
   /// Runs a full pure-Swift multi-turn coding agent loop (zero Node) with `ParallelToolScheduler`,
-  /// `OutputCompactor`, optional `SteeringInbox`, and workspace tools (`Read`, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, `Bash`).
+  /// `OutputCompactor`, optional `SteeringInbox`, mode-based `ToolApprovalHandler`, and workspace tools.
   public static func runAgentLoop(
     config: DirectLLMConfig,
     workspacePath: String,
@@ -218,6 +230,7 @@ public enum NativeAgentEngine {
     history: [ChatMessage],
     attachedImages: [AttachedImagePayload] = [],
     steeringInbox: SteeringInbox? = nil,
+    approvalHandler: ToolApprovalHandler? = nil,
     tokenMode: TokenOptimizationMode,
     interactionMode: AgentInteractionMode,
     maxTurns: Int = 16,
@@ -257,6 +270,7 @@ public enum NativeAgentEngine {
 
           var totalTurns = 0
           var totalToolsExecuted = 0
+          var sessionApprovedTools: Set<String> = []
 
           while totalTurns < maxTurns {
             try Task.checkCancellation()
@@ -295,40 +309,95 @@ public enum NativeAgentEngine {
             // Record assistant turn with requested tool calls
             wireMessages.append(.assistant(text: turnText, toolCalls: turnToolCalls))
 
-            // Partition and execute tool calls wave-by-wave using ParallelToolScheduler
-            let requestByID = Dictionary(uniqueKeysWithValues: turnToolCalls.map { ($0.id, $0) })
-            let scheduled = turnToolCalls.map {
-              NativeWorkspaceTools.scheduledCall(for: $0, workspacePath: workspacePath)
-            }
-            let waves = ParallelToolScheduler.partitionWaves(scheduled, mode: tokenMode)
-            let batchLabel = turnToolCalls.count == 1
-              ? "Running \(turnToolCalls[0].name)…"
-              : "Running \(turnToolCalls.count) tools across \(waves.count) wave\(waves.count == 1 ? "" : "s")…"
-            continuation.yield(.status(batchLabel))
+            // Evaluate risk & mode-based approval gate before executing the tool wave
+            var approvedCalls: [ToolCallRequest] = []
+            var preRejectedResults: [String: NativeToolExecutionResult] = [:]
 
-            let executed = try await ParallelToolScheduler.execute(scheduled, mode: tokenMode) { call in
-              guard let req = requestByID[call.id] else {
-                return NativeToolExecutionResult(
-                  record: ToolCallRecord(toolName: call.toolName, summary: "", rawOutput: "Missing tool request", compactedOutput: "Missing tool request", exitCode: 1),
-                  isError: true
+            for req in turnToolCalls {
+              let risk = NativeWorkspaceTools.classifyRisk(request: req, workspacePath: workspacePath)
+              if case .blocked(let reason) = risk {
+                let record = ToolCallRecord(
+                  toolName: req.name,
+                  summary: NativeWorkspaceTools.makeApprovalRequest(for: req, risk: risk).summary,
+                  rawOutput: "Blocked: \(reason)",
+                  compactedOutput: "Blocked: \(reason)",
+                  exitCode: 1
+                )
+                preRejectedResults[req.id] = NativeToolExecutionResult(record: record, isError: true)
+                continue
+              }
+
+              if NativeWorkspaceTools.requiresApproval(risk: risk, mode: interactionMode),
+                !sessionApprovedTools.contains(req.name),
+                let approvalHandler
+              {
+                let approvalReq = NativeWorkspaceTools.makeApprovalRequest(for: req, risk: risk)
+                continuation.yield(.status("Waiting for approval: \(req.name)…"))
+                let decision = await approvalHandler(approvalReq)
+                try Task.checkCancellation()
+                switch decision {
+                case .allowOnce:
+                  approvedCalls.append(req)
+                case .allowForSession:
+                  sessionApprovedTools.insert(req.name)
+                  approvedCalls.append(req)
+                case .deny(let reason):
+                  let msg = "User declined \(req.name) (\(approvalReq.summary))\(reason.map { ": \($0)" } ?? ".")."
+                  let record = ToolCallRecord(
+                    toolName: req.name,
+                    summary: approvalReq.summary,
+                    rawOutput: msg,
+                    compactedOutput: msg,
+                    exitCode: 1
+                  )
+                  preRejectedResults[req.id] = NativeToolExecutionResult(record: record, isError: true)
+                }
+              } else {
+                approvedCalls.append(req)
+              }
+            }
+
+            // Partition and execute approved tool calls wave-by-wave using ParallelToolScheduler
+            var executedByID: [String: NativeToolExecutionResult] = preRejectedResults
+            if !approvedCalls.isEmpty {
+              let requestByID = Dictionary(uniqueKeysWithValues: approvedCalls.map { ($0.id, $0) })
+              let scheduled = approvedCalls.map {
+                NativeWorkspaceTools.scheduledCall(for: $0, workspacePath: workspacePath)
+              }
+              let waves = ParallelToolScheduler.partitionWaves(scheduled, mode: tokenMode)
+              let batchLabel = approvedCalls.count == 1
+                ? "Running \(approvedCalls[0].name)…"
+                : "Running \(approvedCalls.count) tools across \(waves.count) wave\(waves.count == 1 ? "" : "s")…"
+              continuation.yield(.status(batchLabel))
+
+              let executed = try await ParallelToolScheduler.execute(scheduled, mode: tokenMode) { call in
+                guard let req = requestByID[call.id] else {
+                  return NativeToolExecutionResult(
+                    record: ToolCallRecord(toolName: call.toolName, summary: "", rawOutput: "Missing tool request", compactedOutput: "Missing tool request", exitCode: 1),
+                    isError: true
+                  )
+                }
+                return await NativeWorkspaceTools.execute(
+                  request: req,
+                  workspacePath: workspacePath,
+                  interactionMode: interactionMode,
+                  tokenMode: tokenMode
                 )
               }
-              return await NativeWorkspaceTools.execute(
-                request: req,
-                workspacePath: workspacePath,
-                interactionMode: interactionMode,
-                tokenMode: tokenMode
-              )
+              for (callID, execResult) in executed {
+                executedByID[callID] = execResult
+              }
             }
 
             var toolResults: [ToolResultPayload] = []
-            toolResults.reserveCapacity(executed.count)
-            for (callID, execResult) in executed {
+            toolResults.reserveCapacity(turnToolCalls.count)
+            for req in turnToolCalls {
+              guard let execResult = executedByID[req.id] else { continue }
               totalToolsExecuted += 1
               continuation.yield(.toolResult(execResult.record))
               toolResults.append(
                 ToolResultPayload(
-                  toolCallID: callID,
+                  toolCallID: req.id,
                   toolName: execResult.record.toolName,
                   content: execResult.record.compactedOutput,
                   isError: execResult.isError
