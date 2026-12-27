@@ -174,6 +174,7 @@ public enum NativeAgentEvent: Sendable {
   case status(String)
   case textDelta(String)
   case reasoningDelta(String)
+  case toolCallStarted(id: String, name: String)
   case toolResult(ToolCallRecord)
   case usage(input: Int, output: Int, cacheRead: Int, cacheWrite: Int)
   case finished(turns: Int, toolCalls: Int)
@@ -186,15 +187,37 @@ public typealias LLMStreamTurnProvider = @Sendable (
   _ tools: [NativeToolDefinition]
 ) -> AsyncThrowingStream<LLMStreamEvent, Error>
 
+/// Actor inbox allowing a user to steer an in-flight multi-turn agent loop between tool waves
+/// without discarding tool results already collected in the current turn.
+public actor SteeringInbox {
+  private var pending: [String] = []
+
+  public init() {}
+
+  public func enqueue(_ prompt: String) {
+    let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    pending.append(trimmed)
+  }
+
+  public func drain() -> [String] {
+    guard !pending.isEmpty else { return [] }
+    let copy = pending
+    pending.removeAll()
+    return copy
+  }
+}
+
 public enum NativeAgentEngine {
   /// Runs a full pure-Swift multi-turn coding agent loop (zero Node) with `ParallelToolScheduler`,
-  /// `OutputCompactor`, and workspace tools (`Read`, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, `Bash`).
+  /// `OutputCompactor`, optional `SteeringInbox`, and workspace tools (`Read`, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, `Bash`).
   public static func runAgentLoop(
     config: DirectLLMConfig,
     workspacePath: String,
     workspaceSnapshot: WorkspaceSnapshot?,
     history: [ChatMessage],
     attachedImages: [AttachedImagePayload] = [],
+    steeringInbox: SteeringInbox? = nil,
     tokenMode: TokenOptimizationMode,
     interactionMode: AgentInteractionMode,
     maxTurns: Int = 16,
@@ -252,6 +275,8 @@ public enum NativeAgentEngine {
                 continuation.yield(.textDelta(delta))
               case .reasoningDelta(let delta):
                 continuation.yield(.reasoningDelta(delta))
+              case .toolCallStarted(let id, let name):
+                continuation.yield(.toolCallStarted(id: id, name: name))
               case .toolCall(let req):
                 turnToolCalls.append(req)
               case .usage(let input, let output, let cacheRead, let cacheWrite):
@@ -312,6 +337,12 @@ public enum NativeAgentEngine {
             }
 
             wireMessages.append(.toolResults(toolResults))
+            if let steeringInbox {
+              let steered = await steeringInbox.drain()
+              for note in steered {
+                wireMessages.append(.user(note))
+              }
+            }
             if !turnText.isEmpty && !turnText.hasSuffix("\n") {
               continuation.yield(.textDelta("\n\n"))
             }

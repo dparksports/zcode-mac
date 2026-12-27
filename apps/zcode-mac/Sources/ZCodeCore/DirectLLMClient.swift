@@ -48,6 +48,7 @@ public enum AgentWireMessage: Sendable, Equatable {
 public enum LLMStreamEvent: Sendable, Equatable {
   case textDelta(String)
   case reasoningDelta(String)
+  case toolCallStarted(id: String, name: String)
   case toolCall(ToolCallRequest)
   case usage(inputTokens: Int, outputTokens: Int, cacheReadTokens: Int, cacheWriteTokens: Int)
   case completed(stopReason: String?)
@@ -128,6 +129,7 @@ public struct AnthropicSSEParser: Sendable {
           initialJSON = inputStr
         }
         activeToolsByIndex[index] = ActiveToolBlock(id: id, name: name, jsonBuffer: initialJSON)
+        events.append(.toolCallStarted(id: id, name: name))
       }
 
     case "content_block_delta":
@@ -211,6 +213,7 @@ public struct OpenAISSEParser: Sendable {
     var id: String
     var name: String
     var arguments: String
+    var emittedStart: Bool = false
   }
 
   private var activeToolsByIndex: [Int: ActiveToolCall] = [:]
@@ -260,6 +263,10 @@ public struct OpenAISSEParser: Sendable {
             if let fn = tc["function"] as? [String: Any] {
               if let name = fn["name"] as? String, !name.isEmpty {
                 current.name += name
+                if !current.emittedStart {
+                  current.emittedStart = true
+                  events.append(.toolCallStarted(id: current.id, name: current.name))
+                }
               }
               if let args = fn["arguments"] as? String {
                 current.arguments += args
@@ -304,6 +311,32 @@ public struct OpenAISSEParser: Sendable {
 
 /// Pure Swift URLSession SSE streaming client (zero Node, zero npm, supports Anthropic + OpenAI tool calling).
 public enum DirectLLMClient {
+  /// Persistent HTTP/2-capable session tuned for low-TTFT streaming and connection reuse across turns.
+  public static let sharedSession: URLSession = {
+    let config = URLSessionConfiguration.default
+    config.httpMaximumConnectionsPerHost = 6
+    config.timeoutIntervalForRequest = 180
+    config.timeoutIntervalForResource = 600
+    config.requestCachePolicy = .reloadIgnoringLocalCacheData
+    config.waitsForConnectivity = false
+    return URLSession(configuration: config)
+  }()
+
+  /// Silently warms DNS + TLS + HTTP/2 connection pool for an LLM endpoint so the first prompt avoids cold handshake latency.
+  public static func prewarmConnection(endpointURL: String) async {
+    guard let url = URL(string: endpointURL),
+      var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+    else { return }
+    comps.path = "/"
+    comps.query = nil
+    comps.fragment = nil
+    guard let originURL = comps.url else { return }
+    var req = URLRequest(url: originURL)
+    req.httpMethod = "HEAD"
+    req.timeoutInterval = 5
+    _ = try? await sharedSession.data(for: req)
+  }
+
   /// Backwards-compatible convenience for plain ChatMessage arrays without tools.
   public static func streamCompletion(
     config: DirectLLMConfig,
@@ -331,7 +364,7 @@ public enum DirectLLMClient {
     systemPrompt: String,
     messages: [AgentWireMessage],
     tools: [NativeToolDefinition],
-    session: URLSession = .shared
+    session: URLSession = DirectLLMClient.sharedSession
   ) -> AsyncThrowingStream<LLMStreamEvent, Error> {
     AsyncThrowingStream { continuation in
       let task = Task {
@@ -456,7 +489,7 @@ public enum DirectLLMClient {
       request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
       request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
 
-      let encodedMessages: [[String: Any]] = messages.compactMap { msg in
+      var encodedMessages: [[String: Any]] = messages.compactMap { msg in
         switch msg {
         case .user(let text, let images):
           if images.isEmpty {
@@ -501,6 +534,29 @@ public enum DirectLLMClient {
             ]
           }
           return ["role": "user", "content": blocks]
+        }
+      }
+
+      // Attach an ephemeral prompt-cache breakpoint to the latest message boundary so multi-turn
+      // agent tool loops reuse cached input tokens across turns (3 total breakpoints: system, last tool, last message).
+      if !encodedMessages.isEmpty {
+        let lastIdx = encodedMessages.count - 1
+        var lastMsg = encodedMessages[lastIdx]
+        if let textContent = lastMsg["content"] as? String {
+          lastMsg["content"] = [
+            [
+              "type": "text",
+              "text": textContent,
+              "cache_control": ["type": "ephemeral"],
+            ],
+          ]
+          encodedMessages[lastIdx] = lastMsg
+        } else if var blocks = lastMsg["content"] as? [[String: Any]], !blocks.isEmpty {
+          var lastBlock = blocks[blocks.count - 1]
+          lastBlock["cache_control"] = ["type": "ephemeral"]
+          blocks[blocks.count - 1] = lastBlock
+          lastMsg["content"] = blocks
+          encodedMessages[lastIdx] = lastMsg
         }
       }
 

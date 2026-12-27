@@ -524,6 +524,29 @@ public enum NativeWorkspaceTools {
     let limit = min(200, max(1, (args["limit"] as? Int) ?? 60))
 
     do {
+      let searchTarget: URL
+      if let subPath, !subPath.isEmpty {
+        searchTarget = try resolveWorkspacePath(subPath, workspacePath: workspacePath)
+      } else {
+        searchTarget = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+      }
+
+      // Fast path: native ripgrep (`rg`) or `git grep` for < 15 ms repository-wide search.
+      if let fastHits = runFastSubprocessGrep(
+        pattern: pattern,
+        workspacePath: workspacePath,
+        searchTarget: searchTarget,
+        subPath: subPath,
+        globFilter: globFilter,
+        caseInsensitive: caseInsensitive,
+        limit: limit
+      ) {
+        let output = fastHits.isEmpty
+          ? "No matches for '\(pattern)'."
+          : fastHits.joined(separator: "\n") + (fastHits.count >= limit ? "\n… (truncated at \(limit) matches)" : "")
+        return okResult(tool: "Grep", summary: pattern, raw: output, started: started)
+      }
+
       let options: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
       let regex: NSRegularExpression
       if let compiled = try? NSRegularExpression(pattern: pattern, options: options) {
@@ -533,12 +556,6 @@ public enum NativeWorkspaceTools {
       }
       let fileRegex = try globFilter.flatMap { $0.isEmpty ? nil : try globToRegex($0) }
 
-      let searchTarget: URL
-      if let subPath, !subPath.isEmpty {
-        searchTarget = try resolveWorkspacePath(subPath, workspacePath: workspacePath)
-      } else {
-        searchTarget = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
-      }
       let rootURL = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
       let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
 
@@ -602,6 +619,117 @@ public enum NativeWorkspaceTools {
     } catch {
       return errorResult(tool: "Grep", summary: pattern, message: error.localizedDescription, started: started)
     }
+  }
+
+  /// Attempts native `rg` (ripgrep) or `git grep` for < 15 ms repository search.
+  /// Returns `nil` if neither tool is applicable or if the subprocess errors, allowing pure-Swift fallback.
+  private static func runFastSubprocessGrep(
+    pattern: String,
+    workspacePath: String,
+    searchTarget: URL,
+    subPath: String?,
+    globFilter: String?,
+    caseInsensitive: Bool,
+    limit: Int
+  ) -> [String]? {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: searchTarget.path) else { return nil }
+
+    let rgCandidates = ["/opt/homebrew/bin/rg", "/usr/local/bin/rg", "/usr/bin/rg"]
+    let executable: String
+    var args: [String] = []
+
+    if let rgPath = rgCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
+      executable = rgPath
+      args = [
+        "--no-heading",
+        "--line-number",
+        "--with-filename",
+        "--color", "never",
+        "--max-filesize", "1M",
+      ]
+      if caseInsensitive { args.append("-i") }
+      if let globFilter, !globFilter.isEmpty {
+        args.append(contentsOf: ["-g", globFilter])
+      }
+      for dir in skippedDirectories {
+        args.append(contentsOf: ["-g", "!\(dir)"])
+      }
+      args.append(contentsOf: ["--", pattern])
+      if let subPath, !subPath.isEmpty {
+        args.append(subPath)
+      } else {
+        args.append(".")
+      }
+    } else if fm.fileExists(atPath: "\(workspacePath)/.git") && fm.isExecutableFile(atPath: "/usr/bin/git") {
+      // Only use git grep when globFilter is absent or simple (combined subPath+globFilter falls back cleanly)
+      if let subPath, !subPath.isEmpty, let globFilter, !globFilter.isEmpty {
+        return nil
+      }
+      executable = "/usr/bin/git"
+      args = ["-C", workspacePath, "grep", "-n", "-I", "--no-color", "-E"]
+      if caseInsensitive { args.append("-i") }
+      args.append(contentsOf: ["-e", pattern])
+      if let subPath, !subPath.isEmpty {
+        args.append(contentsOf: ["--", subPath])
+      } else if let globFilter, !globFilter.isEmpty {
+        let pathspec = globFilter.contains("/") ? ":(glob)\(globFilter)" : ":(glob)**/\(globFilter)"
+        args.append(contentsOf: ["--", pathspec])
+      }
+    } else {
+      return nil
+    }
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: executable)
+    process.arguments = args
+    process.currentDirectoryURL = URL(fileURLWithPath: workspacePath)
+    let outPipe = Pipe()
+    process.standardOutput = outPipe
+    process.standardError = Pipe()
+
+    do {
+      try process.run()
+    } catch {
+      return nil
+    }
+
+    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+
+    // Exit code 0 = matches found, 1 = no matches found, >= 2 = regex/usage error (fall back to Swift)
+    guard process.terminationStatus == 0 || process.terminationStatus == 1 else {
+      return nil
+    }
+    if process.terminationStatus == 1 || data.isEmpty {
+      return []
+    }
+    guard let text = String(data: data, encoding: .utf8) else { return nil }
+
+    var hits: [String] = []
+    hits.reserveCapacity(min(limit, 64))
+    for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+      var line = String(rawLine)
+      if line.hasPrefix("./") {
+        line = String(line.dropFirst(2))
+      }
+      // Normalize `file:line:content` to `file:line: content` and cap line length
+      if let firstColon = line.firstIndex(of: ":") {
+        let afterFirst = line.index(after: firstColon)
+        if let secondColon = line[afterFirst...].firstIndex(of: ":") {
+          let prefix = String(line[...secondColon])
+          let body = String(line[line.index(after: secondColon)...])
+          let trimmedBody = body.count > 220 ? String(body.prefix(220)) + "…" : body
+          hits.append("\(prefix) \(trimmedBody)")
+        } else {
+          hits.append(line.count > 240 ? String(line.prefix(240)) + "…" : line)
+        }
+      } else {
+        hits.append(line.count > 240 ? String(line.prefix(240)) + "…" : line)
+      }
+      if hits.count >= limit { break }
+    }
+    return hits
   }
 
   private static func runEdit(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {

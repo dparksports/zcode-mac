@@ -3,38 +3,66 @@ import SwiftUI
 import ZCodeCore
 
 struct ConversationView: View {
-  @Bindable var viewModel: AppViewModel
+  let viewModel: AppViewModel
 
   var body: some View {
     VStack(spacing: 0) {
-      if viewModel.messages.isEmpty {
-        emptyWelcomeView
-      } else {
-        ScrollViewReader { proxy in
-          ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-              ForEach(viewModel.messages) { msg in
-                MessageRowView(message: msg, workspacePath: viewModel.selectedWorkspacePath)
-                  .id(msg.id)
-              }
+      MessageTimelineView(viewModel: viewModel, streamingBuffer: viewModel.streamingBuffer)
+      Divider()
+      ComposerBarView(viewModel: viewModel, draft: viewModel.composerDraft)
+    }
+    .background(Color(nsColor: .textBackgroundColor))
+  }
+}
+
+/// Isolated message list & active streaming row. Never observes `ComposerDraftState`,
+/// so typing in the composer causes zero timeline re-diffs.
+private struct MessageTimelineView: View {
+  let viewModel: AppViewModel
+  let streamingBuffer: StreamingTurnBuffer
+
+  var body: some View {
+    if viewModel.messages.isEmpty && !streamingBuffer.isActive {
+      emptyWelcomeView
+    } else {
+      ScrollViewReader { proxy in
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 14) {
+            ForEach(viewModel.messages) { msg in
+              MessageRowView(message: msg, workspacePath: viewModel.selectedWorkspacePath)
+                .id(msg.id)
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 20)
+            if streamingBuffer.isActive {
+              StreamingMessageRowView(
+                buffer: streamingBuffer,
+                workspacePath: viewModel.selectedWorkspacePath
+              )
+              .id("streaming-active-turn")
+            }
           }
-          .onChange(of: viewModel.messages.count) { _, _ in
-            if let lastID = viewModel.messages.last?.id {
-              withAnimation(.easeOut(duration: 0.16)) {
-                proxy.scrollTo(lastID, anchor: .bottom)
-              }
+          .padding(.horizontal, 24)
+          .padding(.vertical, 20)
+        }
+        .onChange(of: viewModel.messages.count) { _, _ in
+          if streamingBuffer.isActive {
+            withAnimation(.easeOut(duration: 0.14)) {
+              proxy.scrollTo("streaming-active-turn", anchor: .bottom)
+            }
+          } else if let lastID = viewModel.messages.last?.id {
+            withAnimation(.easeOut(duration: 0.16)) {
+              proxy.scrollTo(lastID, anchor: .bottom)
+            }
+          }
+        }
+        .onChange(of: streamingBuffer.isActive) { _, active in
+          if active {
+            withAnimation(.easeOut(duration: 0.14)) {
+              proxy.scrollTo("streaming-active-turn", anchor: .bottom)
             }
           }
         }
       }
-
-      Divider()
-      composerBar
     }
-    .background(Color(nsColor: .textBackgroundColor))
   }
 
   private var emptyWelcomeView: some View {
@@ -133,8 +161,91 @@ struct ConversationView: View {
     }
     .buttonStyle(.plain)
   }
+}
 
-  private var composerBar: some View {
+/// Renders the live in-flight assistant response from the 30 Hz `StreamingTurnBuffer`
+/// without mutating or re-diffing the committed `messages` array.
+private struct StreamingMessageRowView: View {
+  let buffer: StreamingTurnBuffer
+  let workspacePath: String
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 10) {
+      Image(systemName: "sparkles")
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(Color.green)
+        .frame(width: 24, height: 24)
+        .background(Circle().fill(Color.green.opacity(0.12)))
+
+      VStack(alignment: .leading, spacing: 8) {
+        HStack(spacing: 6) {
+          Text("ZCode")
+            .font(.system(size: 12.5, weight: .semibold))
+          if let model = buffer.model, !model.isEmpty {
+            Text(model)
+              .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 1)
+              .background(Capsule().fill(Color.primary.opacity(0.06)))
+          }
+          Text(buffer.timestamp, style: .time)
+            .font(.system(size: 11))
+            .foregroundStyle(.tertiary)
+            .monospacedDigit()
+          ProgressView().controlSize(.mini)
+          Spacer()
+        }
+
+        if !buffer.reasoning.isEmpty {
+          ReasoningDisclosureCard(text: buffer.reasoning)
+        }
+
+        if !buffer.text.isEmpty {
+          MarkdownContentView(text: buffer.text, workspacePath: workspacePath)
+        }
+
+        if !buffer.activeTools.isEmpty {
+          HStack(spacing: 6) {
+            ForEach(buffer.activeTools) { active in
+              HStack(spacing: 5) {
+                ProgressView().controlSize(.mini)
+                Text("Calling \(active.name)…")
+                  .font(.system(size: 11, weight: .medium))
+                  .foregroundStyle(.secondary)
+              }
+              .padding(.horizontal, 8)
+              .padding(.vertical, 3.5)
+              .background(
+                Capsule()
+                  .fill(Color.accentColor.opacity(0.09))
+                  .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.22), lineWidth: 0.75))
+              )
+            }
+          }
+        }
+
+        ForEach(buffer.toolCalls) { tool in
+          ToolCallDisclosureCard(tool: tool)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .padding(12)
+    .background(
+      RoundedRectangle(cornerRadius: 10)
+        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.55))
+    )
+  }
+}
+
+/// Isolated composer bar. Observes `ComposerDraftState` and control states, never `messages`
+/// or `streamingBuffer.text`, ensuring zero-lag typing even during rapid token streaming.
+private struct ComposerBarView: View {
+  @Bindable var viewModel: AppViewModel
+  @Bindable var draft: ComposerDraftState
+
+  var body: some View {
     VStack(spacing: 8) {
       if let banner = viewModel.statusBanner {
         HStack(spacing: 6) {
@@ -147,11 +258,15 @@ struct ConversationView: View {
         .padding(.horizontal, 4)
       }
 
-      VStack(spacing: 8) {
-        if !viewModel.pendingAttachments.isEmpty {
+      if !viewModel.queuedPrompts.isEmpty {
+        queuedPromptsStrip
+      }
+
+      VStack(spacing: 10) {
+        if !draft.pendingAttachments.isEmpty {
           ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-              ForEach(viewModel.pendingAttachments) { item in
+              ForEach(draft.pendingAttachments) { item in
                 HStack(spacing: 5) {
                   Image(systemName: item.isImage ? "photo" : "doc.text")
                     .font(.system(size: 10.5))
@@ -184,13 +299,16 @@ struct ConversationView: View {
         }
 
         TextField(
-          "Ask ZCode… or type /model, /snapshot, /outline <file>, /compact, or !<cmd>",
-          text: $viewModel.composerText,
+          viewModel.isGenerating
+            ? "Type next prompt… (↩ to queue, ⌘↩ to send now)"
+            : "Ask ZCode… or type /model, /snapshot, /outline <file>, /compact, or !<cmd>",
+          text: $draft.text,
           axis: .vertical
         )
         .textFieldStyle(.plain)
         .font(.system(size: 13.5))
-        .lineLimit(1...6)
+        .lineLimit(3...10)
+        .frame(minHeight: 68, alignment: .topLeading)
         .onSubmit {
           viewModel.sendComposerPrompt()
         }
@@ -206,7 +324,6 @@ struct ConversationView: View {
               .background(Circle().fill(Color.primary.opacity(0.05)))
           }
           .buttonStyle(.plain)
-          .disabled(viewModel.isGenerating)
           .help("Attach files or images")
 
           Picker("Mode", selection: $viewModel.interactionMode) {
@@ -345,6 +462,43 @@ struct ConversationView: View {
           }
 
           if viewModel.isGenerating {
+            if draft.hasContent {
+              Button {
+                viewModel.sendComposerPrompt()
+              } label: {
+                HStack(spacing: 4) {
+                  Image(systemName: "text.badge.plus")
+                    .font(.system(size: 10.5))
+                  Text("Queue")
+                    .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Color.primary.opacity(0.07)))
+              }
+              .buttonStyle(.plain)
+              .help("Queue to run after current response (↩)")
+
+              Button {
+                viewModel.sendComposerPromptNow()
+              } label: {
+                HStack(spacing: 4) {
+                  Image(systemName: "bolt.fill")
+                    .font(.system(size: 10))
+                  Text("Send now")
+                    .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Color.accentColor))
+              }
+              .buttonStyle(.plain)
+              .keyboardShortcut(.return, modifiers: .command)
+              .help("Interrupt current response and send now (⌘↩)")
+            }
+
             Button {
               viewModel.cancelGeneration()
             } label: {
@@ -356,35 +510,108 @@ struct ConversationView: View {
             .keyboardShortcut(.escape, modifiers: [])
             .help("Stop (Esc)")
           } else {
-            let canSend = !viewModel.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-              || !viewModel.pendingAttachments.isEmpty
             Button {
-              viewModel.sendComposerPrompt()
+              viewModel.sendComposerPromptNow()
             } label: {
               Image(systemName: "arrow.up.circle.fill")
                 .font(.system(size: 20))
-                .foregroundStyle(canSend ? Color.accentColor : Color.secondary.opacity(0.4))
+                .foregroundStyle(draft.hasContent ? Color.accentColor : Color.secondary.opacity(0.4))
             }
             .buttonStyle(.plain)
-            .disabled(!canSend)
+            .disabled(!draft.hasContent)
             .keyboardShortcut(.return, modifiers: .command)
             .help("Send (⌘↩)")
           }
         }
       }
-      .padding(12)
+      .padding(14)
       .background(
         RoundedRectangle(cornerRadius: 12)
           .fill(Color(nsColor: .controlBackgroundColor))
           .overlay(
             RoundedRectangle(cornerRadius: 12)
-              .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+              .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
           )
       )
     }
     .padding(.horizontal, 20)
     .padding(.vertical, 14)
     .background(Color(nsColor: .windowBackgroundColor))
+  }
+
+  private var queuedPromptsStrip: some View {
+    VStack(alignment: .leading, spacing: 5) {
+      HStack(spacing: 6) {
+        Image(systemName: "clock.arrow.circlepath")
+          .font(.system(size: 10.5))
+          .foregroundStyle(.secondary)
+        Text("Queued (\(viewModel.queuedPrompts.count))")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(.secondary)
+        Spacer()
+      }
+      ForEach(viewModel.queuedPrompts) { item in
+        HStack(spacing: 8) {
+          Text(item.text)
+            .font(.system(size: 12))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .foregroundStyle(.primary.opacity(0.9))
+          if !item.attachments.isEmpty {
+            Text("\(item.attachments.count) file\(item.attachments.count == 1 ? "" : "s")")
+              .font(.system(size: 10.5))
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 5)
+              .padding(.vertical, 1)
+              .background(Capsule().fill(Color.primary.opacity(0.06)))
+          }
+          Spacer()
+          Button {
+            viewModel.sendQueuedPromptNow(id: item.id)
+          } label: {
+            Label("Send now", systemImage: "bolt.fill")
+              .font(.system(size: 10.5, weight: .semibold))
+              .foregroundStyle(Color.accentColor)
+              .padding(.horizontal, 7)
+              .padding(.vertical, 2.5)
+              .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+          }
+          .buttonStyle(.plain)
+          .help("Interrupt current response and run this prompt now")
+
+          Button {
+            viewModel.editQueuedPrompt(id: item.id)
+          } label: {
+            Image(systemName: "pencil")
+              .font(.system(size: 11))
+              .foregroundStyle(.secondary)
+          }
+          .buttonStyle(.plain)
+          .help("Move back to input box to edit")
+
+          Button {
+            viewModel.removeQueuedPrompt(id: item.id)
+          } label: {
+            Image(systemName: "xmark")
+              .font(.system(size: 10.5, weight: .semibold))
+              .foregroundStyle(.secondary)
+          }
+          .buttonStyle(.plain)
+          .help("Remove from queue")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+          RoundedRectangle(cornerRadius: 8)
+            .fill(Color(nsColor: .controlBackgroundColor).opacity(0.85))
+            .overlay(
+              RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+        )
+      }
+    }
+    .padding(.horizontal, 2)
   }
 }
 
