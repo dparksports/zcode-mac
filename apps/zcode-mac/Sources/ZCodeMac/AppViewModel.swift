@@ -173,6 +173,10 @@ public final class AppViewModel {
   @ObservationIgnored private var pendingReasoningDelta = ""
   @ObservationIgnored private var deltaFlushTask: Task<Void, Never>?
   @ObservationIgnored private var pendingApprovalContinuation: CheckedContinuation<ToolApprovalDecision, Never>?
+  @ObservationIgnored private var isHoveringQuotaButton = false
+  @ObservationIgnored private var isHoveringQuotaPopover = false
+  @ObservationIgnored private var isQuotaPopoverPinned = false
+  @ObservationIgnored private var quotaHoverTask: Task<Void, Never>?
 
   private let defaults = UserDefaults.standard
 
@@ -938,6 +942,79 @@ public final class AppViewModel {
     interactionMode = mode
     defaults.set(mode.rawValue, forKey: "zcode.mac.interactionMode")
     showModePopover = false
+  }
+
+  // MARK: - Coding Plan Quota Hover & Popover Coordination
+
+  public var quotaTooltipSummary: String {
+    guard let snap = quotaSnapshot, snap.hasAnyBucket else {
+      return "Coding Plan Usage Remaining (hover or click for details)"
+    }
+    var parts: [String] = []
+    if let five = snap.fiveHours {
+      parts.append("5h: \(Int(five.remainingPercentage.rounded()))%")
+    }
+    if let weekly = snap.weekly {
+      parts.append("Weekly: \(Int(weekly.remainingPercentage.rounded()))%")
+    }
+    if let mcp = snap.mcp {
+      parts.append("MCP: \(Int(mcp.remainingPercentage.rounded()))%")
+    }
+    return parts.joined(separator: " · ")
+  }
+
+  public func setQuotaButtonHovering(_ hovering: Bool) {
+    isHoveringQuotaButton = hovering
+    updateQuotaHoverState()
+  }
+
+  public func setQuotaPopoverHovering(_ hovering: Bool) {
+    isHoveringQuotaPopover = hovering
+    updateQuotaHoverState()
+  }
+
+  public func toggleQuotaPopoverPinned() {
+    quotaHoverTask?.cancel()
+    quotaHoverTask = nil
+    if showQuotaPopover && isQuotaPopoverPinned {
+      isQuotaPopoverPinned = false
+      showQuotaPopover = false
+    } else {
+      isQuotaPopoverPinned = true
+      showQuotaPopover = true
+      refreshCodingPlanQuota(force: false)
+    }
+  }
+
+  public func handleQuotaPopoverDismissed() {
+    if !showQuotaPopover {
+      isQuotaPopoverPinned = false
+      isHoveringQuotaPopover = false
+    }
+  }
+
+  private func updateQuotaHoverState() {
+    quotaHoverTask?.cancel()
+    let hoveringAny = isHoveringQuotaButton || isHoveringQuotaPopover
+    if hoveringAny {
+      guard !showQuotaPopover else { return }
+      quotaHoverTask = Task { [weak self] in
+        try? await Task.sleep(nanoseconds: 90_000_000) // 90 ms anti-flicker open delay
+        guard !Task.isCancelled, let self else { return }
+        if self.isHoveringQuotaButton || self.isHoveringQuotaPopover {
+          self.showQuotaPopover = true
+          self.refreshCodingPlanQuota(force: false)
+        }
+      }
+    } else if !isQuotaPopoverPinned && showQuotaPopover {
+      quotaHoverTask = Task { [weak self] in
+        try? await Task.sleep(nanoseconds: 220_000_000) // 220 ms grace window to move cursor into popover
+        guard !Task.isCancelled, let self else { return }
+        if !self.isHoveringQuotaButton && !self.isHoveringQuotaPopover && !self.isQuotaPopoverPinned {
+          self.showQuotaPopover = false
+        }
+      }
+    }
   }
 
   public func resolveToolApproval(_ decision: ToolApprovalDecision) {
