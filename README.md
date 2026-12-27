@@ -1,6 +1,10 @@
-# ZCode — Token Saver & Native Swift 6 macOS Edition
+# ZCode Native
 
-A streamlined, token-efficient **ZCode** fork combining:
+> **Ludicrously fast, token-optimized ZCode — native for Apple Macs.**
+>
+> Zero Electron · Pure Swift 6 · Shared `~/.zcode/` State · Token Saver Ready
+
+A streamlined **ZCode** fork combining:
 
 1. **Native Swift 6 macOS App (`ZCode Native`)** — zero Electron, zero Chromium, `0` external package dependencies (**2.23 MB** unpacked `.app`, **1.66 MB** `.dmg`).
 2. **Native `Token Saver` Runtime** — built-in output compaction, structural outlining, disjoint-path parallel scheduling, workspace layout snapshotting, and cache-TTL-aligned `microcompact`.
@@ -21,7 +25,7 @@ By replacing Electron (`240 MB` Chromium + 4 helper processes), `app.asar` (`371
 - **~36× faster release builds**: **5.24 s** (`swift build -c release` + `.dmg`) vs. **3m 09s** (`pnpm bundle:desktop`).
 - **Zero Chromium / Node helper overhead**: Native 3-column `NavigationSplitView`, `URLSession` SSE streaming, Keychain-backed credentials (`Security.framework`), system `/usr/lib/libsqlite3.dylib` for `~/.zcode/v2/tasks-index.sqlite`, and direct Darwin `forkpty` terminal sessions.
 - **Zero migration**: Reads and writes the exact same `~/.zcode/v2/setting.json`, `tasks-index.sqlite`, and `~/.zcode/cli/rollout/model-io-*.jsonl` logs as the TypeScript CLI and Electron app.
-- **Clean Apple Silicon signing**: Includes ad-hoc `codesign --force --deep --sign -` + `codesign --verify --deep --strict` in both [apps/zcode-mac/scripts/build-dmg.sh](apps/zcode-mac/scripts/build-dmg.sh) and Electron's [electron-builder.config.js](packages/desktop/electron-builder.config.js) (`afterPack:adhocSignMacApp`) so unsigned local builds do not trigger macOS _"app is damaged"_ errors.
+- **Clean Apple Silicon signing**: Built and verified with `codesign --force --deep --sign -` + `codesign --verify --deep --strict` in [apps/zcode-mac/scripts/build-dmg.sh](apps/zcode-mac/scripts/build-dmg.sh).
 
 ---
 
