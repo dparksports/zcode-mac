@@ -37,6 +37,51 @@ public enum MarkdownBlock: Sendable, Equatable, Identifiable {
   }
 }
 
+/// Thread-safe bounded LRU-like cache for parsed `[MarkdownBlock]` arrays so unchanged chat messages
+/// never re-run block parsing on SwiftUI re-renders or scrolling.
+public final class MarkdownBlockCache: @unchecked Sendable {
+  public static let shared = MarkdownBlockCache()
+
+  private let lock = NSLock()
+  private var cache: [String: [MarkdownBlock]] = [:]
+  private var insertionOrder: [String] = []
+  private let capacity: Int
+
+  public init(capacity: Int = 128) {
+    self.capacity = max(8, capacity)
+  }
+
+  public func parseCached(_ markdown: String) -> [MarkdownBlock] {
+    lock.lock()
+    if let hit = cache[markdown] {
+      lock.unlock()
+      return hit
+    }
+    lock.unlock()
+
+    let parsed = MarkdownBlockParser.parse(markdown)
+
+    lock.lock()
+    if cache[markdown] == nil {
+      cache[markdown] = parsed
+      insertionOrder.append(markdown)
+      if insertionOrder.count > capacity {
+        let evicted = insertionOrder.removeFirst()
+        cache.removeValue(forKey: evicted)
+      }
+    }
+    lock.unlock()
+    return parsed
+  }
+
+  public func clear() {
+    lock.lock()
+    cache.removeAll()
+    insertionOrder.removeAll()
+    lock.unlock()
+  }
+}
+
 /// Pure Swift, zero-dependency block-level Markdown parser (streaming-safe for unclosed code fences).
 public enum MarkdownBlockParser {
   public static func parse(_ markdown: String) -> [MarkdownBlock] {

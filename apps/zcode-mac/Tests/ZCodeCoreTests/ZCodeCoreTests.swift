@@ -375,7 +375,7 @@ struct ZCodeCoreTests {
   func sseParsersAssembleToolCalls() throws {
     var anth = AnthropicSSEParser()
     let a1 = try anth.consumePayload(#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"Read","input":{}}}"#)
-    #expect(a1.isEmpty)
+    #expect(a1 == [.toolCallStarted(id: "tu_1", name: "Read")])
     _ = try anth.consumePayload(#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#)
     _ = try anth.consumePayload(#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"README.md\"}"}}"#)
     let aStop = try anth.consumePayload(#"{"type":"content_block_stop","index":0}"#)
@@ -750,5 +750,124 @@ struct ZCodeCoreTests {
     deniedStore.resetCache()
     _ = deniedStore.loadWithStatus(account: "oauth_access_token_zai")
     #expect(deniedBackend.readCount == 2)
+  }
+
+  @Test("SteeringInbox injects queued user notes into NativeAgentEngine after a tool wave")
+  func steeringInboxInjectsNoteBetweenToolTurns() async throws {
+    let inbox = SteeringInbox()
+    actor TurnTracker {
+      var calls = 0
+      var secondTurnMessages: [AgentWireMessage] = []
+      func recordTurn(messages: [AgentWireMessage]) -> Int {
+        calls += 1
+        if calls == 2 {
+          secondTurnMessages = messages
+        }
+        return calls
+      }
+    }
+    let tracker = TurnTracker()
+
+    let stream = NativeAgentEngine.runAgentLoop(
+      config: DirectLLMConfig(provider: .anthropic, model: "claude-sonnet-4-5", apiKey: "test"),
+      workspacePath: FileManager.default.temporaryDirectory.path,
+      workspaceSnapshot: nil,
+      history: [ChatMessage(role: .user, text: "Check workspace")],
+      steeringInbox: inbox,
+      tokenMode: .saver,
+      interactionMode: .plan,
+      streamTurn: { _, _, msgs, _ in
+        AsyncThrowingStream { continuation in
+          Task {
+            let callNum = await tracker.recordTurn(messages: msgs)
+            if callNum == 1 {
+              await inbox.enqueue("Focus on Swift tests only")
+              continuation.yield(.textDelta("Inspecting…"))
+              continuation.yield(
+                .toolCall(
+                  ToolCallRequest(
+                    id: "call_steer_1",
+                    name: "Glob",
+                    argumentsJSON: #"{"pattern":"*.swift"}"#
+                  )
+                )
+              )
+              continuation.yield(.completed(stopReason: "tool_use"))
+            } else {
+              continuation.yield(.textDelta("Done with Swift tests."))
+              continuation.yield(.completed(stopReason: "end_turn"))
+            }
+            continuation.finish()
+          }
+        }
+      }
+    )
+
+    var collected = ""
+    for try await event in stream {
+      if case .textDelta(let d) = event {
+        collected += d
+      }
+    }
+
+    let finalCalls = await tracker.calls
+    let secondTurnMessages = await tracker.secondTurnMessages
+    #expect(finalCalls == 2)
+    #expect(collected.contains("Done with Swift tests."))
+    let hasSteeredUserMsg = secondTurnMessages.contains { msg in
+      if case .user(let text, _) = msg { return text == "Focus on Swift tests only" }
+      return false
+    }
+    #expect(hasSteeredUserMsg)
+  }
+
+  @Test("MarkdownBlockCache returns cached blocks and respects capacity")
+  func markdownBlockCacheBehavior() {
+    let cache = MarkdownBlockCache(capacity: 8)
+    let sample = "# Heading\n\n- Item 1\n- Item 2"
+    let first = cache.parseCached(sample)
+    let second = cache.parseCached(sample)
+    #expect(first == second)
+    #expect(first == MarkdownBlockParser.parse(sample))
+
+    for i in 0..<16 {
+      let parsed = cache.parseCached("Paragraph number \(i)")
+      #expect(parsed.count == 1)
+    }
+    cache.clear()
+    #expect(cache.parseCached(sample) == first)
+  }
+
+  @Test("DirectLLMClient attaches ephemeral cache_control to latest message and emits toolCallStarted")
+  func promptCacheBreakpointAndToolCallStarted() throws {
+    let cfg = DirectLLMConfig(provider: .zaiCodingPlan, model: "GLM-5.3-Flash", apiKey: "k")
+    let req = try DirectLLMClient.buildRequest(
+      url: URL(string: cfg.endpointURL)!,
+      config: cfg,
+      apiKey: "k",
+      systemPrompt: "sys",
+      messages: [
+        .user("First turn"),
+        .assistant(text: "Checking", toolCalls: [ToolCallRequest(id: "c1", name: "Read", argumentsJSON: #"{"path":"a.swift"}"#)]),
+        .toolResults([ToolResultPayload(toolCallID: "c1", toolName: "Read", content: "let x = 1", isError: false)]),
+      ],
+      tools: []
+    )
+    let rawBody = try #require(req.httpBody)
+    let body = try #require(try JSONSerialization.jsonObject(with: rawBody) as? [String: Any])
+    let msgs = try #require(body["messages"] as? [[String: Any]])
+    let lastBlocks = try #require(msgs.last?["content"] as? [[String: Any]])
+    let cacheCtrl = try #require(lastBlocks.last?["cache_control"] as? [String: Any])
+    #expect(cacheCtrl["type"] as? String == "ephemeral")
+
+    // Anthropic SSE parser emits toolCallStarted immediately on content_block_start
+    var aParser = AnthropicSSEParser()
+    let aEvents = try aParser.consumePayload(#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"Grep","input":{}}}"#)
+    #expect(aEvents.contains(.toolCallStarted(id: "tu_1", name: "Grep")))
+
+    // OpenAI SSE parser emits toolCallStarted immediately when function name first streams
+    var oParser = OpenAISSEParser()
+    let oEvents = try oParser.consumePayload(#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"Read","arguments":""}}]}}]}"#)
+    #expect(oEvents.contains(.toolCallStarted(id: "call_1", name: "Read")))
   }
 }

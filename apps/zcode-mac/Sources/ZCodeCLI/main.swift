@@ -139,7 +139,7 @@ struct ZCodeSwiftCLI {
           fflush(stdout)
         case .toolResult(let tool):
           fputs("\n[\(tool.toolName)] \(tool.summary) (\(tool.durationMs)ms)\n", stderr)
-        case .status, .reasoningDelta, .usage, .finished:
+        case .status, .reasoningDelta, .toolCallStarted, .usage, .finished:
           break
         }
       }

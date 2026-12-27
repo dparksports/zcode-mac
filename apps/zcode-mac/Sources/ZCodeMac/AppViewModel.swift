@@ -27,6 +27,59 @@ public enum WorkspaceSection: String, CaseIterable, Identifiable {
   }
 }
 
+/// Isolated composer draft state so typing never invalidates `MessageTimelineView`
+/// and streaming tokens never invalidate `ComposerBarView`.
+@MainActor
+@Observable
+public final class ComposerDraftState {
+  public var text: String = ""
+  public var pendingAttachments: [PromptAttachment] = []
+
+  public init() {}
+
+  public var hasContent: Bool {
+    !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
+  }
+}
+
+public struct StreamingToolStatus: Identifiable, Sendable, Equatable {
+  public let id: String
+  public let name: String
+
+  public init(id: String, name: String) {
+    self.id = id
+    self.name = name
+  }
+}
+
+/// Isolated active-turn streaming buffer flushed at ~30 Hz (33 ms) so `AppViewModel.messages`
+/// is not mutated 100+ times/sec during SSE streaming.
+@MainActor
+@Observable
+public final class StreamingTurnBuffer {
+  public var isActive: Bool = false
+  public var messageID: String = ""
+  public var model: String?
+  public var text: String = ""
+  public var reasoning: String = ""
+  public var toolCalls: [ToolCallRecord] = []
+  public var activeTools: [StreamingToolStatus] = []
+  public var timestamp: Date = Date()
+
+  public init() {}
+
+  public func reset() {
+    isActive = false
+    messageID = ""
+    model = nil
+    text = ""
+    reasoning = ""
+    toolCalls = []
+    activeTools = []
+    timestamp = Date()
+  }
+}
+
 @MainActor
 @Observable
 public final class AppViewModel {
@@ -54,8 +107,10 @@ public final class AppViewModel {
   public var isLoadingQuota = false
   public var quotaError: String?
 
-  // Pending composer file/image attachments
-  public var pendingAttachments: [PromptAttachment] = []
+  // Isolated composer draft & 30 Hz active streaming buffer (zero-lag typing during streaming)
+  public let composerDraft = ComposerDraftState()
+  public let streamingBuffer = StreamingTurnBuffer()
+  public var queuedPrompts: [QueuedPrompt] = []
 
   // Native OAuth & Credential Import State (Zero Node)
   public var zaiAccount: ZCodeOAuthAccount?
@@ -63,6 +118,14 @@ public final class AppViewModel {
   public var activeOAuthLoginProvider: ZCodeOAuthProvider?
   public var authStatusMessage: String?
   public var authErrorMessage: String?
+
+  // Conversation state
+  public var messages: [ChatMessage] = []
+  public var isGenerating = false
+  public var statusBanner: String?
+  public var contextUsage = ContextUsageState()
+  public var workspaceSnapshot: WorkspaceSnapshot?
+  public var discoveredCLI: CLIBridgeEndpoint?
 
   // Workspaces & tasks (native sessions + RO ~/.zcode/v2/tasks-index.sqlite)
   public var projects: [WorkspaceProject] = []
@@ -79,15 +142,6 @@ public final class AppViewModel {
   public var newProjectParentPath = ""
   public var newProjectInitGit = true
   public var newProjectError: String?
-
-  // Conversation state
-  public var messages: [ChatMessage] = []
-  public var composerText = ""
-  public var isGenerating = false
-  public var statusBanner: String?
-  public var contextUsage = ContextUsageState()
-  public var workspaceSnapshot: WorkspaceSnapshot?
-  public var discoveredCLI: CLIBridgeEndpoint?
 
   // Telemetry & Outline
   public var benchmarkReport = AggregateBenchmarkReport(sessions: [])
@@ -110,6 +164,12 @@ public final class AppViewModel {
   private let patResolver = CodingPlanPATResolver()
   private var activeStreamTask: Task<Void, Never>?
   private var activeOAuthTask: Task<Void, Never>?
+  private var activeSteeringInbox: SteeringInbox?
+
+  // 30 Hz (~33 ms) streaming delta coalescing buffers (not @Observable — zero SwiftUI work per token)
+  @ObservationIgnored private var pendingTextDelta = ""
+  @ObservationIgnored private var pendingReasoningDelta = ""
+  @ObservationIgnored private var deltaFlushTask: Task<Void, Never>?
 
   private let defaults = UserDefaults.standard
 
@@ -139,6 +199,26 @@ public final class AppViewModel {
     reloadFromDisk()
     if savedProvider.oauthProvider != nil && hasActiveCredentials {
       refreshCodingPlanQuota(force: false)
+    }
+    prewarmRuntimeConnection()
+  }
+
+  /// Silently warms DNS + TLS + HTTP/2 connection pool and caches the OAuth Coding Plan PAT
+  /// so the first prompt hits a warm socket with minimal TTFT.
+  public func prewarmRuntimeConnection() {
+    let endpoint = directEndpoint
+    let provider = directProvider
+    let resolver = patResolver
+    let manualKey = directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    let oauthProvider = provider.oauthProvider
+    let loginToken = oauthProvider.flatMap { ZCodeNativeAuthStore.loadOAuthAccessToken(provider: $0) }
+
+    Task.detached(priority: .utility) {
+      async let tlsWarm: Void = DirectLLMClient.prewarmConnection(endpointURL: endpoint)
+      if manualKey.isEmpty, let oauthProvider, let loginToken {
+        _ = try? await resolver.resolvePAT(provider: oauthProvider, loginToken: loginToken, forceRefresh: false)
+      }
+      _ = await tlsWarm
     }
   }
 
@@ -237,14 +317,14 @@ public final class AppViewModel {
     if panel.runModal() == .OK {
       for url in panel.urls {
         let std = url.standardizedFileURL
-        guard !pendingAttachments.contains(where: { $0.url == std }) else { continue }
-        pendingAttachments.append(PromptAttachment(url: std))
+        guard !composerDraft.pendingAttachments.contains(where: { $0.url == std }) else { continue }
+        composerDraft.pendingAttachments.append(PromptAttachment(url: std))
       }
     }
   }
 
   public func removeAttachment(id: String) {
-    pendingAttachments.removeAll { $0.id == id }
+    composerDraft.pendingAttachments.removeAll { $0.id == id }
   }
 
   // MARK: - Coding Plan Usage Remaining Quota & Read-Only Login Probe
@@ -715,6 +795,7 @@ public final class AppViewModel {
     directModel = provider.defaultModel
     directAPIKey = KeychainSecretStore.load(account: "direct_api_key_\(provider.rawValue)") ?? ""
     persistDirectAPISettings()
+    prewarmRuntimeConnection()
   }
 
   public func persistPreferences() {
@@ -849,30 +930,105 @@ public final class AppViewModel {
   }
 
   public func cancelGeneration() {
+    commitInterruptedStreamingBuffer(note: "\n\n_(cancelled)_")
     activeStreamTask?.cancel()
     activeStreamTask = nil
+    activeSteeringInbox = nil
     isGenerating = false
     statusBanner = nil
-    if let lastIdx = messages.indices.last, messages[lastIdx].isStreaming {
-      messages[lastIdx].isStreaming = false
+  }
+
+  /// Enter key behavior: sends immediately when idle, or queues when the agent is busy.
+  public func sendComposerPrompt() {
+    let prompt = composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !prompt.isEmpty || !composerDraft.pendingAttachments.isEmpty else { return }
+    let attachments = composerDraft.pendingAttachments
+    composerDraft.text = ""
+    composerDraft.pendingAttachments = []
+    let effectivePrompt = prompt.isEmpty ? "Please inspect the attached file(s)." : prompt
+
+    if isGenerating {
+      queuedPrompts.append(QueuedPrompt(text: effectivePrompt, attachments: attachments))
+    } else {
+      sendPrompt(effectivePrompt, attachments: attachments)
     }
   }
 
-  public func sendComposerPrompt() {
-    let prompt = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard (!prompt.isEmpty || !pendingAttachments.isEmpty), !isGenerating else { return }
-    composerText = ""
+  /// Send Now (⌘↩ or Send Now button): interrupts the active turn cleanly (preserving partial output)
+  /// and dispatches the new prompt immediately.
+  public func sendComposerPromptNow() {
+    let prompt = composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !prompt.isEmpty || !composerDraft.pendingAttachments.isEmpty else { return }
+    let attachments = composerDraft.pendingAttachments
+    composerDraft.text = ""
+    composerDraft.pendingAttachments = []
     let effectivePrompt = prompt.isEmpty ? "Please inspect the attached file(s)." : prompt
-    sendPrompt(effectivePrompt)
+    interruptAndSend(text: effectivePrompt, attachments: attachments)
   }
 
-  public func sendPrompt(_ prompt: String) {
+  public func sendQueuedPromptNow(id: String) {
+    guard let idx = queuedPrompts.firstIndex(where: { $0.id == id }) else { return }
+    let item = queuedPrompts.remove(at: idx)
+    interruptAndSend(text: item.text, attachments: item.attachments)
+  }
+
+  public func editQueuedPrompt(id: String) {
+    guard let idx = queuedPrompts.firstIndex(where: { $0.id == id }) else { return }
+    let item = queuedPrompts.remove(at: idx)
+    composerDraft.text = item.text
+    composerDraft.pendingAttachments = item.attachments
+  }
+
+  public func removeQueuedPrompt(id: String) {
+    queuedPrompts.removeAll { $0.id == id }
+  }
+
+  private func interruptAndSend(text: String, attachments: [PromptAttachment]) {
+    if isGenerating {
+      commitInterruptedStreamingBuffer(note: "\n\n_(interrupted by new prompt)_")
+      activeStreamTask?.cancel()
+      activeStreamTask = nil
+      activeSteeringInbox = nil
+      isGenerating = false
+      statusBanner = nil
+    }
+    sendPrompt(text, attachments: attachments)
+  }
+
+  private func commitInterruptedStreamingBuffer(note: String) {
+    flushStreamingDeltasNow()
+    guard streamingBuffer.isActive else { return }
+    var finalText = streamingBuffer.text
+    if !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !streamingBuffer.toolCalls.isEmpty {
+      finalText += note
+      messages.append(
+        ChatMessage(
+          id: streamingBuffer.messageID.isEmpty ? UUID().uuidString : streamingBuffer.messageID,
+          role: .assistant,
+          text: finalText,
+          reasoning: streamingBuffer.reasoning.isEmpty ? nil : streamingBuffer.reasoning,
+          model: streamingBuffer.model,
+          toolCalls: streamingBuffer.toolCalls,
+          timestamp: streamingBuffer.timestamp,
+          isStreaming: false
+        )
+      )
+    }
+    streamingBuffer.reset()
+  }
+
+  public func sendPrompt(_ prompt: String, attachments explicitAttachments: [PromptAttachment]? = nil) {
     activeSection = .chat
     statusBanner = nil
 
     // Consume pending attachments (text files injected as bounded context; images sent as base64 blocks)
-    let attachments = pendingAttachments
-    pendingAttachments = []
+    let attachments: [PromptAttachment]
+    if let explicitAttachments {
+      attachments = explicitAttachments
+    } else {
+      attachments = composerDraft.pendingAttachments
+      composerDraft.pendingAttachments = []
+    }
 
     var attachedTextBlocks: [String] = []
     var attachedImages: [AttachedImagePayload] = []
@@ -985,15 +1141,11 @@ public final class AppViewModel {
     }
 
     let assistantID = UUID().uuidString
-    messages.append(
-      ChatMessage(
-        id: assistantID,
-        role: .assistant,
-        text: "",
-        model: engineMode == .nativeSwiftDirect ? directModel : nil,
-        isStreaming: true
-      )
-    )
+    streamingBuffer.reset()
+    streamingBuffer.messageID = assistantID
+    streamingBuffer.model = engineMode == .nativeSwiftDirect ? directModel : nil
+    streamingBuffer.timestamp = Date()
+    streamingBuffer.isActive = true
     isGenerating = true
 
     let workspace = selectedWorkspacePath
@@ -1003,7 +1155,7 @@ public final class AppViewModel {
     let currentInteractionMode = interactionMode
     let cliEndpoint = discoveredCLI ?? ZCodeCLIBridge.discoverEndpoint(workspacePath: workspace)
     let snapshot = workspaceSnapshot ?? WorkspaceSnapshotter.capture(workspacePath: workspace)
-    var historySnapshot = Array(messages.dropLast())
+    var historySnapshot = messages
     if !attachedTextBlocks.isEmpty, let lastIdx = historySnapshot.indices.last, historySnapshot[lastIdx].role == .user {
       historySnapshot[lastIdx].text = wirePrompt
     }
@@ -1093,7 +1245,8 @@ public final class AppViewModel {
           }
         }
       } catch is CancellationError {
-        appendAssistantText(id: assistantID, delta: "\n\n_(cancelled)_")
+        // Interrupted/cancelled turns were already committed by cancelGeneration() / interruptAndSend().
+        return
       } catch {
         appendAssistantText(id: assistantID, delta: "\n\n**Error:** \(error.localizedDescription)")
       }
@@ -1137,12 +1290,15 @@ public final class AppViewModel {
     tokenMode: TokenOptimizationMode,
     interactionMode: AgentInteractionMode
   ) async throws {
+    let steeringInbox = SteeringInbox()
+    activeSteeringInbox = steeringInbox
     let stream = NativeAgentEngine.runAgentLoop(
       config: config,
       workspacePath: workspace,
       workspaceSnapshot: snapshot,
       history: history,
       attachedImages: attachedImages,
+      steeringInbox: steeringInbox,
       tokenMode: tokenMode,
       interactionMode: interactionMode
     )
@@ -1154,7 +1310,16 @@ public final class AppViewModel {
         appendAssistantText(id: assistantID, delta: delta)
       case .reasoningDelta(let delta):
         appendAssistantReasoning(id: assistantID, delta: delta)
+      case .toolCallStarted(let id, let name):
+        if !streamingBuffer.activeTools.contains(where: { $0.id == id }) {
+          streamingBuffer.activeTools.append(StreamingToolStatus(id: id, name: name))
+        }
       case .toolResult(let tool):
+        if !streamingBuffer.activeTools.isEmpty {
+          if let idx = streamingBuffer.activeTools.firstIndex(where: { $0.name == tool.toolName }) {
+            streamingBuffer.activeTools.remove(at: idx)
+          }
+        }
         appendAssistantTool(id: assistantID, tool: tool)
       case .usage(let input, let output, let cacheRead, let cacheWrite):
         contextUsage.inputTokens += input
@@ -1227,34 +1392,83 @@ public final class AppViewModel {
   }
 
   private func appendAssistantText(id: String, delta: String) {
-    guard let idx = messages.firstIndex(where: { $0.id == id }) else { return }
-    messages[idx].text += delta
+    guard streamingBuffer.isActive, streamingBuffer.messageID == id else { return }
+    pendingTextDelta += delta
+    scheduleStreamingFlush()
   }
 
   private func appendAssistantReasoning(id: String, delta: String) {
-    guard let idx = messages.firstIndex(where: { $0.id == id }) else { return }
-    messages[idx].reasoning = (messages[idx].reasoning ?? "") + delta
+    guard streamingBuffer.isActive, streamingBuffer.messageID == id else { return }
+    pendingReasoningDelta += delta
+    scheduleStreamingFlush()
+  }
+
+  private func scheduleStreamingFlush() {
+    guard deltaFlushTask == nil else { return }
+    deltaFlushTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 33_000_000) // ~30 Hz coalescing
+      self?.flushStreamingDeltasNow()
+    }
+  }
+
+  private func flushStreamingDeltasNow() {
+    deltaFlushTask?.cancel()
+    deltaFlushTask = nil
+    if !pendingTextDelta.isEmpty {
+      streamingBuffer.text += pendingTextDelta
+      pendingTextDelta = ""
+    }
+    if !pendingReasoningDelta.isEmpty {
+      streamingBuffer.reasoning += pendingReasoningDelta
+      pendingReasoningDelta = ""
+    }
   }
 
   private func appendAssistantTool(id: String, tool: ToolCallRecord) {
-    guard let idx = messages.firstIndex(where: { $0.id == id }) else { return }
-    messages[idx].toolCalls.append(tool)
+    guard streamingBuffer.isActive, streamingBuffer.messageID == id else { return }
+    flushStreamingDeltasNow()
+    streamingBuffer.toolCalls.append(tool)
     contextUsage.totalRawToolBytes += tool.rawBytes
     contextUsage.totalCompactedToolBytes += tool.compactedBytes
   }
 
   private func finishStreaming(id: String, persist: Bool) {
-    if let idx = messages.firstIndex(where: { $0.id == id }) {
-      messages[idx].isStreaming = false
+    guard streamingBuffer.isActive, streamingBuffer.messageID == id else {
+      isGenerating = false
+      statusBanner = nil
+      activeStreamTask = nil
+      activeSteeringInbox = nil
+      return
     }
+    flushStreamingDeltasNow()
+    let finalized = ChatMessage(
+      id: streamingBuffer.messageID,
+      role: .assistant,
+      text: streamingBuffer.text,
+      reasoning: streamingBuffer.reasoning.isEmpty ? nil : streamingBuffer.reasoning,
+      model: streamingBuffer.model,
+      toolCalls: streamingBuffer.toolCalls,
+      timestamp: streamingBuffer.timestamp,
+      isStreaming: false
+    )
+    streamingBuffer.reset()
+    messages.append(finalized)
+
     isGenerating = false
     statusBanner = nil
     activeStreamTask = nil
+    activeSteeringInbox = nil
     if persist {
       persistActiveNativeSession()
       if directProvider.oauthProvider != nil && hasActiveCredentials {
         refreshCodingPlanQuota(force: true)
       }
+    }
+
+    // Automatically dequeue the next queued prompt if one is waiting.
+    if !queuedPrompts.isEmpty {
+      let next = queuedPrompts.removeFirst()
+      sendPrompt(next.text, attachments: next.attachments)
     }
   }
 

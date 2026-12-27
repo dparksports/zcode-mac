@@ -174,6 +174,25 @@ public struct AttachedImagePayload: Sendable, Equatable {
   }
 }
 
+public struct QueuedPrompt: Identifiable, Hashable, Sendable {
+  public let id: String
+  public let text: String
+  public let attachments: [PromptAttachment]
+  public let createdAt: Date
+
+  public init(
+    id: String = UUID().uuidString,
+    text: String,
+    attachments: [PromptAttachment] = [],
+    createdAt: Date = Date()
+  ) {
+    self.id = id
+    self.text = text
+    self.attachments = attachments
+    self.createdAt = createdAt
+  }
+}
+
 public struct CodingPlanQuotaBucket: Sendable, Equatable, Identifiable {
   public let id: String
   public let title: String

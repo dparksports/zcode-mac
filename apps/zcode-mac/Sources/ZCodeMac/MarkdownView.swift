@@ -7,7 +7,7 @@ struct MarkdownContentView: View {
   let workspacePath: String
 
   var body: some View {
-    let blocks = MarkdownBlockParser.parse(text)
+    let blocks = MarkdownBlockCache.shared.parseCached(text)
     VStack(alignment: .leading, spacing: 10) {
       ForEach(blocks) { block in
         renderBlock(block)
