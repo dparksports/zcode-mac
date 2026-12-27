@@ -2,14 +2,18 @@ import SwiftUI
 import ZCodeCore
 
 struct SidebarView: View {
+  @Environment(\.colorScheme) private var colorScheme
   @Bindable var viewModel: AppViewModel
 
   var body: some View {
-    if viewModel.activeSection == .settings {
-      settingsSidebar
-    } else {
-      workspaceSidebar
+    Group {
+      if viewModel.activeSection == .settings {
+        settingsSidebar
+      } else {
+        workspaceSidebar
+      }
     }
+    .background(ZCodeTheme.sidebarBackground(colorScheme))
   }
 
   // MARK: - 3-Zone Workspace Sidebar (Top Actions · Task List & Projects · User & Settings Footer)
@@ -154,6 +158,8 @@ struct SidebarView: View {
         }
       }
       .listStyle(.sidebar)
+      .scrollContentBackground(.hidden)
+      .background(ZCodeTheme.sidebarBackground(colorScheme))
 
       Divider()
         .opacity(0.5)

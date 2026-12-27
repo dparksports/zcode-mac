@@ -2,6 +2,7 @@ import SwiftUI
 import ZCodeCore
 
 struct OutlineExplorerView: View {
+  @Environment(\.colorScheme) private var colorScheme
   @Bindable var viewModel: AppViewModel
 
   private var filteredFiles: [String] {
@@ -108,7 +109,7 @@ struct OutlineExplorerView: View {
                 .padding(12)
             }
             .frame(minHeight: 140)
-            .background(Color(nsColor: .textBackgroundColor))
+            .background(ZCodeTheme.canvasBackground(colorScheme))
           }
         } else {
           ContentUnavailableView(

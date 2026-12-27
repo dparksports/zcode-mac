@@ -3,6 +3,7 @@ import SwiftUI
 import ZCodeCore
 
 struct WorkspaceInspectorView: View {
+  @Environment(\.colorScheme) private var colorScheme
   @Bindable var viewModel: AppViewModel
 
   var body: some View {
@@ -120,7 +121,7 @@ struct WorkspaceInspectorView: View {
       }
       .padding(14)
     }
-    .background(Color(nsColor: .windowBackgroundColor))
+    .background(ZCodeTheme.sidebarBackground(colorScheme))
   }
 
   private func infoRow(label: String, value: String) -> some View {
@@ -136,6 +137,7 @@ struct WorkspaceInspectorView: View {
 }
 
 struct NativeTerminalDrawerView: View {
+  @Environment(\.colorScheme) private var colorScheme
   @Bindable var viewModel: AppViewModel
 
   var body: some View {
@@ -158,7 +160,7 @@ struct NativeTerminalDrawerView: View {
       }
       .padding(.horizontal, 12)
       .padding(.vertical, 6)
-      .background(Color(nsColor: .windowBackgroundColor))
+      .background(ZCodeTheme.sidebarBackground(colorScheme))
 
       Divider()
 

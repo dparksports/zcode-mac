@@ -14,6 +14,7 @@ private final class PluginMarketplaceFilterState {
 }
 
 struct PluginMarketplaceView: View {
+  @Environment(\.colorScheme) private var colorScheme
   @Bindable var viewModel: AppViewModel
   private let filterState = PluginMarketplaceFilterState()
 
@@ -281,7 +282,7 @@ struct PluginMarketplaceView: View {
         .padding(.bottom, 28)
       }
     }
-    .background(Color(nsColor: .textBackgroundColor))
+    .background(ZCodeTheme.canvasBackground(colorScheme))
   }
 
   private func pluginCard(_ plugin: NativePluginItem) -> some View {
@@ -335,10 +336,10 @@ struct PluginMarketplaceView: View {
     .padding(13)
     .background(
       RoundedRectangle(cornerRadius: 12)
-        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.75))
+        .fill(ZCodeTheme.elevatedSurface(colorScheme))
         .overlay(
           RoundedRectangle(cornerRadius: 12)
-            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            .strokeBorder(ZCodeTheme.hairlineBorder(colorScheme), lineWidth: 1)
         )
     )
   }
@@ -369,11 +370,21 @@ private final class PluginIconMemoryCache {
   func bundledIcon(slug: String) -> NSImage? {
     let key = "bundled:\(slug)"
     if let hit = memory[key] { return hit }
-    let candidateURLs: [URL?] = [
-      Bundle.main.url(forResource: slug, withExtension: "png", subdirectory: "PluginIcons"),
-      Bundle.module.url(forResource: slug, withExtension: "png", subdirectory: "PluginIcons"),
-    ]
-    for url in candidateURLs.compactMap({ $0 }) {
+    // Note: Never call SwiftPM's generated `Bundle.module` directly because it calls `fatalError`
+    // in manually assembled `.app` bundles; check `Bundle.main` and optional side-by-side `.bundle` safely.
+    var candidateURLs: [URL] = []
+    if let mainURL = Bundle.main.url(forResource: slug, withExtension: "png", subdirectory: "PluginIcons") {
+      candidateURLs.append(mainURL)
+    }
+    let siblingBundleURL = Bundle.main.bundleURL
+      .deletingLastPathComponent()
+      .appendingPathComponent("ZCodeMac_ZCodeMac.bundle")
+    if let siblingBundle = Bundle(url: siblingBundleURL),
+      let url = siblingBundle.url(forResource: slug, withExtension: "png", subdirectory: "PluginIcons")
+    {
+      candidateURLs.append(url)
+    }
+    for url in candidateURLs {
       if let img = NSImage(contentsOf: url) {
         memory[key] = img
         return img

@@ -3,6 +3,7 @@ import SwiftUI
 import ZCodeCore
 
 struct ConversationView: View {
+  @Environment(\.colorScheme) private var colorScheme
   let viewModel: AppViewModel
 
   var body: some View {
@@ -11,7 +12,7 @@ struct ConversationView: View {
       Divider()
       ComposerBarView(viewModel: viewModel, draft: viewModel.composerDraft)
     }
-    .background(Color(nsColor: .textBackgroundColor))
+    .background(ZCodeTheme.canvasBackground(colorScheme))
   }
 }
 
@@ -188,6 +189,7 @@ private struct StreamingMessageRowView: View {
 /// Isolated composer bar. Observes `ComposerDraftState` and control states, never `messages`
 /// or `streamingBuffer.text`, ensuring zero-lag typing even during rapid token streaming.
 private struct ComposerBarView: View {
+  @Environment(\.colorScheme) private var colorScheme
   @Bindable var viewModel: AppViewModel
   @Bindable var draft: ComposerDraftState
 
@@ -507,16 +509,16 @@ private struct ComposerBarView: View {
       .padding(14)
       .background(
         RoundedRectangle(cornerRadius: 12)
-          .fill(Color(nsColor: .controlBackgroundColor))
+          .fill(ZCodeTheme.elevatedSurface(colorScheme))
           .overlay(
             RoundedRectangle(cornerRadius: 12)
-              .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+              .strokeBorder(ZCodeTheme.hairlineBorder(colorScheme), lineWidth: 1)
           )
       )
     }
     .padding(.horizontal, 20)
     .padding(.vertical, 14)
-    .background(Color(nsColor: .windowBackgroundColor))
+    .background(ZCodeTheme.canvasBackground(colorScheme))
   }
 
   private func toolApprovalCard(_ approval: ToolApprovalRequest) -> some View {

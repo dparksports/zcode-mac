@@ -11,6 +11,7 @@ private final class NewAutomationFormState {
 }
 
 struct AutomationsView: View {
+  @Environment(\.colorScheme) private var colorScheme
   @Bindable var viewModel: AppViewModel
   private let formState = NewAutomationFormState()
 
@@ -103,7 +104,7 @@ struct AutomationsView: View {
         .padding(24)
       }
     }
-    .background(Color(nsColor: .textBackgroundColor))
+    .background(ZCodeTheme.canvasBackground(colorScheme))
     .sheet(isPresented: $viewModel.showNewAutomationSheet) {
       newAutomationSheet
     }
