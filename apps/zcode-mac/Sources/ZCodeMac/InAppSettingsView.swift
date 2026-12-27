@@ -1,4 +1,7 @@
 import Observation
+import AppKit
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 import ZCodeCore
 
@@ -70,11 +73,7 @@ struct InAppSettingsView: View {
         badge: "macOS Native"
       )
     case .remoteDevices:
-      capabilityInfoCard(
-        title: "Remote Devices",
-        detail: "ZCode Native operates locally on your Mac with zero background relay daemons. Connect to remote hosts via SSH inside the Native PTY Terminal (⌘T) or Bash tool.",
-        badge: "Local First"
-      )
+      remoteDevicesSection
     case .keyboardShortcuts:
       keyboardShortcutsSection
     case .personalization:
@@ -495,6 +494,152 @@ struct InAppSettingsView: View {
         }
       }
     }
+  }
+
+  private var remoteDevicesSection: some View {
+    let isRunning = viewModel.remoteControlStatus == .connected
+      || viewModel.remoteControlStatus == .connecting
+      || viewModel.remoteControlStatus == .reconnecting
+    let statusColor: Color = switch viewModel.remoteControlStatus {
+    case .connected: .green
+    case .connecting, .reconnecting: .orange
+    case .error: .red
+    case .stopped: .secondary
+    }
+
+    return VStack(alignment: .leading, spacing: 14) {
+      settingsCard(title: "Mobile Remote Control") {
+        HStack {
+          HStack(spacing: 6) {
+            Circle().fill(statusColor).frame(width: 8, height: 8)
+            Text(viewModel.remoteControlStatus.displayName)
+              .font(.system(size: 13, weight: .semibold))
+              .foregroundStyle(statusColor)
+          }
+          Spacer()
+          if isRunning {
+            Button("Stop", role: .destructive) {
+              viewModel.stopRemoteControl()
+            }
+            .controlSize(.small)
+          } else {
+            Button("Start Remote Control") {
+              viewModel.startRemoteControl()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+          }
+        }
+
+        if let error = viewModel.remoteControlError, !error.isEmpty {
+          Text(error)
+            .font(.system(size: 11.5))
+            .foregroundStyle(.red)
+        }
+
+        Divider()
+
+        Picker(
+          "Connection Mode",
+          selection: Binding(
+            get: { viewModel.remoteControlMode },
+            set: { viewModel.setRemoteControlMode($0) }
+          )
+        ) {
+          ForEach(RemoteControlMode.allCases) { mode in
+            Label(mode.displayName, systemImage: mode.symbolName).tag(mode)
+          }
+        }
+        .pickerStyle(.radioGroup)
+
+        Text(viewModel.remoteControlMode.subtitle)
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
+
+        if viewModel.remoteControlMode == .cloudRelay {
+          HStack(spacing: 8) {
+            Text("Relay URL")
+              .font(.system(size: 12))
+              .foregroundStyle(.secondary)
+              .frame(width: 72, alignment: .leading)
+            TextField(
+              RemoteControlDefaults.cloudRelayWebSocketURL,
+              text: Binding(
+                get: { viewModel.remoteControlRelayURL },
+                set: { viewModel.setRemoteControlRelayURL($0) }
+              )
+            )
+            .textFieldStyle(.roundedBorder)
+            .font(.system(size: 12, design: .monospaced))
+          }
+        } else {
+          Text("Listening port: \(viewModel.remoteControlLocalPort) (works over Wi-Fi, Tailscale, or WireGuard)")
+            .font(.system(size: 11.5, design: .monospaced))
+            .foregroundStyle(.secondary)
+        }
+
+        Toggle(
+          "Read-only monitoring (disable remote prompt sending)",
+          isOn: Binding(
+            get: { viewModel.remoteControlReadOnly },
+            set: { viewModel.setRemoteControlReadOnly($0) }
+          )
+        )
+        .font(.system(size: 12.5))
+      }
+
+      settingsCard(title: "Pair Mobile Device") {
+        HStack(alignment: .top, spacing: 16) {
+          if let qr = generateQRCodeImage(from: viewModel.remoteControlPairingURL) {
+            Image(nsImage: qr)
+              .interpolation(.none)
+              .resizable()
+              .scaledToFit()
+              .frame(width: 132, height: 132)
+              .padding(6)
+              .background(RoundedRectangle(cornerRadius: 8).fill(Color.white))
+          }
+          VStack(alignment: .leading, spacing: 8) {
+            Text("Scan this QR code from your phone to monitor projects (exact desktop order), active tasks, and subagent status.")
+              .font(.system(size: 12))
+              .foregroundStyle(.secondary)
+            Text(viewModel.remoteControlPairingURL)
+              .font(.system(size: 11, design: .monospaced))
+              .foregroundStyle(.tertiary)
+              .lineLimit(2)
+              .textSelection(.enabled)
+            HStack(spacing: 8) {
+              Button("Copy Pairing URL") {
+                viewModel.copyRemoteControlPairingURL()
+              }
+              .controlSize(.small)
+              Button("Rotate Token / Revoke") {
+                viewModel.rotateRemoteControlToken()
+              }
+              .controlSize(.small)
+            }
+          }
+          Spacer()
+        }
+      }
+
+      capabilityInfoCard(
+        title: "Remote Hosts via SSH",
+        detail: "To work on remote servers directly, connect via SSH inside the Native PTY Terminal (⌘T) or the Bash tool.",
+        badge: "SSH Built-in"
+      )
+    }
+  }
+
+  private func generateQRCodeImage(from string: String) -> NSImage? {
+    let context = CIContext()
+    let filter = CIFilter.qrCodeGenerator()
+    filter.message = Data(string.utf8)
+    filter.correctionLevel = "M"
+    guard let output = filter.outputImage else { return nil }
+    let scaled = output.transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+    guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+    return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
   }
 
   private var worktreesSection: some View {

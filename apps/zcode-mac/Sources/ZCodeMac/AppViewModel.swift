@@ -179,6 +179,18 @@ public final class AppViewModel {
   public var subagentRuns: [SubagentRunRecord] = []
   private var activeNativeSessionID: String = "native_\(UUID().uuidString)"
 
+  // Mobile Remote Control (default: Official ZCode Cloud Relay, disabled by default)
+  public var remoteControlMode: RemoteControlMode = .cloudRelay
+  public var remoteControlReadOnly: Bool = true
+  public var remoteControlRelayURL: String = RemoteControlDefaults.cloudRelayWebSocketURL
+  public var remoteControlLocalPort: UInt16 = RemoteControlDefaults.defaultLocalPort
+  public var remoteControlStatus: RemoteControlConnectionStatus = .stopped
+  public var remoteControlError: String?
+  public var remoteControlToken: String = ""
+  public var remoteControlPairingURL: String = ""
+  private var localLANServer: LocalLANCompanionServer?
+  private var cloudRelayClient: CloudRelayWebSocketClient?
+
   // New Project sheet state
   public var showNewProjectSheet = false
   public var newProjectName = ""
@@ -264,6 +276,31 @@ public final class AppViewModel {
     self.zaiAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .zai)
     self.bigmodelAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .bigmodel)
     self.contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: initialModel)
+
+    // Load Remote Control preferences (default: Official ZCode Cloud Relay, read-only, stopped until user starts)
+    self.remoteControlMode = defaults.string(forKey: "zcode.mac.remoteControlMode")
+      .flatMap(RemoteControlMode.init(rawValue:)) ?? .cloudRelay
+    if defaults.object(forKey: "zcode.mac.remoteControlReadOnly") != nil {
+      self.remoteControlReadOnly = defaults.bool(forKey: "zcode.mac.remoteControlReadOnly")
+    } else {
+      self.remoteControlReadOnly = true
+    }
+    self.remoteControlRelayURL = defaults.string(forKey: "zcode.mac.remoteControlRelayURL")
+      ?? RemoteControlDefaults.cloudRelayWebSocketURL
+    let savedPort = defaults.integer(forKey: "zcode.mac.remoteControlLocalPort")
+    self.remoteControlLocalPort = (savedPort > 1024 && savedPort < 65536)
+      ? UInt16(savedPort)
+      : RemoteControlDefaults.defaultLocalPort
+    if let existingToken = KeychainSecretStore.load(account: RemoteControlDefaults.vaultTokenAccount),
+      !existingToken.isEmpty
+    {
+      self.remoteControlToken = existingToken
+    } else {
+      let generated = RemoteControlToken.generateHexToken()
+      self.remoteControlToken = generated
+      _ = KeychainSecretStore.save(secret: generated, account: RemoteControlDefaults.vaultTokenAccount)
+    }
+    refreshRemoteControlPairingURL()
 
     nativeSessionStore.reconcileStaleRunningSubagents()
     reloadFromDisk()
@@ -1840,6 +1877,153 @@ public final class AppViewModel {
     } else {
       subagentRuns.append(record)
     }
+    cloudRelayClient?.sendSnapshot()
+  }
+
+  // MARK: - Dual-Mode Mobile Remote Control (Official Cloud Relay + Local LAN)
+
+  public func setRemoteControlMode(_ mode: RemoteControlMode) {
+    let wasRunning = remoteControlStatus == .connected || remoteControlStatus == .connecting || remoteControlStatus == .reconnecting
+    if wasRunning {
+      stopRemoteControl()
+    }
+    remoteControlMode = mode
+    defaults.set(mode.rawValue, forKey: "zcode.mac.remoteControlMode")
+    refreshRemoteControlPairingURL()
+    if wasRunning {
+      startRemoteControl()
+    }
+  }
+
+  public func setRemoteControlReadOnly(_ readOnly: Bool) {
+    remoteControlReadOnly = readOnly
+    defaults.set(readOnly, forKey: "zcode.mac.remoteControlReadOnly")
+    localLANServer?.updateConfiguration(token: remoteControlToken, readOnly: readOnly)
+    cloudRelayClient?.sendSnapshot()
+  }
+
+  public func setRemoteControlRelayURL(_ url: String) {
+    let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+    remoteControlRelayURL = trimmed.isEmpty ? RemoteControlDefaults.cloudRelayWebSocketURL : trimmed
+    defaults.set(remoteControlRelayURL, forKey: "zcode.mac.remoteControlRelayURL")
+  }
+
+  public func rotateRemoteControlToken() {
+    let newToken = RemoteControlToken.generateHexToken()
+    remoteControlToken = newToken
+    _ = KeychainSecretStore.save(secret: newToken, account: RemoteControlDefaults.vaultTokenAccount)
+    refreshRemoteControlPairingURL()
+    localLANServer?.updateConfiguration(token: newToken, readOnly: remoteControlReadOnly)
+    if remoteControlStatus == .connected || remoteControlStatus == .connecting || remoteControlStatus == .reconnecting {
+      stopRemoteControl()
+      startRemoteControl()
+    }
+  }
+
+  public func copyRemoteControlPairingURL() {
+    refreshRemoteControlPairingURL()
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(remoteControlPairingURL, forType: .string)
+  }
+
+  public func refreshRemoteControlPairingURL() {
+    remoteControlPairingURL = RemoteControlToken.buildPairingURL(
+      mode: remoteControlMode,
+      token: remoteControlToken,
+      localPort: remoteControlLocalPort
+    )
+  }
+
+  public func makeRemoteControlSnapshot() -> RemoteControlSnapshot {
+    let activeTitle = tasks.first(where: { $0.id == selectedTaskID })?.title
+      ?? messages.first(where: { $0.role == .user })?.text.prefix(64).description
+    return RemoteControlSnapshot(
+      deviceName: Host.current().localizedName ?? "Mac",
+      mode: remoteControlMode,
+      readOnly: remoteControlReadOnly,
+      activeWorkspacePath: selectedWorkspacePath,
+      activeTaskTitle: activeTitle,
+      isGenerating: isGenerating,
+      statusBanner: statusBanner,
+      projects: projects,
+      subagents: subagentRuns
+    )
+  }
+
+  public func startRemoteControl() {
+    stopRemoteControl()
+    remoteControlError = nil
+    refreshRemoteControlPairingURL()
+
+    let snapshotProvider: @Sendable () -> RemoteControlSnapshot = { [weak self] in
+      // Always snapshot on main actor safely using assumeIsolated or DispatchQueue.main.sync fallback.
+      if Thread.isMainThread {
+        return MainActor.assumeIsolated {
+          guard let self else {
+            return RemoteControlSnapshot(
+              deviceName: "Mac", mode: .cloudRelay, readOnly: true,
+              activeWorkspacePath: "", activeTaskTitle: nil,
+              isGenerating: false, statusBanner: nil, projects: [], subagents: []
+            )
+          }
+          return self.makeRemoteControlSnapshot()
+        }
+      }
+      return DispatchQueue.main.sync {
+        guard let self else {
+          return RemoteControlSnapshot(
+            deviceName: "Mac", mode: .cloudRelay, readOnly: true,
+            activeWorkspacePath: "", activeTaskTitle: nil,
+            isGenerating: false, statusBanner: nil, projects: [], subagents: []
+          )
+        }
+        return self.makeRemoteControlSnapshot()
+      }
+    }
+
+    let onPrompt: @Sendable (String) -> Void = { [weak self] prompt in
+      Task { @MainActor [weak self] in
+        guard let self, !self.remoteControlReadOnly else { return }
+        self.sendPrompt(prompt)
+      }
+    }
+
+    let onStatus: @Sendable (RemoteControlConnectionStatus, String?) -> Void = { [weak self] status, error in
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        self.remoteControlStatus = status
+        self.remoteControlError = error
+      }
+    }
+
+    switch remoteControlMode {
+    case .cloudRelay:
+      let client = CloudRelayWebSocketClient(
+        snapshotProvider: snapshotProvider,
+        onPromptReceived: onPrompt,
+        onStatusChange: onStatus
+      )
+      cloudRelayClient = client
+      client.start(relayURL: remoteControlRelayURL, token: remoteControlToken)
+
+    case .localLAN:
+      let server = LocalLANCompanionServer(
+        snapshotProvider: snapshotProvider,
+        onPromptReceived: onPrompt,
+        onStatusChange: onStatus
+      )
+      localLANServer = server
+      server.start(port: remoteControlLocalPort, token: remoteControlToken, readOnly: remoteControlReadOnly)
+    }
+  }
+
+  public func stopRemoteControl() {
+    cloudRelayClient?.stop()
+    cloudRelayClient = nil
+    localLANServer?.stop()
+    localLANServer = nil
+    remoteControlStatus = .stopped
+    remoteControlError = nil
   }
 
   /// Resumes an interrupted or failed subagent from its persisted SQLite message history.
