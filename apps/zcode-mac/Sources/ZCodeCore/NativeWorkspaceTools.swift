@@ -350,15 +350,59 @@ public enum NativeWorkspaceTools {
   ) -> ToolRiskLevel {
     let args = request.parsedArguments
     switch request.name {
-    case "Read", "Outline", "Glob", "Grep":
+    case "Read", "Outline":
+      let rawPath = (args["path"] as? String) ?? ""
+      if !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if isProtectedVaultPath(rawPath, workspacePath: workspacePath) {
+          return .blocked(reason: "Access to ZCode Native encrypted vault files is always blocked.")
+        }
+        if (try? resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: false)) == nil {
+          return .risky(reason: "Reads outside the active workspace (\(rawPath))")
+        }
+      }
+      return .readOnly
+    case "Glob":
+      let rawSub = (args["path"] as? String) ?? ""
+      let rawPattern = (args["pattern"] as? String) ?? ""
+      if !rawSub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if isProtectedVaultPath(rawSub, workspacePath: workspacePath) {
+          return .blocked(reason: "Access to ZCode Native encrypted vault files is always blocked.")
+        }
+        if (try? resolvePath(rawSub, workspacePath: workspacePath, allowOutsideWorkspace: false)) == nil {
+          return .risky(reason: "Searches outside the active workspace (\(rawSub))")
+        }
+      }
+      let trimmedPattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+      if trimmedPattern == "~" || trimmedPattern.hasPrefix("~/") || trimmedPattern.hasPrefix("/") {
+        if isProtectedVaultPath(trimmedPattern, workspacePath: workspacePath) {
+          return .blocked(reason: "Access to ZCode Native encrypted vault files is always blocked.")
+        }
+        if (try? resolvePath(trimmedPattern, workspacePath: workspacePath, allowOutsideWorkspace: false)) == nil {
+          return .risky(reason: "Searches outside the active workspace (\(trimmedPattern))")
+        }
+      }
+      return .readOnly
+    case "Grep":
+      let rawSub = (args["path"] as? String) ?? ""
+      if !rawSub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if isProtectedVaultPath(rawSub, workspacePath: workspacePath) {
+          return .blocked(reason: "Access to ZCode Native encrypted vault files is always blocked.")
+        }
+        if (try? resolvePath(rawSub, workspacePath: workspacePath, allowOutsideWorkspace: false)) == nil {
+          return .risky(reason: "Searches outside the active workspace (\(rawSub))")
+        }
+      }
       return .readOnly
     case "Agent":
       let profile = NativeCapabilitiesStore.resolveSubagentProfile(named: args["subagent_type"] as? String)
       return profile.isReadOnly ? .readOnly : .workspaceMutation
     case "Edit", "Write":
       let rawPath = (args["path"] as? String) ?? ""
-      if (try? resolveWorkspacePath(rawPath, workspacePath: workspacePath)) == nil {
-        return .blocked(reason: "Path '\(rawPath)' is outside the active workspace.")
+      if isProtectedVaultPath(rawPath, workspacePath: workspacePath) {
+        return .blocked(reason: "Access to ZCode Native encrypted vault files is always blocked.")
+      }
+      if (try? resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: false)) == nil {
+        return .risky(reason: "Modifies a file outside the active workspace (\(rawPath))")
       }
       return .workspaceMutation
     case "Bash":
@@ -465,30 +509,32 @@ public enum NativeWorkspaceTools {
     request: ToolCallRequest,
     workspacePath: String,
     interactionMode: AgentInteractionMode,
-    tokenMode: TokenOptimizationMode
+    tokenMode: TokenOptimizationMode,
+    allowApprovedExternalPaths: Bool = false
   ) async -> NativeToolExecutionResult {
     let started = Date()
     let args = request.parsedArguments
+    let allowOutside = allowApprovedExternalPaths || interactionMode == .fullAccess
 
     switch request.name {
     case "Read":
-      return runRead(args: args, workspacePath: workspacePath, tokenMode: tokenMode, started: started)
+      return runRead(args: args, workspacePath: workspacePath, tokenMode: tokenMode, allowOutside: allowOutside, started: started)
     case "Outline":
-      return runOutline(args: args, workspacePath: workspacePath, started: started)
+      return runOutline(args: args, workspacePath: workspacePath, allowOutside: allowOutside, started: started)
     case "Glob":
-      return runGlob(args: args, workspacePath: workspacePath, tokenMode: tokenMode, started: started)
+      return runGlob(args: args, workspacePath: workspacePath, tokenMode: tokenMode, allowOutside: allowOutside, started: started)
     case "Grep":
-      return runGrep(args: args, workspacePath: workspacePath, tokenMode: tokenMode, started: started)
+      return runGrep(args: args, workspacePath: workspacePath, tokenMode: tokenMode, allowOutside: allowOutside, started: started)
     case "Edit":
       guard interactionMode.allowsFileMutations else {
         return errorResult(tool: "Edit", summary: (args["path"] as? String) ?? "", message: "Edit is disabled in \(interactionMode.displayName). Switch to Autonomous, Ask before changes, or Full access to modify files.", started: started)
       }
-      return runEdit(args: args, workspacePath: workspacePath, started: started)
+      return runEdit(args: args, workspacePath: workspacePath, allowOutside: allowOutside, started: started)
     case "Write":
       guard interactionMode.allowsFileMutations else {
         return errorResult(tool: "Write", summary: (args["path"] as? String) ?? "", message: "Write is disabled in \(interactionMode.displayName). Switch to Autonomous, Ask before changes, or Full access to create/overwrite files.", started: started)
       }
-      return runWrite(args: args, workspacePath: workspacePath, started: started)
+      return runWrite(args: args, workspacePath: workspacePath, allowOutside: allowOutside, started: started)
     case "Bash":
       let command = ((args["command"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       guard !command.isEmpty else {
@@ -515,7 +561,31 @@ public enum NativeWorkspaceTools {
 
   // MARK: - Workspace Path Safety
 
+  public static func isProtectedVaultPath(_ rawPath: String, workspacePath: String) -> Bool {
+    let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    let expanded = (trimmed == "~" || trimmed.hasPrefix("~/"))
+      ? (trimmed as NSString).expandingTildeInPath
+      : trimmed
+    let rootURL = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+    let candidate = expanded.hasPrefix("/")
+      ? URL(fileURLWithPath: expanded).standardizedFileURL
+      : rootURL.appendingPathComponent(expanded).standardizedFileURL
+    let resolved = FileManager.default.fileExists(atPath: candidate.path)
+      ? candidate.resolvingSymlinksInPath().path
+      : candidate.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(candidate.lastPathComponent).path
+    return resolved.hasSuffix("/.zcode/native/vault.key") || resolved.hasSuffix("/.zcode/native/vault.enc")
+  }
+
   public static func resolveWorkspacePath(_ rawPath: String, workspacePath: String) throws -> URL {
+    try resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: false)
+  }
+
+  public static func resolvePath(
+    _ rawPath: String,
+    workspacePath: String,
+    allowOutsideWorkspace: Bool
+  ) throws -> URL {
     let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
       throw NSError(domain: "NativeWorkspaceTools", code: 1, userInfo: [NSLocalizedDescriptionKey: "Path cannot be empty."])
@@ -534,13 +604,23 @@ public enum NativeWorkspaceTools {
       ? candidate.resolvingSymlinksInPath()
       : candidate.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(candidate.lastPathComponent)
 
-    let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
-    guard resolved.path == rootURL.path || resolved.path.hasPrefix(rootPrefix) else {
+    if resolved.path.hasSuffix("/.zcode/native/vault.key") || resolved.path.hasSuffix("/.zcode/native/vault.enc") {
       throw NSError(
         domain: "NativeWorkspaceTools",
-        code: 2,
-        userInfo: [NSLocalizedDescriptionKey: "Path '\(rawPath)' resolves outside the active workspace (\(rootURL.path))."]
+        code: 3,
+        userInfo: [NSLocalizedDescriptionKey: "Access to ZCode Native encrypted vault files is always blocked."]
       )
+    }
+
+    if !allowOutsideWorkspace {
+      let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+      guard resolved.path == rootURL.path || resolved.path.hasPrefix(rootPrefix) else {
+        throw NSError(
+          domain: "NativeWorkspaceTools",
+          code: 2,
+          userInfo: [NSLocalizedDescriptionKey: "Path '\(rawPath)' resolves outside the active workspace (\(rootURL.path))."]
+        )
+      }
     }
     return resolved
   }
@@ -551,11 +631,12 @@ public enum NativeWorkspaceTools {
     args: [String: Any],
     workspacePath: String,
     tokenMode: TokenOptimizationMode,
+    allowOutside: Bool,
     started: Date
   ) -> NativeToolExecutionResult {
     let rawPath = (args["path"] as? String) ?? ""
     do {
-      let url = try resolveWorkspacePath(rawPath, workspacePath: workspacePath)
+      let url = try resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: allowOutside)
 
       if NativePDFExtractor.isPDF(url: url) {
         let startPage = max(1, (args["offset"] as? Int) ?? 1)
@@ -645,11 +726,11 @@ public enum NativeWorkspaceTools {
     }
   }
 
-  private static func runOutline(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {
+  private static func runOutline(args: [String: Any], workspacePath: String, allowOutside: Bool, started: Date) -> NativeToolExecutionResult {
     let rawPath = (args["path"] as? String) ?? ""
     do {
       let rootURL = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL
-      let fileURL = try resolveWorkspacePath(rawPath, workspacePath: workspacePath)
+      let fileURL = try resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: allowOutside)
       let result = try StructuralOutliner.outlineFile(at: fileURL, workspaceRoot: rootURL)
       let rawText = (try? String(contentsOf: fileURL, encoding: .utf8)) ?? result.renderedText
       let duration = Int(Date().timeIntervalSince(started) * 1000)
@@ -671,6 +752,7 @@ public enum NativeWorkspaceTools {
     args: [String: Any],
     workspacePath: String,
     tokenMode: TokenOptimizationMode,
+    allowOutside: Bool,
     started: Date
   ) -> NativeToolExecutionResult {
     let pattern = ((args["pattern"] as? String) ?? "*").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -680,7 +762,7 @@ public enum NativeWorkspaceTools {
     do {
       let searchRoot: URL
       if let subPath, !subPath.isEmpty {
-        searchRoot = try resolveWorkspacePath(subPath, workspacePath: workspacePath)
+        searchRoot = try resolvePath(subPath, workspacePath: workspacePath, allowOutsideWorkspace: allowOutside)
       } else {
         searchRoot = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
       }
@@ -695,13 +777,15 @@ public enum NativeWorkspaceTools {
           effectivePattern = String(stdExpanded.dropFirst(rootPrefix.count))
         } else if stdExpanded == rootURL.path {
           effectivePattern = "**/*"
-        } else {
+        } else if !allowOutside {
           return errorResult(
             tool: "Glob",
             summary: pattern,
             message: "Pattern '\(pattern)' resolves outside the active workspace (\(rootURL.path)).",
             started: started
           )
+        } else {
+          effectivePattern = stdExpanded
         }
       }
       if effectivePattern.isEmpty {
@@ -763,6 +847,7 @@ public enum NativeWorkspaceTools {
     args: [String: Any],
     workspacePath: String,
     tokenMode: TokenOptimizationMode,
+    allowOutside: Bool,
     started: Date
   ) -> NativeToolExecutionResult {
     let pattern = (args["pattern"] as? String) ?? ""
@@ -777,7 +862,7 @@ public enum NativeWorkspaceTools {
     do {
       let searchTarget: URL
       if let subPath, !subPath.isEmpty {
-        searchTarget = try resolveWorkspacePath(subPath, workspacePath: workspacePath)
+        searchTarget = try resolvePath(subPath, workspacePath: workspacePath, allowOutsideWorkspace: allowOutside)
       } else {
         searchTarget = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
       }
@@ -1011,7 +1096,7 @@ public enum NativeWorkspaceTools {
     return hits
   }
 
-  private static func runEdit(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {
+  private static func runEdit(args: [String: Any], workspacePath: String, allowOutside: Bool, started: Date) -> NativeToolExecutionResult {
     let rawPath = (args["path"] as? String) ?? ""
     guard let oldStr = args["old_string"] as? String, !oldStr.isEmpty,
       let newStr = args["new_string"] as? String
@@ -1021,7 +1106,7 @@ public enum NativeWorkspaceTools {
     let replaceAll = (args["replace_all"] as? Bool) ?? false
 
     do {
-      let url = try resolveWorkspacePath(rawPath, workspacePath: workspacePath)
+      let url = try resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: allowOutside)
       let content = try String(contentsOf: url, encoding: .utf8)
       var matchCount = 0
       var searchRange = content.startIndex..<content.endIndex
@@ -1059,13 +1144,13 @@ public enum NativeWorkspaceTools {
     }
   }
 
-  private static func runWrite(args: [String: Any], workspacePath: String, started: Date) -> NativeToolExecutionResult {
+  private static func runWrite(args: [String: Any], workspacePath: String, allowOutside: Bool, started: Date) -> NativeToolExecutionResult {
     let rawPath = (args["path"] as? String) ?? ""
     guard let content = args["content"] as? String else {
       return errorResult(tool: "Write", summary: rawPath, message: "Missing required parameter: content.", started: started)
     }
     do {
-      let url = try resolveWorkspacePath(rawPath, workspacePath: workspacePath)
+      let url = try resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: allowOutside)
       try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
       try content.write(to: url, atomically: true, encoding: .utf8)
       let lineCount = content.split(separator: "\n", omittingEmptySubsequences: false).count

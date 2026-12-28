@@ -713,6 +713,7 @@ public enum NativeAgentEngine {
 
             // Evaluate risk & mode-based approval gate before executing the tool wave
             var approvedCalls: [ToolCallRequest] = []
+            var explicitlyApprovedExternalIDs = Set<String>()
             var preRejectedResults: [String: NativeToolExecutionResult] = [:]
 
             for req in turnToolCalls {
@@ -740,9 +741,11 @@ public enum NativeAgentEngine {
                 switch decision {
                 case .allowOnce:
                   approvedCalls.append(req)
+                  explicitlyApprovedExternalIDs.insert(req.id)
                 case .allowForSession:
                   sessionApprovedTools.insert(req.name)
                   approvedCalls.append(req)
+                  explicitlyApprovedExternalIDs.insert(req.id)
                 case .deny(let reason):
                   let msg = "User declined \(req.name) (\(approvalReq.summary))\(reason.map { ": \($0)" } ?? ".")."
                   let record = ToolCallRecord(
@@ -756,6 +759,9 @@ public enum NativeAgentEngine {
                 }
               } else {
                 approvedCalls.append(req)
+                if sessionApprovedTools.contains(req.name) {
+                  explicitlyApprovedExternalIDs.insert(req.id)
+                }
               }
             }
 
@@ -763,6 +769,7 @@ public enum NativeAgentEngine {
             var executedByID: [String: NativeToolExecutionResult] = preRejectedResults
             if !approvedCalls.isEmpty {
               let requestByID = Dictionary(uniqueKeysWithValues: approvedCalls.map { ($0.id, $0) })
+              let approvedExternalSnapshot = explicitlyApprovedExternalIDs
               let scheduled = approvedCalls.map {
                 NativeWorkspaceTools.scheduledCall(for: $0, workspacePath: workspacePath)
               }
@@ -799,12 +806,14 @@ public enum NativeAgentEngine {
                   )
                 }
                 if (req.name == "Edit" || req.name == "Write"), let lockKey = call.mutationResourceKey {
+                  let allowExt = approvedExternalSnapshot.contains(req.id)
                   return await sharedPathLock.withLock(path: lockKey) {
                     await NativeWorkspaceTools.execute(
                       request: req,
                       workspacePath: workspacePath,
                       interactionMode: interactionMode,
-                      tokenMode: tokenMode
+                      tokenMode: tokenMode,
+                      allowApprovedExternalPaths: allowExt
                     )
                   }
                 }
@@ -812,7 +821,8 @@ public enum NativeAgentEngine {
                   request: req,
                   workspacePath: workspacePath,
                   interactionMode: interactionMode,
-                  tokenMode: tokenMode
+                  tokenMode: tokenMode,
+                  allowApprovedExternalPaths: approvedExternalSnapshot.contains(req.id)
                 )
               }
               for (callID, execResult) in executed {

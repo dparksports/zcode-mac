@@ -156,7 +156,7 @@ apps/zcode-mac/
 1. `swift test --package-path apps/zcode-mac --disable-xctest --enable-swift-testing` verifies:
    - `OutputCompactor`, `StructuralOutliner`, `WorkspaceSnapshotter`, `ParallelToolScheduler`, `Microcompactor`, `TokenBenchmarkAnalyzer`, `ZCodeSettingsStore`, `ZCodeTaskIndexStore`.
    - `ZCodeCredentialCipher` AES-256-GCM decryption & round-trip for `enc:v2:os:`, `enc:v2:env:`, and legacy `enc:v1:` envelopes, fingerprint mismatch rejection, and invalid ciphertext error handling.
-   - `NativeWorkspaceTools` (`Read` incl. PDF text extraction + Vision OCR fallback, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, workspace boundary enforcement, read-only Bash safety classification, and `.ask`/`.plan`/`.build` mode gating).
+   - `NativeWorkspaceTools` (`Read` incl. PDF text extraction + Vision OCR fallback, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, mode-aware workspace boundary access — vault files always blocked, `.plan` workspace-scoped, `.askBeforeChanges`/`.autonomous` approval-gated outside workspace, `.fullAccess` direct — read-only Bash safety classification, and `.ask`/`.plan`/`.build` mode gating).
    - `DirectLLMClient` Anthropic and OpenAI SSE stream parsing (text deltas, reasoning deltas, incremental `tool_use`/`tool_calls` JSON assembly, usage counters).
    - `NativeAgentEngine` multi-turn tool-calling execution loop with `ParallelToolScheduler` disjoint-path batching and `TokenOptimizationMode.saver` compaction.
    - `NativeSessionStore` CRUD persistence and read-only `ZCodeTaskIndexStore` CLI message history loading.

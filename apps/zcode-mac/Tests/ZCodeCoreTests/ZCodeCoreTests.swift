@@ -1823,6 +1823,55 @@ struct ZCodeCoreTests {
     #expect(outsideRes.record.compactedOutput.contains("outside the active workspace"))
   }
 
+  @Test("Mode-based access gates external Read/Edit by permission mode and always blocks vault files")
+  func modeBasedExternalAccessAndVaultProtection() async throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mode-access-\(UUID().uuidString)")
+    let workspace = base.appendingPathComponent("ws", isDirectory: true)
+    let external = base.appendingPathComponent("ext", isDirectory: true)
+    try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: external, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: base) }
+
+    let extFile = external.appendingPathComponent("note.txt")
+    try "external content\n".write(to: extFile, atomically: true, encoding: .utf8)
+
+    let extRead = ToolCallRequest(id: "tc_ext_read", name: "Read", argumentsJSON: "{\"path\":\"\(extFile.path)\"}")
+    let extEdit = ToolCallRequest(
+      id: "tc_ext_edit",
+      name: "Edit",
+      argumentsJSON: "{\"path\":\"\(extFile.path)\",\"old_string\":\"external\",\"new_string\":\"updated\"}"
+    )
+
+    // Risk classification marks external paths as .risky (prompts in ask/autonomous, silent in fullAccess)
+    let readRisk = NativeWorkspaceTools.classifyRisk(request: extRead, workspacePath: workspace.path)
+    let editRisk = NativeWorkspaceTools.classifyRisk(request: extEdit, workspacePath: workspace.path)
+    if case .risky = readRisk {} else { Issue.record("Expected external Read to be .risky, got \(readRisk)") }
+    if case .risky = editRisk {} else { Issue.record("Expected external Edit to be .risky, got \(editRisk)") }
+    #expect(NativeWorkspaceTools.requiresApproval(risk: readRisk, mode: .autonomous))
+    #expect(NativeWorkspaceTools.requiresApproval(risk: readRisk, mode: .askBeforeChanges))
+    #expect(!NativeWorkspaceTools.requiresApproval(risk: readRisk, mode: .fullAccess))
+
+    // Plan mode blocks external Read; Full access allows external Read & Edit
+    let planRead = await NativeWorkspaceTools.execute(request: extRead, workspacePath: workspace.path, interactionMode: .plan, tokenMode: .saver)
+    #expect(planRead.isError)
+
+    let fullRead = await NativeWorkspaceTools.execute(request: extRead, workspacePath: workspace.path, interactionMode: .fullAccess, tokenMode: .saver)
+    #expect(!fullRead.isError)
+    #expect(fullRead.record.compactedOutput.contains("external content"))
+
+    let fullEdit = await NativeWorkspaceTools.execute(request: extEdit, workspacePath: workspace.path, interactionMode: .fullAccess, tokenMode: .saver)
+    #expect(!fullEdit.isError)
+    #expect((try String(contentsOf: extFile, encoding: .utf8)).contains("updated content"))
+
+    // Encrypted vault files are ALWAYS blocked even in Full access
+    let vaultRead = ToolCallRequest(id: "tc_vault", name: "Read", argumentsJSON: #"{"path":"~/.zcode/native/vault.key"}"#)
+    let vaultRisk = NativeWorkspaceTools.classifyRisk(request: vaultRead, workspacePath: workspace.path)
+    if case .blocked = vaultRisk {} else { Issue.record("Expected vault.key Read to be .blocked, got \(vaultRisk)") }
+    let vaultExec = await NativeWorkspaceTools.execute(request: vaultRead, workspacePath: workspace.path, interactionMode: .fullAccess, tokenMode: .saver)
+    #expect(vaultExec.isError)
+    #expect(vaultExec.record.compactedOutput.contains("vault"))
+  }
+
   @Test("NativeImageOCR extracts text from PNG, supports Read tool, and transcodes TIFF to JPEG for Vision Supervisor")
   func nativeImageOCRExtractionAndVisionTranscode() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-img-ocr-\(UUID().uuidString)")
