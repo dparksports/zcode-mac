@@ -132,6 +132,8 @@ public final class AppViewModel {
   public var preferences: ZCodeAppPreferences
   public var interactionMode: AgentInteractionMode = .autonomous
   public var maxAgentSteps: AgentStepLimit = .steps64
+  /// Per-session toggle: forces strictly on-device PDF/Vision OCR with zero image bytes sent to cloud.
+  public var localExtractionOnly: Bool = false
   public var pendingToolApproval: ToolApprovalRequest?
   public var turnLimitReachedTurns: Int?
   public var loopDetectedNotice: String?
@@ -683,7 +685,7 @@ public final class AppViewModel {
     panel.canChooseFiles = true
     panel.allowsMultipleSelection = true
     panel.prompt = "Attach"
-    panel.message = "Attach source files, Markdown docs, or images to your prompt"
+    panel.message = "Attach source files, Markdown docs, PDFs, or images to your prompt"
     if !selectedWorkspacePath.isEmpty {
       panel.directoryURL = URL(fileURLWithPath: selectedWorkspacePath, isDirectory: true)
     }
@@ -1383,6 +1385,10 @@ public final class AppViewModel {
     defaults.set(limit.rawValue, forKey: "zcode.mac.maxAgentSteps")
   }
 
+  public func toggleLocalExtractionOnly() {
+    localExtractionOnly.toggle()
+  }
+
   /// One-click resume when a turn reaches its configured step limit.
   public func continueAfterTurnLimit(extraSteps: Int = 32) {
     turnLimitReachedTurns = nil
@@ -1611,9 +1617,62 @@ public final class AppViewModel {
 
     for item in attachments {
       if item.isImage {
-        if let data = try? Data(contentsOf: item.url), data.count <= maxImageBytes {
-          attachedImages.append(
-            AttachedImagePayload(mimeType: item.mimeType, base64Data: data.base64EncodedString())
+        let useLocalOnly = localExtractionOnly || NativeImageOCR.isScreenshot(url: item.url)
+        if useLocalOnly {
+          do {
+            let ocr = try NativeImageOCR.extractText(from: item.url, maxBytes: maxTextBytes)
+            let reason = localExtractionOnly ? "local-only" : "screenshot"
+            attachedTextBlocks.append(
+              "<attached_file name=\"\(item.displayName)\" path=\"\(item.url.path)\" type=\"image\" ocr=\"apple-vision\" route=\"\(reason)\">\n\(ocr.text)\n</attached_file>"
+            )
+          } catch {
+            attachedTextBlocks.append(
+              "<attached_file name=\"\(item.displayName)\" path=\"\(item.url.path)\" type=\"image\" error=\"\(error.localizedDescription)\" />"
+            )
+          }
+        } else {
+          // Non-screenshot photos/scans default to cloud vision model with local OCR as supervisor context.
+          if let ocr = try? NativeImageOCR.extractText(from: item.url, maxBytes: maxTextBytes) {
+            attachedTextBlocks.append(
+              """
+              <attached_file name="\(item.displayName)" path="\(item.url.path)" type="image" ocr="apple-vision" route="cloud-vision">
+              \(ocr.text)
+
+              [Cloud Vision: Verify the local OCR text above against the attached image and correct any misread digits, amounts, dates, names, or table alignment.]
+              </attached_file>
+              """
+            )
+          }
+          if let payload = try? NativeImageOCR.encodeForVision(url: item.url, maxBytes: maxImageBytes) {
+            attachedImages.append(payload)
+          }
+        }
+      } else if NativePDFExtractor.isPDF(url: item.url) {
+        do {
+          let extracted = try NativePDFExtractor.extractText(
+            from: item.url,
+            startPage: 1,
+            maxPages: 20,
+            maxBytes: maxTextBytes
+          )
+          let needsCloudVision = !extracted.cloudVisionPageNumbers.isEmpty
+          let sendScannedToCloud = needsCloudVision && !localExtractionOnly
+          let route = sendScannedToCloud ? "cloud-vision" : "local"
+          var block = "<attached_file name=\"\(item.displayName)\" path=\"\(item.url.path)\" type=\"pdf\" pages=\"\(extracted.startPage)-\(extracted.endPage)/\(extracted.pageCount)\" route=\"\(route)\">\n\(extracted.text)"
+          if sendScannedToCloud {
+            let scannedImages = NativePDFExtractor.renderPagesForVision(
+              url: item.url,
+              pageNumbers: extracted.cloudVisionPageNumbers,
+              maxPages: 4
+            )
+            attachedImages.append(contentsOf: scannedImages)
+            block += "\n\n[Cloud Vision: \(scannedImages.count) low-confidence scanned PDF page image(s) attached. Verify the local OCR text above against the attached page image(s) and correct any OCR errors.]"
+          }
+          block += "\n</attached_file>"
+          attachedTextBlocks.append(block)
+        } catch {
+          attachedTextBlocks.append(
+            "<attached_file name=\"\(item.displayName)\" path=\"\(item.url.path)\" type=\"pdf\" error=\"\(error.localizedDescription)\" />"
           )
         }
       } else if let text = try? String(contentsOf: item.url, encoding: .utf8) {

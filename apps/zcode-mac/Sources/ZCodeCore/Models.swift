@@ -214,7 +214,7 @@ public struct PromptAttachment: Identifiable, Hashable, Sendable {
     self.url = url
     self.displayName = displayName ?? url.lastPathComponent
     let ext = url.pathExtension.lowercased()
-    let detectedImage = ["png", "jpg", "jpeg", "webp", "gif"].contains(ext)
+    let detectedImage = ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "tif", "tiff", "bmp"].contains(ext)
     self.isImage = isImage ?? detectedImage
     if let mimeType {
       self.mimeType = mimeType
@@ -224,6 +224,11 @@ public struct PromptAttachment: Identifiable, Hashable, Sendable {
       case "jpg", "jpeg": self.mimeType = "image/jpeg"
       case "webp": self.mimeType = "image/webp"
       case "gif": self.mimeType = "image/gif"
+      case "heic": self.mimeType = "image/heic"
+      case "heif": self.mimeType = "image/heif"
+      case "tif", "tiff": self.mimeType = "image/tiff"
+      case "bmp": self.mimeType = "image/bmp"
+      case "pdf": self.mimeType = "application/pdf"
       default: self.mimeType = "text/plain"
       }
     }

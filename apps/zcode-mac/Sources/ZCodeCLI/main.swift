@@ -62,6 +62,49 @@ struct ZCodeSwiftCLI {
         print("    - \(metric.toolName): \(ByteFormatter.format(metric.totalBytes)) (\(metric.callCount) calls)")
       }
 
+    case "pdf":
+      guard args.count >= 2 else {
+        fputs("Usage: zcode-swift pdf <file> [startPage] [maxPages]\n", stderr)
+        exit(1)
+      }
+      let url = URL(fileURLWithPath: args[1]).standardizedFileURL
+      let startPage = args.count >= 3 ? (Int(args[2]) ?? 1) : 1
+      let maxPages = args.count >= 4 ? (Int(args[3]) ?? 20) : 20
+      do {
+        let result = try NativePDFExtractor.extractText(
+          from: url,
+          startPage: startPage,
+          maxPages: maxPages,
+          maxBytes: 64_000
+        )
+        print(result.text)
+        fputs(
+          "\n[pages \(result.startPage)-\(result.endPage)/\(result.pageCount), ocr=\(result.ocrPagesCount), truncated=\(result.wasTruncated), source=\(ByteFormatter.format(result.sourceBytes))]\n",
+          stderr
+        )
+      } catch {
+        fputs("Error: \(error.localizedDescription)\n", stderr)
+        exit(1)
+      }
+
+    case "ocr":
+      guard args.count >= 2 else {
+        fputs("Usage: zcode-swift ocr <image-file>\n", stderr)
+        exit(1)
+      }
+      let url = URL(fileURLWithPath: args[1]).standardizedFileURL
+      do {
+        let result = try NativeImageOCR.extractText(from: url, maxBytes: 64_000)
+        print(result.text)
+        fputs(
+          "\n[\(result.width)x\(result.height), truncated=\(result.wasTruncated), source=\(ByteFormatter.format(result.sourceBytes))]\n",
+          stderr
+        )
+      } catch {
+        fputs("Error: \(error.localizedDescription)\n", stderr)
+        exit(1)
+      }
+
     case "ask":
       let prompt = args.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
       guard !prompt.isEmpty else {
@@ -165,6 +208,8 @@ struct ZCodeSwiftCLI {
         ask <prompt>          Run Pure Swift agent loop (zero Node) in current workspace
         probe                 Read-only probe of saved login state & Coding Plan quota (no secrets printed)
         outline <file>        Extract structural symbols and line ranges
+        pdf <file> [p] [n]    Extract PDF text with automatic Vision OCR fallback (page p, max n pages)
+        ocr <image-file>      Extract text from an image via on-device Apple Vision OCR
         snapshot [dir]        Generate ≤1 KB 2-level workspace layout & scripts snapshot
         compact [--fail]      Compact stdin command output (ANSI/spinner strip + error hydration)
         benchmark [dir]       Analyze ~/.zcode/cli/rollout/model-io-*.jsonl telemetry

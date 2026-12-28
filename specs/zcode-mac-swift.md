@@ -8,7 +8,7 @@
 
 | Metric                              | Target                                                                                                 |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| External Swift package dependencies | `0` (Apple system frameworks only: SwiftUI, AppKit, Foundation, Security, CryptoKit, SQLite3, Darwin)  |
+| External Swift package dependencies | `0` (Apple system frameworks only: SwiftUI, AppKit, Foundation, Security, CryptoKit, SQLite3, Darwin, PDFKit, Vision, CoreGraphics, ImageIO, UniformTypeIdentifiers) |
 | External runtime dependencies       | `0` (no Node.js, no Electron, no Chromium required for default Pure Swift Agent mode)                  |
 | Unpacked `ZCode Native.app` bundle  | `< 15 MB`                                                                                              |
 | Compressed `.dmg` installer         | `< 10 MB`                                                                                              |
@@ -49,7 +49,7 @@ User Prompt (SwiftUI Composer)
        └─ Multi-turn Agent Loop (DirectLLMClient ↔ ParallelToolScheduler ↔ NativeWorkspaceTools)
             ├─ Stream SSE text deltas, reasoning deltas, tool_use / tool_calls, and token usage
             ├─ Partition tool batch into waves (disjoint-path parallel in Saver mode)
-            ├─ Execute native Swift tools: Read, Outline, Glob, Grep, Edit, Write, Bash, Agent
+            ├─ Execute native Swift tools: Read (text + PDFKit/Vision OCR for `.pdf`), Outline, Glob, Grep, Edit, Write, Bash, Agent
             │    ├─ Interaction mode guard (.ask = read-only, .plan = read-only + safe Bash, .build = full)
             │    ├─ Concurrent subagents via `Agent` tool (capped concurrency, read-only tool allowlist or shared path-lock isolation, strict terminal state machine, persisted in `native_subagents` for resume after stop/restart)
             │    └─ Bash safety guard + OutputCompactor (±2-line error hydration)
@@ -110,14 +110,16 @@ apps/zcode-mac/
 │   │   ├── TokenBenchmarkAnalyzer.swift # Offline model-io-*.jsonl telemetry analyzer
 │   │   ├── ZCodeStorage.swift         # setting.json, RO tasks/history SQLite, NativeSessionStore, Keychain
 │   │   ├── PtyTerminalSession.swift   # Native Darwin forkpty interactive shell
-│   │   ├── NativeWorkspaceTools.swift # Read, Outline, Glob, Grep, Edit, Write, Bash + safety classifier
+│   │   ├── NativeWorkspaceTools.swift # Read (incl. PDFKit/Vision OCR), Outline, Glob, Grep, Edit, Write, Bash + safety classifier
+│   │   ├── NativePDFExtractor.swift   # Pure Swift PDFKit text extraction + automatic Vision OCR fallback
+│   │   ├── NativeImageOCR.swift       # Pure Swift ImageIO + Vision OCR for standalone images & JPEG transcoding for Vision Supervisor
 │   │   ├── MarkdownParser.swift     # Pure Swift block Markdown parser (headings, code, lists, tables, images)
 │   │   ├── DirectLLMClient.swift      # URLSession SSE streaming + tool_use/tool_calls + retries
 │   │   ├── NativeAgentEngine.swift    # Pure Swift multi-turn tool-calling agent loop + Token Saver pipeline
 │   │   ├── RemoteControlService.swift # Dual-mode mobile remote control (Official Cloud Relay wss:// + Local LAN NWListener)
 │   │   └── ZCodeCLIBridge.swift       # Optional hardened CLI bridge (direct Node / ELECTRON_RUN_AS_NODE)
 │   ├── ZCodeCLI/                      # Standalone native CLI (`zcode-swift`)
-│   │   └── main.swift                 # Subcommands: outline, compact, snapshot, benchmark, ask
+│   │   └── main.swift                 # Subcommands: outline, compact, snapshot, benchmark, pdf, ocr, ask, probe
 │   └── ZCodeMac/                      # Apple HIG SwiftUI + AppKit native macOS app
 │       ├── ZCodeMacApp.swift          # App entry, WindowGroup, Settings scene, MenuBar commands
 │       ├── AppViewModel.swift         # @MainActor @Observable workspace, auth & conversation coordinator
@@ -143,6 +145,7 @@ apps/zcode-mac/
 - **Chrome & Materials**: Native macOS unified toolbar (`.windowToolbarStyle(.unified)`), `ZCodeTheme` semantic palette (Dark mode `#141519` left sidebar + `#0C0D10` center canvas + `#17181E` elevated cards; Light mode native system semantic colors), SF Symbols, and automatic Light/Dark/accent-color adaptation.
 - **Token Saver Pipeline**: `OutputCompactor` (4 KB Saver `Bash` budget + repetitive-line folding + `Grep` file-header grouping + `Glob` directory grouping), `Read` outline-assisted compaction (>120 lines without explicit slice), in-loop rolling `WireHistoryCompactor` (stubs older `wireMessages` tool results beyond the latest 2 waves), 5-min TTL `Microcompactor`, and live **Est. Tokens Saved (%)** breakdown across tool compaction, in-loop microcompaction, and prompt-cache hits.
 - **Controls**: macOS segmented `Picker` for `Standard` | `Token Saver`, 4-mode permission popover (**Plan mode**, **Ask before changes**, **Autonomous mode**, **Full access** with amber indicator and inline async tool-approval banner), chronological turn timeline (`AssistantTurnSegment`: interleaved `Thought {duration}`, narration, and grouped tool rows `Ran N commands` / `Explored N items` / `Changed N files`) with right-aligned user bubbles, live/final elapsed timer header (`Working for …` / `Worked for …` / `Stopped`) and collapsible work trace that preserves the final answer, configurable `AgentStepLimit` (`32`/`64` default/`100`/`200`/`Unlimited`) with repeated-call `ToolLoopDetector` and inline one-click **Continue (+32 steps)** banner, isolated zero-lag multiline composer (`ComposerDraftState` + `ComposerBarView`, 3–10 lines) with 30 Hz coalesced `StreamingTurnBuffer` and live streaming tool-call pills (`Calling <Tool>…`), queued-prompt strip with **Queue** / **Send Now** / **Edit** / **Remove** (`SteeringInbox` + clean mid-stream interrupt), warm HTTP/2 `URLSession` + launch PAT/connection pre-warming + Anthropic conversation-boundary `cache_control: ephemeral` prefix caching + `rg`/`git grep` fast-path `Grep`, inline composer `Menu` for mid-session model, provider, and reasoning-effort (`Off`/`Low`/`Medium`/`High`/`Max`) switching (plus `/model <id>`), `+` file/image attachment picker with removable context chips, live Coding Plan **Usage Remaining** ring & hover/click popover (`5 hours`, `Weekly`, `ZCode MCP` via `GET /api/monitor/usage/quota/limit`), cached native block Markdown rendering (`MarkdownBlockParser` + `MarkdownContentView`) with per-message Rendered/Raw toggle and code-block copy buttons, native Sign In with Z.AI / BigModel OAuth buttons + one-click `~/.zcode` credential import in `Settings` (`⌘,`), real **Plugin Marketplace** icons (8 bundled core App PNGs + `entry["icon"]` HTTPS CDN PNGs cached in `~/.zcode/native/plugin-icons/`), and a quiet composer `Context Usage` popover with a non-intrusive `>150K` `/compact` cue.
+- **Native PDF & Image OCR + Per-Session Local Toggle (`NativePDFExtractor.swift`, `NativeImageOCR.swift`)**: `Read` (using `offset`/`limit` as 1-based page start/max pages for `.pdf`, and automatic `ImageIO` + `Vision` OCR for `.png`, `.jpg`, `.jpeg`, `.heic`, `.heif`, `.tif`, `.tiff`, `.webp`, `.bmp`, `.gif`) and `zcode-swift pdf|ocr <file>` extract text locally with Y-proximity row grouping for tabular invoices and zero Python/Poppler/Tesseract dependencies. A 2-stage quality scorer keeps clean embedded `PDFKit` text pages (no mojibake/fragmentation, `≥ 32` chars, `≥ 85%` printable) and high-confidence scanned `Vision` OCR pages (`meanConfidence ≥ 0.90`, `≤ 10%` low-confidence lines, no low-confidence numeric/currency lines) strictly local; low-confidence scanned PDF pages (`cloudVisionPageNumbers`) and non-screenshot images default to the cloud vision model (with local OCR text as supervisor context, transcoding `.heic`/`.tiff`/`.bmp` and scanned PDF pages to JPEG). Screenshots (`NativeImageOCR.isScreenshot`) always stay local. A per-session **Local OCR** toggle in the chat composer (`AppViewModel.localExtractionOnly`, **not** in Settings) forces strictly local extraction with zero image bytes sent for the active session.
 - **Keyboard First**: `⌘N` new task, `⌘O` open workspace folder, `⌘,` Settings, `⌘B` sidebar, `⌘I` inspector, `⌘T` terminal, `⌘↩` send prompt, `Esc` cancel stream.
 
 ---
@@ -152,7 +155,7 @@ apps/zcode-mac/
 1. `swift test --package-path apps/zcode-mac --disable-xctest --enable-swift-testing` verifies:
    - `OutputCompactor`, `StructuralOutliner`, `WorkspaceSnapshotter`, `ParallelToolScheduler`, `Microcompactor`, `TokenBenchmarkAnalyzer`, `ZCodeSettingsStore`, `ZCodeTaskIndexStore`.
    - `ZCodeCredentialCipher` AES-256-GCM decryption & round-trip for `enc:v2:os:`, `enc:v2:env:`, and legacy `enc:v1:` envelopes, fingerprint mismatch rejection, and invalid ciphertext error handling.
-   - `NativeWorkspaceTools` (`Read`, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, workspace boundary enforcement, read-only Bash safety classification, and `.ask`/`.plan`/`.build` mode gating).
+   - `NativeWorkspaceTools` (`Read` incl. PDF text extraction + Vision OCR fallback, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, workspace boundary enforcement, read-only Bash safety classification, and `.ask`/`.plan`/`.build` mode gating).
    - `DirectLLMClient` Anthropic and OpenAI SSE stream parsing (text deltas, reasoning deltas, incremental `tool_use`/`tool_calls` JSON assembly, usage counters).
    - `NativeAgentEngine` multi-turn tool-calling execution loop with `ParallelToolScheduler` disjoint-path batching and `TokenOptimizationMode.saver` compaction.
    - `NativeSessionStore` CRUD persistence and read-only `ZCodeTaskIndexStore` CLI message history loading.

@@ -17,6 +17,11 @@ let package = Package(
       linkerSettings: [
         .linkedLibrary("sqlite3"),
         .linkedFramework("Security"),
+        .linkedFramework("PDFKit"),
+        .linkedFramework("Vision"),
+        .linkedFramework("CoreGraphics"),
+        .linkedFramework("ImageIO"),
+        .linkedFramework("UniformTypeIdentifiers"),
       ]
     ),
     .executableTarget(

@@ -1,6 +1,10 @@
+import CoreGraphics
+import CoreText
 import Foundation
+import ImageIO
 import SQLite3
 import Testing
+import UniformTypeIdentifiers
 @testable import ZCodeCore
 
 @Suite("ZCodeCore Native Token Saver & Pure Swift Agent Tests")
@@ -1573,6 +1577,331 @@ struct ZCodeCoreTests {
       filter: "pasted"
     )
     #expect(filtered.map(\.id) == ["sess_unassigned_old"])
+  }
+
+  @Test("NativePDFExtractor extracts multi-page selectable PDF text and supports Read offset/limit")
+  func nativePDFExtractorSelectableTextAndReadTool() async throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-pdf-text-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let pdfURL = tmp.appendingPathComponent("invoice.pdf")
+    try writeSelectablePDF(
+      to: pdfURL,
+      pages: [
+        ["INVOICE INV-2026-001", "Customer: Acme Corp", "Amount Due: $450.00"],
+        ["PAGE TWO DETAILS", "Maintenance Fee: $125.00", "Thank you for your business"],
+      ]
+    )
+
+    let full = try NativePDFExtractor.extractText(from: pdfURL, startPage: 1, maxPages: 10)
+    #expect(full.pageCount == 2)
+    #expect(full.startPage == 1)
+    #expect(full.endPage == 2)
+    #expect(full.ocrPagesCount == 0)
+    #expect(full.text.contains("--- Page 1 of 2 ---"))
+    #expect(full.text.contains("--- Page 2 of 2 ---"))
+    #expect(full.text.contains("INV-2026-001"))
+    #expect(full.text.contains("$450.00"))
+    #expect(full.text.contains("Maintenance Fee: $125.00"))
+
+    let toolCall = ToolCallRequest(
+      id: "tc_pdf_p2",
+      name: "Read",
+      argumentsJSON: #"{"path":"invoice.pdf","offset":2,"limit":1}"#
+    )
+    let toolRes = await NativeWorkspaceTools.execute(
+      request: toolCall,
+      workspacePath: tmp.path,
+      interactionMode: .plan,
+      tokenMode: .saver
+    )
+    #expect(!toolRes.isError)
+    #expect(toolRes.record.summary.contains("pdf p.2-2/2"))
+    #expect(toolRes.record.compactedOutput.contains("Maintenance Fee: $125.00"))
+    #expect(!toolRes.record.compactedOutput.contains("INV-2026-001"))
+  }
+
+  @Test("NativePDFExtractor falls back to Vision OCR for image-only scanned PDFs")
+  func nativePDFExtractorScannedImageOCR() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-pdf-ocr-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let pdfURL = tmp.appendingPathComponent("scanned-invoice.pdf")
+    try writeScannedImagePDF(
+      to: pdfURL,
+      lines: [
+        "INVOICE NUMBER INV-9942",
+        "VENDOR NORTHWIND LABS",
+        "TOTAL DUE 890.00",
+      ]
+    )
+
+    let extracted = try NativePDFExtractor.extractText(from: pdfURL, startPage: 1, maxPages: 5)
+    #expect(extracted.pageCount == 1)
+    #expect(extracted.ocrPagesCount == 1)
+    #expect(extracted.ocrPageNumbers == [1])
+    #expect(extracted.text.contains("(OCR)"))
+    let upper = extracted.text.uppercased()
+    #expect(upper.contains("INVOICE"))
+    #expect(upper.contains("9942") || upper.contains("NORTHWIND"))
+    #expect(upper.contains("890"))
+
+    let rendered = NativePDFExtractor.renderPagesForVision(url: pdfURL, pageNumbers: extracted.ocrPageNumbers)
+    #expect(rendered.count == 1)
+    #expect(rendered[0].mimeType == "image/jpeg")
+    #expect(!rendered[0].base64Data.isEmpty)
+  }
+
+  @Test("NativePDFExtractor rejects corrupt PDF and PDF attachment/plugin metadata use native path")
+  func nativePDFExtractorCorruptAndMetadata() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-pdf-bad-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let badURL = tmp.appendingPathComponent("broken.pdf")
+    try "not a real pdf".write(to: badURL, atomically: true, encoding: .utf8)
+
+    do {
+      _ = try NativePDFExtractor.extractText(from: badURL)
+      Issue.record("Expected corrupt PDF to throw")
+    } catch {
+      #expect(error.localizedDescription.contains("broken.pdf"))
+    }
+
+    let attachment = PromptAttachment(url: badURL)
+    #expect(!attachment.isImage)
+    #expect(attachment.mimeType == "application/pdf")
+
+    let pdfPlugin = NativeCapabilitiesStore.builtInPlugins.first { $0.id == "builtin.pdf" }
+    #expect(pdfPlugin != nil)
+    #expect(pdfPlugin?.instructions.contains("Read(path)") == true)
+    #expect(pdfPlugin?.instructions.contains("Vision") == true)
+  }
+
+  @Test("NativePDFExtractor 2-stage quality scorer distinguishes clean local text from garbled or low-confidence OCR")
+  func nativePDFQualityAndConfidenceScorer() {
+    #expect(NativePDFExtractor.isCleanEmbeddedText("INVOICE INV-2026-001\nCustomer: Acme Corp\nTotal Due: $450.00"))
+    #expect(!NativePDFExtractor.isCleanEmbeddedText("CONFIDENTIAL"))
+    #expect(!NativePDFExtractor.isCleanEmbeddedText("INVOICE \u{FFFD}\u{FFFD}\u{FFFD} TOTAL DUE $450.00 FOR SERVICES RENDERED"))
+    #expect(!NativePDFExtractor.isCleanEmbeddedText("I n v o i c e   t o t a l   d u e   f o r   s e r v i c e s"))
+
+    let cleanOCR = OCRRecognitionOutput(
+      text: "INVOICE INV-2026-001\nCustomer: Acme Corp\nTotal Due: $450.00",
+      meanConfidence: 0.96,
+      lowConfidenceRatio: 0.0,
+      hasLowConfidenceNumericLine: false,
+      lineCount: 3,
+      nonWhitespaceCount: 47
+    )
+    #expect(cleanOCR.isCleanLocalOCR)
+
+    let weakNumericOCR = OCRRecognitionOutput(
+      text: "INVOICE INV-2026-001\nCustomer: Acme Corp\nTotal Due: $450.00",
+      meanConfidence: 0.95,
+      lowConfidenceRatio: 0.0,
+      hasLowConfidenceNumericLine: true,
+      lineCount: 3,
+      nonWhitespaceCount: 47
+    )
+    #expect(!weakNumericOCR.isCleanLocalOCR)
+
+    let lowConfOCR = OCRRecognitionOutput(
+      text: "INVOICE INV-2026-001\nCustomer: Acme Corp\nTotal Due: $450.00",
+      meanConfidence: 0.78,
+      lowConfidenceRatio: 0.33,
+      hasLowConfidenceNumericLine: false,
+      lineCount: 3,
+      nonWhitespaceCount: 47
+    )
+    #expect(!lowConfOCR.isCleanLocalOCR)
+  }
+
+  @Test("NativeImageOCR extracts text from PNG, supports Read tool, and transcodes TIFF to JPEG for Vision Supervisor")
+  func nativeImageOCRExtractionAndVisionTranscode() async throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-img-ocr-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let cgImage = try #require(renderTextBitmap(lines: [
+      "RECEIPT INV-7781",
+      "ACME HARDWARE STORE",
+      "TOTAL PAID 142.50",
+    ]))
+
+    let pngURL = tmp.appendingPathComponent("receipt.png")
+    try writeImage(cgImage, to: pngURL, utType: UTType.png)
+
+    let tiffURL = tmp.appendingPathComponent("receipt.tiff")
+    try writeImage(cgImage, to: tiffURL, utType: UTType.tiff)
+
+    let ocr = try NativeImageOCR.extractText(from: pngURL)
+    let upper = ocr.text.uppercased()
+    #expect(upper.contains("RECEIPT"))
+    #expect(upper.contains("7781") || upper.contains("ACME"))
+    #expect(upper.contains("142.50") || upper.contains("142"))
+
+    let toolCall = ToolCallRequest(
+      id: "tc_img_read",
+      name: "Read",
+      argumentsJSON: #"{"path":"receipt.png"}"#
+    )
+    let toolRes = await NativeWorkspaceTools.execute(
+      request: toolCall,
+      workspacePath: tmp.path,
+      interactionMode: .plan,
+      tokenMode: .saver
+    )
+    #expect(!toolRes.isError)
+    #expect(toolRes.record.summary.contains("image OCR"))
+    #expect(toolRes.record.compactedOutput.uppercased().contains("RECEIPT"))
+
+    let pngPayload = try NativeImageOCR.encodeForVision(url: pngURL)
+    #expect(pngPayload.mimeType == "image/png")
+    #expect(!pngPayload.base64Data.isEmpty)
+
+    let tiffPayload = try NativeImageOCR.encodeForVision(url: tiffURL)
+    #expect(tiffPayload.mimeType == "image/jpeg")
+    #expect(!tiffPayload.base64Data.isEmpty)
+
+    let heicAttachment = PromptAttachment(url: tmp.appendingPathComponent("photo.heic"))
+    #expect(heicAttachment.isImage)
+    #expect(heicAttachment.mimeType == "image/heic")
+
+    let screenshotURL = tmp.appendingPathComponent("Screenshot 2026-12-27.png")
+    try writeImage(cgImage, to: screenshotURL, utType: UTType.png)
+    #expect(NativeImageOCR.isScreenshot(url: screenshotURL))
+    #expect(NativeImageOCR.isScreenshot(url: pngURL))
+
+    let jpgURL = tmp.appendingPathComponent("invoice_photo.jpg")
+    try writeImage(cgImage, to: jpgURL, utType: UTType.jpeg)
+    #expect(!NativeImageOCR.isScreenshot(url: jpgURL))
+    #expect(!NativeImageOCR.isScreenshot(url: tiffURL))
+  }
+
+  private func renderTextBitmap(lines: [String]) -> CGImage? {
+    let width = 1224
+    let height = 760
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    guard let bitmapCtx = CGContext(
+      data: nil,
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bytesPerRow: 0,
+      space: colorSpace,
+      bitmapInfo: bitmapInfo
+    ) else { return nil }
+
+    bitmapCtx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    bitmapCtx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 42, nil)
+    let attrs: [NSAttributedString.Key: Any] = [
+      NSAttributedString.Key(rawValue: kCTFontAttributeName as String): font,
+      NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1),
+    ]
+    var y: CGFloat = 600
+    for text in lines {
+      let attrStr = NSAttributedString(string: text, attributes: attrs)
+      let line = CTLineCreateWithAttributedString(attrStr)
+      bitmapCtx.textPosition = CGPoint(x: 96, y: y)
+      CTLineDraw(line, bitmapCtx)
+      y -= 92
+    }
+    return bitmapCtx.makeImage()
+  }
+
+  private func writeImage(_ image: CGImage, to url: URL, utType: UTType) throws {
+    guard let dest = CGImageDestinationCreateWithURL(url as CFURL, utType.identifier as CFString, 1, nil) else {
+      Issue.record("Failed to create image destination for \(url.lastPathComponent)")
+      return
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    #expect(CGImageDestinationFinalize(dest))
+  }
+
+  private func writeSelectablePDF(to url: URL, pages: [[String]]) throws {
+    var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+    guard let context = CGContext(url as CFURL, mediaBox: &mediaBox, nil) else {
+      Issue.record("Failed to create PDF CGContext")
+      return
+    }
+    let font = CTFontCreateWithName("Helvetica" as CFString, 18, nil)
+    let attrs: [NSAttributedString.Key: Any] = [
+      NSAttributedString.Key(rawValue: kCTFontAttributeName as String): font,
+      NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1),
+    ]
+
+    for lines in pages {
+      context.beginPDFPage(nil)
+      context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+      context.fill(mediaBox)
+      var y: CGFloat = 700
+      for text in lines {
+        let attrStr = NSAttributedString(string: text, attributes: attrs)
+        let line = CTLineCreateWithAttributedString(attrStr)
+        context.textPosition = CGPoint(x: 64, y: y)
+        CTLineDraw(line, context)
+        y -= 36
+      }
+      context.endPDFPage()
+    }
+    context.closePDF()
+  }
+
+  private func writeScannedImagePDF(to url: URL, lines: [String]) throws {
+    let width = 1224
+    let height = 1584
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    guard let bitmapCtx = CGContext(
+      data: nil,
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bytesPerRow: 0,
+      space: colorSpace,
+      bitmapInfo: bitmapInfo
+    ) else {
+      Issue.record("Failed to create bitmap CGContext")
+      return
+    }
+
+    bitmapCtx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    bitmapCtx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+    let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 42, nil)
+    let attrs: [NSAttributedString.Key: Any] = [
+      NSAttributedString.Key(rawValue: kCTFontAttributeName as String): font,
+      NSAttributedString.Key(rawValue: kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1),
+    ]
+
+    var y: CGFloat = 1320
+    for text in lines {
+      let attrStr = NSAttributedString(string: text, attributes: attrs)
+      let line = CTLineCreateWithAttributedString(attrStr)
+      bitmapCtx.textPosition = CGPoint(x: 96, y: y)
+      CTLineDraw(line, bitmapCtx)
+      y -= 92
+    }
+
+    guard let image = bitmapCtx.makeImage() else {
+      Issue.record("Failed to render CGImage for scanned PDF")
+      return
+    }
+
+    var mediaBox = CGRect(x: 0, y: 0, width: 612, height: 792)
+    guard let pdfCtx = CGContext(url as CFURL, mediaBox: &mediaBox, nil) else {
+      Issue.record("Failed to create scanned PDF CGContext")
+      return
+    }
+    pdfCtx.beginPDFPage(nil)
+    pdfCtx.draw(image, in: mediaBox)
+    pdfCtx.endPDFPage()
+    pdfCtx.closePDF()
   }
 }
 

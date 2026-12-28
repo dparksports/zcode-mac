@@ -208,7 +208,7 @@ public enum NativeWorkspaceTools {
     let readOnlyTools: [NativeToolDefinition] = [
       NativeToolDefinition(
         name: "Read",
-        description: "Read a text file in the workspace with 1-based line numbers. Prefer Outline first for large source files, then read targeted line slices with offset and limit.",
+        description: "Read a file in the workspace. For text files, returns 1-based line numbers (use offset/limit as line range; prefer Outline first for large source files). For `.pdf` files, extracts embedded text via PDFKit with automatic on-device Vision OCR fallback for scanned pages (use offset as 1-based start page and limit as max pages). For image files (`.png`, `.jpg`, `.heic`, `.tiff`, `.webp`, `.bmp`, `.gif`), runs on-device Apple Vision OCR.",
         parametersSchema: [
           "type": .string("object"),
           "properties": .object([
@@ -553,6 +553,29 @@ public enum NativeWorkspaceTools {
     let rawPath = (args["path"] as? String) ?? ""
     do {
       let url = try resolveWorkspacePath(rawPath, workspacePath: workspacePath)
+
+      if NativePDFExtractor.isPDF(url: url) {
+        let startPage = max(1, (args["offset"] as? Int) ?? 1)
+        let defaultMaxPages = tokenMode == .saver ? 12 : 25
+        let maxPages = min(100, max(1, (args["limit"] as? Int) ?? defaultMaxPages))
+        let byteCap = tokenMode == .saver ? 12_000 : maxReadBytes
+        let extracted = try NativePDFExtractor.extractText(
+          from: url,
+          startPage: startPage,
+          maxPages: maxPages,
+          maxBytes: byteCap
+        )
+        let ocrTag = extracted.ocrPagesCount > 0 ? " +\(extracted.ocrPagesCount) OCR" : ""
+        let summary = "\(rawPath) (pdf p.\(extracted.startPage)-\(extracted.endPage)/\(extracted.pageCount)\(ocrTag))"
+        return okResult(tool: "Read", summary: summary, raw: extracted.text, started: started)
+      }
+
+      if NativeImageOCR.isImage(url: url) {
+        let byteCap = tokenMode == .saver ? 12_000 : maxReadBytes
+        let extracted = try NativeImageOCR.extractText(from: url, maxBytes: byteCap)
+        return okResult(tool: "Read", summary: "\(rawPath) (image OCR)", raw: extracted.text, started: started)
+      }
+
       let content = try String(contentsOf: url, encoding: .utf8)
       let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
       let hasExplicitOffset = args["offset"] != nil

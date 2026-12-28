@@ -345,6 +345,31 @@ private struct ComposerBarView: View {
             ContextUsagePopoverView(viewModel: viewModel)
           }
 
+          Button {
+            viewModel.toggleLocalExtractionOnly()
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: viewModel.localExtractionOnly ? "doc.text.viewfinder" : "sparkles")
+                .font(.system(size: 11))
+              Text(viewModel.localExtractionOnly ? "Local OCR" : "Auto Vision")
+                .font(.system(size: 11.5, weight: .medium))
+                .lineLimit(1)
+            }
+            .foregroundStyle(viewModel.localExtractionOnly ? Color.green : Color.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+              Capsule()
+                .fill(viewModel.localExtractionOnly ? Color.green.opacity(0.14) : Color.primary.opacity(0.05))
+            )
+          }
+          .buttonStyle(.plain)
+          .help(
+            viewModel.localExtractionOnly
+              ? "Local OCR only (this session): extracts text on-device with Apple Vision/PDFKit — zero image bytes sent to cloud. Click to switch back to Auto Vision."
+              : "Auto: local OCR for screenshots & clean text PDFs; cloud vision model for photos & scanned PDFs. Click to use Local OCR only for this session."
+          )
+
           Spacer()
 
           // Coding Plan Usage Remaining Ring & Hover/Click Popover

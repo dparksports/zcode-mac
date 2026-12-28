@@ -20,15 +20,18 @@ public struct NativeCapabilitiesStore: Sendable {
 
   // MARK: - Built-In App Plugins + Read-Only Discovery
 
+  public static let nativePDFInstructions =
+    "ZCode Native has built-in pure-Swift PDF text extraction (`PDFKit`) with automatic on-device `Vision` OCR fallback for scanned/image-only PDFs (no Python, `pypdf`, `pdfplumber`, or `pdftotext` required). Always call `Read(path)` directly on `.pdf` files — passing `offset` as 1-based start page and `limit` as max pages — or run `zcode-swift pdf <file> [startPage] [maxPages]`, and cite exact page numbers."
+
   public static let builtInPlugins: [NativePluginItem] = [
     NativePluginItem(
       id: "builtin.pdf",
       name: "PDF",
-      summary: "PDF production, extraction, and layout inspection skills.",
+      summary: "PDF production, native text extraction, OCR, and layout inspection skills.",
       scope: .publicCatalog,
       symbolName: "doc.richtext.fill",
       accentColorName: "red",
-      instructions: "When working with PDF files, prefer structured text extraction (python pypdf/pdfplumber or macOS mdls/pdftotext) and cite exact page numbers.",
+      instructions: nativePDFInstructions,
       tryPrompt: "Inspect the PDF files in this workspace and summarize key findings with page numbers.",
       isEnabled: true
     ),
@@ -357,7 +360,12 @@ public struct NativeCapabilitiesStore: Sendable {
       let isInstalled = installedDir != nil || isBuiltInApp
 
       let diskInstructions = installedDir.flatMap { extractSkillInstructions(in: $0) }
-      let instructions = diskInstructions ?? "[\(displayName)] \(rawDesc)"
+      let instructions: String
+      if slug == "pdf" {
+        instructions = Self.nativePDFInstructions
+      } else {
+        instructions = diskInstructions ?? "[\(displayName)] \(rawDesc)"
+      }
       let defaultEnabled = isBuiltInApp || (installedDir != nil && Self.appPluginSlugs.contains(slug))
 
       items.append(
