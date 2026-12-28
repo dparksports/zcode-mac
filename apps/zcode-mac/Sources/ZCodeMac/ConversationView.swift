@@ -1604,6 +1604,20 @@ private struct UsageRemainingPopoverView: View {
             quotaColumn(bucket: mcp, color: .orange, timeOnly: false)
           }
         }
+
+        HStack(spacing: 6) {
+          Text("Updated \(snap.fetchedAt.formatted(date: .omitted, time: .shortened))")
+            .font(.system(size: 10.5))
+            .foregroundStyle(.tertiary)
+            .monospacedDigit()
+          if viewModel.quotaError != nil {
+            Text("· Refresh failed (showing last reading)")
+              .font(.system(size: 10.5))
+              .foregroundStyle(.orange)
+              .lineLimit(1)
+          }
+          Spacer()
+        }
       } else if let err = viewModel.quotaError {
         Text(err)
           .font(.system(size: 11.5))

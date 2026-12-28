@@ -1780,6 +1780,49 @@ struct ZCodeCoreTests {
     #expect(updates.count == 3)
   }
 
+  @Test("NativeWorkspaceTools expands ~ in resolveWorkspacePath and Glob while preserving workspace boundary")
+  func nativeWorkspaceToolsExpandsTildeSafely() async throws {
+    let homeURL = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
+    let tempName = ".zcode-tilde-test-\(UUID().uuidString)"
+    let workspaceURL = homeURL.appendingPathComponent(tempName, isDirectory: true)
+    try FileManager.default.createDirectory(at: workspaceURL, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: workspaceURL) }
+
+    let sampleURL = workspaceURL.appendingPathComponent("alpha.swift")
+    try "let x = 1\n".write(to: sampleURL, atomically: true, encoding: .utf8)
+
+    let resolved = try NativeWorkspaceTools.resolveWorkspacePath("~/\(tempName)/alpha.swift", workspacePath: workspaceURL.path)
+    #expect(resolved.path == sampleURL.resolvingSymlinksInPath().path)
+
+    let globCall = ToolCallRequest(
+      id: "tc_tilde_glob",
+      name: "Glob",
+      argumentsJSON: "{\"pattern\":\"~/\(tempName)/*.swift\"}"
+    )
+    let globRes = await NativeWorkspaceTools.execute(
+      request: globCall,
+      workspacePath: workspaceURL.path,
+      interactionMode: .plan,
+      tokenMode: .saver
+    )
+    #expect(!globRes.isError)
+    #expect(globRes.record.compactedOutput.contains("alpha.swift"))
+
+    let outsideCall = ToolCallRequest(
+      id: "tc_tilde_outside",
+      name: "Glob",
+      argumentsJSON: #"{"pattern":"~/Desktop/*.pdf"}"#
+    )
+    let outsideRes = await NativeWorkspaceTools.execute(
+      request: outsideCall,
+      workspacePath: workspaceURL.path,
+      interactionMode: .plan,
+      tokenMode: .saver
+    )
+    #expect(outsideRes.isError)
+    #expect(outsideRes.record.compactedOutput.contains("outside the active workspace"))
+  }
+
   @Test("NativeImageOCR extracts text from PNG, supports Read tool, and transcodes TIFF to JPEG for Vision Supervisor")
   func nativeImageOCRExtractionAndVisionTranscode() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-img-ocr-\(UUID().uuidString)")

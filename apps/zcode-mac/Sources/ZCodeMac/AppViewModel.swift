@@ -239,6 +239,8 @@ public final class AppViewModel {
   @ObservationIgnored private var isHoveringQuotaPopover = false
   @ObservationIgnored private var isQuotaPopoverPinned = false
   @ObservationIgnored private var quotaHoverTask: Task<Void, Never>?
+  @ObservationIgnored private var quotaPollTask: Task<Void, Never>?
+  @ObservationIgnored private var quotaDelayedRefreshTask: Task<Void, Never>?
 
   private let defaults = UserDefaults.standard
 
@@ -721,7 +723,10 @@ public final class AppViewModel {
   // MARK: - Coding Plan Usage Remaining Quota & Read-Only Login Probe
 
   public func refreshCodingPlanQuota(force: Bool = false) {
-    if !force, let existing = quotaSnapshot, existing.hasAnyBucket, Date().timeIntervalSince(existing.fetchedAt) < 60 {
+    if isLoadingQuota && !force {
+      return
+    }
+    if !force, let existing = quotaSnapshot, existing.hasAnyBucket, Date().timeIntervalSince(existing.fetchedAt) < 10 {
       return
     }
     guard directProvider.oauthProvider != nil else {
@@ -741,7 +746,12 @@ public final class AppViewModel {
         patResolver: patResolver
       )
       lastLoginProbe = report
-      quotaSnapshot = report.quota
+      // Preserve the last valid snapshot on transient network/API errors instead of wiping it.
+      if let newQuota = report.quota, newQuota.hasAnyBucket {
+        quotaSnapshot = newQuota
+      } else if quotaSnapshot == nil {
+        quotaSnapshot = report.quota
+      }
       if let err = report.errorSummary {
         quotaError = err
       } else if let snap = report.quota, !snap.hasAnyBucket {
@@ -751,6 +761,36 @@ public final class AppViewModel {
       }
       isLoadingQuota = false
     }
+  }
+
+  private func scheduleDelayedQuotaRefresh(delaySeconds: UInt64 = 3) {
+    quotaDelayedRefreshTask?.cancel()
+    quotaDelayedRefreshTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
+      guard !Task.isCancelled, let self else { return }
+      if self.directProvider.oauthProvider != nil && self.hasActiveCredentials {
+        self.refreshCodingPlanQuota(force: true)
+      }
+    }
+  }
+
+  private func startQuotaPollingIfNeeded() {
+    guard quotaPollTask == nil else { return }
+    quotaPollTask = Task { [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(nanoseconds: 15_000_000_000)
+        guard !Task.isCancelled, let self, self.showQuotaPopover else { break }
+        self.refreshCodingPlanQuota(force: false)
+      }
+      if let self {
+        self.quotaPollTask = nil
+      }
+    }
+  }
+
+  private func stopQuotaPolling() {
+    quotaPollTask?.cancel()
+    quotaPollTask = nil
   }
 
   public var filteredTasks: [TaskRecord] {
@@ -1455,10 +1495,12 @@ public final class AppViewModel {
     if showQuotaPopover && isQuotaPopoverPinned {
       isQuotaPopoverPinned = false
       showQuotaPopover = false
+      stopQuotaPolling()
     } else {
       isQuotaPopoverPinned = true
       showQuotaPopover = true
       refreshCodingPlanQuota(force: false)
+      startQuotaPollingIfNeeded()
     }
   }
 
@@ -1466,6 +1508,7 @@ public final class AppViewModel {
     if !showQuotaPopover {
       isQuotaPopoverPinned = false
       isHoveringQuotaPopover = false
+      stopQuotaPolling()
     }
   }
 
@@ -1480,6 +1523,7 @@ public final class AppViewModel {
         if self.isHoveringQuotaButton || self.isHoveringQuotaPopover {
           self.showQuotaPopover = true
           self.refreshCodingPlanQuota(force: false)
+          self.startQuotaPollingIfNeeded()
         }
       }
     } else if !isQuotaPopoverPinned && showQuotaPopover {
@@ -1488,6 +1532,7 @@ public final class AppViewModel {
         guard !Task.isCancelled, let self else { return }
         if !self.isHoveringQuotaButton && !self.isHoveringQuotaPopover && !self.isQuotaPopoverPinned {
           self.showQuotaPopover = false
+          self.stopQuotaPolling()
         }
       }
     }
@@ -2403,6 +2448,7 @@ public final class AppViewModel {
       persistActiveNativeSession()
       if directProvider.oauthProvider != nil && hasActiveCredentials {
         refreshCodingPlanQuota(force: true)
+        scheduleDelayedQuotaRefresh(delaySeconds: 3)
       }
     }
 

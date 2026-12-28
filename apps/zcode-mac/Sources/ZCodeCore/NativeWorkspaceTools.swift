@@ -520,12 +520,15 @@ public enum NativeWorkspaceTools {
     guard !trimmed.isEmpty else {
       throw NSError(domain: "NativeWorkspaceTools", code: 1, userInfo: [NSLocalizedDescriptionKey: "Path cannot be empty."])
     }
+    let expanded = (trimmed == "~" || trimmed.hasPrefix("~/"))
+      ? (trimmed as NSString).expandingTildeInPath
+      : trimmed
     let rootURL = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
     let candidate: URL
-    if trimmed.hasPrefix("/") {
-      candidate = URL(fileURLWithPath: trimmed).standardizedFileURL
+    if expanded.hasPrefix("/") {
+      candidate = URL(fileURLWithPath: expanded).standardizedFileURL
     } else {
-      candidate = rootURL.appendingPathComponent(trimmed).standardizedFileURL
+      candidate = rootURL.appendingPathComponent(expanded).standardizedFileURL
     }
     let resolved = FileManager.default.fileExists(atPath: candidate.path)
       ? candidate.resolvingSymlinksInPath()
@@ -681,9 +684,30 @@ public enum NativeWorkspaceTools {
       } else {
         searchRoot = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
       }
-      let regex = try globToRegex(pattern)
       let rootURL = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
       let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+
+      var effectivePattern = pattern
+      if effectivePattern == "~" || effectivePattern.hasPrefix("~/") {
+        let expandedPattern = (effectivePattern as NSString).expandingTildeInPath
+        let stdExpanded = URL(fileURLWithPath: expandedPattern).standardizedFileURL.path
+        if stdExpanded.hasPrefix(rootPrefix) {
+          effectivePattern = String(stdExpanded.dropFirst(rootPrefix.count))
+        } else if stdExpanded == rootURL.path {
+          effectivePattern = "**/*"
+        } else {
+          return errorResult(
+            tool: "Glob",
+            summary: pattern,
+            message: "Pattern '\(pattern)' resolves outside the active workspace (\(rootURL.path)).",
+            started: started
+          )
+        }
+      }
+      if effectivePattern.isEmpty {
+        effectivePattern = "**/*"
+      }
+      let regex = try globToRegex(effectivePattern)
 
       var matches: [String] = []
       let fm = FileManager.default
@@ -703,7 +727,7 @@ public enum NativeWorkspaceTools {
           let rel = std.hasPrefix(rootPrefix) ? String(std.dropFirst(rootPrefix.count)) : name
           let range = NSRange(location: 0, length: rel.utf16.count)
           if regex.firstMatch(in: rel, options: [], range: range) != nil
-            || (!pattern.contains("/") && regex.firstMatch(in: name, options: [], range: NSRange(location: 0, length: name.utf16.count)) != nil)
+            || (!effectivePattern.contains("/") && regex.firstMatch(in: name, options: [], range: NSRange(location: 0, length: name.utf16.count)) != nil)
           {
             matches.append(rel)
             if matches.count >= limit { break }
