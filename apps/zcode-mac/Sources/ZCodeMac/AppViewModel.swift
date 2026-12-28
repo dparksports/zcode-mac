@@ -134,6 +134,7 @@ public final class AppViewModel {
   public var maxAgentSteps: AgentStepLimit = .steps64
   /// Per-session toggle: forces strictly on-device PDF/Vision OCR with zero image bytes sent to cloud.
   public var localExtractionOnly: Bool = false
+  private let attachmentCache = AttachmentExtractionCache()
   public var pendingToolApproval: ToolApprovalRequest?
   public var turnLimitReachedTurns: Int?
   public var loopDetectedNotice: String?
@@ -690,10 +691,25 @@ public final class AppViewModel {
       panel.directoryURL = URL(fileURLWithPath: selectedWorkspacePath, isDirectory: true)
     }
     if panel.runModal() == .OK {
+      var newlyAdded: [PromptAttachment] = []
       for url in panel.urls {
         let std = url.standardizedFileURL
         guard !composerDraft.pendingAttachments.contains(where: { $0.url == std }) else { continue }
-        composerDraft.pendingAttachments.append(PromptAttachment(url: std))
+        let attachment = PromptAttachment(url: std)
+        composerDraft.pendingAttachments.append(attachment)
+        newlyAdded.append(attachment)
+      }
+      if !newlyAdded.isEmpty {
+        let localOnly = localExtractionOnly
+        let cache = attachmentCache
+        Task.detached(priority: .utility) {
+          _ = await NativeAttachmentProcessor.process(
+            attachments: newlyAdded,
+            localExtractionOnly: localOnly,
+            cache: cache,
+            maxConcurrency: 2
+          )
+        }
       }
     }
   }
@@ -1610,83 +1626,6 @@ public final class AppViewModel {
       composerDraft.pendingAttachments = []
     }
 
-    var attachedTextBlocks: [String] = []
-    var attachedImages: [AttachedImagePayload] = []
-    let maxTextBytes = 32_000
-    let maxImageBytes = 8_000_000
-
-    for item in attachments {
-      if item.isImage {
-        let useLocalOnly = localExtractionOnly || NativeImageOCR.isScreenshot(url: item.url)
-        if useLocalOnly {
-          do {
-            let ocr = try NativeImageOCR.extractText(from: item.url, maxBytes: maxTextBytes)
-            let reason = localExtractionOnly ? "local-only" : "screenshot"
-            attachedTextBlocks.append(
-              "<attached_file name=\"\(item.displayName)\" path=\"\(item.url.path)\" type=\"image\" ocr=\"apple-vision\" route=\"\(reason)\">\n\(ocr.text)\n</attached_file>"
-            )
-          } catch {
-            attachedTextBlocks.append(
-              "<attached_file name=\"\(item.displayName)\" path=\"\(item.url.path)\" type=\"image\" error=\"\(error.localizedDescription)\" />"
-            )
-          }
-        } else {
-          // Non-screenshot photos/scans default to cloud vision model with local OCR as supervisor context.
-          if let ocr = try? NativeImageOCR.extractText(from: item.url, maxBytes: maxTextBytes) {
-            attachedTextBlocks.append(
-              """
-              <attached_file name="\(item.displayName)" path="\(item.url.path)" type="image" ocr="apple-vision" route="cloud-vision">
-              \(ocr.text)
-
-              [Cloud Vision: Verify the local OCR text above against the attached image and correct any misread digits, amounts, dates, names, or table alignment.]
-              </attached_file>
-              """
-            )
-          }
-          if let payload = try? NativeImageOCR.encodeForVision(url: item.url, maxBytes: maxImageBytes) {
-            attachedImages.append(payload)
-          }
-        }
-      } else if NativePDFExtractor.isPDF(url: item.url) {
-        do {
-          let extracted = try NativePDFExtractor.extractText(
-            from: item.url,
-            startPage: 1,
-            maxPages: 20,
-            maxBytes: maxTextBytes
-          )
-          let needsCloudVision = !extracted.cloudVisionPageNumbers.isEmpty
-          let sendScannedToCloud = needsCloudVision && !localExtractionOnly
-          let route = sendScannedToCloud ? "cloud-vision" : "local"
-          var block = "<attached_file name=\"\(item.displayName)\" path=\"\(item.url.path)\" type=\"pdf\" pages=\"\(extracted.startPage)-\(extracted.endPage)/\(extracted.pageCount)\" route=\"\(route)\">\n\(extracted.text)"
-          if sendScannedToCloud {
-            let scannedImages = NativePDFExtractor.renderPagesForVision(
-              url: item.url,
-              pageNumbers: extracted.cloudVisionPageNumbers,
-              maxPages: 4
-            )
-            attachedImages.append(contentsOf: scannedImages)
-            block += "\n\n[Cloud Vision: \(scannedImages.count) low-confidence scanned PDF page image(s) attached. Verify the local OCR text above against the attached page image(s) and correct any OCR errors.]"
-          }
-          block += "\n</attached_file>"
-          attachedTextBlocks.append(block)
-        } catch {
-          attachedTextBlocks.append(
-            "<attached_file name=\"\(item.displayName)\" path=\"\(item.url.path)\" type=\"pdf\" error=\"\(error.localizedDescription)\" />"
-          )
-        }
-      } else if let text = try? String(contentsOf: item.url, encoding: .utf8) {
-        let clipped: String
-        if text.utf8.count > maxTextBytes {
-          let prefix = String(data: Data(text.utf8.prefix(maxTextBytes)), encoding: .utf8) ?? String(text.prefix(maxTextBytes))
-          clipped = prefix + "\n… (truncated to 32 KB)"
-        } else {
-          clipped = text
-        }
-        attachedTextBlocks.append("<attached_file name=\"\(item.displayName)\" path=\"\(item.url.path)\">\n\(clipped)\n</attached_file>")
-      }
-    }
-
     let displayPrompt: String
     if attachments.isEmpty {
       displayPrompt = prompt
@@ -1694,10 +1633,6 @@ public final class AppViewModel {
       let names = attachments.map { "`\($0.displayName)`" }.joined(separator: ", ")
       displayPrompt = "\(prompt)\n\n_Attached: \(names)_"
     }
-
-    let wirePrompt = attachedTextBlocks.isEmpty
-      ? prompt
-      : "\(prompt)\n\n" + attachedTextBlocks.joined(separator: "\n\n")
 
     messages.append(ChatMessage(role: .user, text: displayPrompt))
 
@@ -1792,17 +1727,40 @@ public final class AppViewModel {
     let cliEndpoint = discoveredCLI ?? ZCodeCLIBridge.discoverEndpoint(workspacePath: workspace)
     let snapshot = workspaceSnapshot ?? WorkspaceSnapshotter.capture(workspacePath: workspace)
     var historySnapshot = messages
-    if !attachedTextBlocks.isEmpty, let lastIdx = historySnapshot.indices.last, historySnapshot[lastIdx].role == .user {
-      historySnapshot[lastIdx].text = wirePrompt
-    }
     let provider = directProvider
     let endpointURL = directEndpoint
     let model = directModel
     let effort = reasoningEffort
     let manualAPIKey = directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    let localOnlySnapshot = localExtractionOnly
+    let cache = attachmentCache
 
     activeStreamTask = Task {
       do {
+        var attachedImages: [AttachedImagePayload] = []
+        if !attachments.isEmpty {
+          statusBanner = "Preparing \(attachments.count) attachment\(attachments.count == 1 ? "" : "s")…"
+          let batch = await NativeAttachmentProcessor.process(
+            attachments: attachments,
+            localExtractionOnly: localOnlySnapshot,
+            cache: cache,
+            onProgress: { progress in
+              Task { @MainActor in
+                self.statusBanner = progress.message
+              }
+            }
+          )
+          guard !Task.isCancelled else {
+            finishStreaming(id: assistantID, persist: false)
+            return
+          }
+          attachedImages = batch.images
+          if !batch.textBlocks.isEmpty, let lastIdx = historySnapshot.indices.last, historySnapshot[lastIdx].role == .user {
+            historySnapshot[lastIdx].text = "\(prompt)\n\n" + batch.textBlocks.joined(separator: "\n\n")
+          }
+          statusBanner = nil
+        }
+
         if currentEngine == .zcodeCLI, let endpoint = cliEndpoint {
           let stream = ZCodeCLIBridge.runPrompt(
             endpoint: endpoint,

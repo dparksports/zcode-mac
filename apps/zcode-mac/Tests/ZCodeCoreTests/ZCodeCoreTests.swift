@@ -1718,6 +1718,68 @@ struct ZCodeCoreTests {
     #expect(!lowConfOCR.isCleanLocalOCR)
   }
 
+  @Test("NativeAttachmentProcessor processes mixed attachments concurrently with live progress, order preservation, and caching")
+  func nativeAttachmentProcessorConcurrentWithProgressAndCache() async throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-attach-proc-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let pdfURL = tmp.appendingPathComponent("summary.pdf")
+    try writeSelectablePDF(to: pdfURL, pages: [["INVOICE INV-505", "Customer: Acme Corp", "Total Due: $199.00"]])
+
+    let cgImage = try #require(renderTextBitmap(lines: ["SCREENSHOT ALERT", "BUILD SUCCEEDED"]))
+    let shotURL = tmp.appendingPathComponent("Screenshot 2026-12-27.png")
+    try writeImage(cgImage, to: shotURL, utType: UTType.png)
+
+    let txtURL = tmp.appendingPathComponent("notes.txt")
+    try "release notes line 1".write(to: txtURL, atomically: true, encoding: .utf8)
+
+    let attachments = [
+      PromptAttachment(url: pdfURL),
+      PromptAttachment(url: shotURL),
+      PromptAttachment(url: txtURL),
+    ]
+
+    let cache = AttachmentExtractionCache()
+    let progressLog = ActorStringList()
+
+    let batch = await NativeAttachmentProcessor.process(
+      attachments: attachments,
+      localExtractionOnly: false,
+      cache: cache,
+      maxConcurrency: 2,
+      onProgress: { progress in
+        Task { await progressLog.append("\(progress.completed)/\(progress.total):\(progress.route)") }
+      }
+    )
+
+    #expect(batch.items.count == 3)
+    #expect(batch.items.map(\.fileName) == ["summary.pdf", "Screenshot 2026-12-27.png", "notes.txt"])
+    #expect(batch.items[0].route == "local")
+    #expect(batch.items[1].route == "screenshot")
+    #expect(batch.items[2].route == "text")
+    #expect(batch.images.isEmpty) // clean PDF + screenshot + text all stayed local
+    #expect(batch.textBlocks[0].contains("INV-505"))
+    #expect(batch.textBlocks[1].uppercased().contains("BUILD"))
+    #expect(batch.textBlocks[2].contains("release notes line 1"))
+
+    // Cached second pass returns instantly with matching results
+    let cachedPDF = await cache.get(for: pdfURL, localExtractionOnly: false)
+    #expect(cachedPDF == batch.items[0])
+
+    let batch2 = await NativeAttachmentProcessor.process(
+      attachments: attachments,
+      localExtractionOnly: false,
+      cache: cache
+    )
+    #expect(batch2 == batch)
+
+    // Allow detached progress tasks in the test logger to flush
+    try? await Task.sleep(for: .milliseconds(30))
+    let updates = await progressLog.values
+    #expect(updates.count == 3)
+  }
+
   @Test("NativeImageOCR extracts text from PNG, supports Read tool, and transcodes TIFF to JPEG for Vision Supervisor")
   func nativeImageOCRExtractionAndVisionTranscode() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-img-ocr-\(UUID().uuidString)")

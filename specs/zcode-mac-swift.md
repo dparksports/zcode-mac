@@ -113,6 +113,7 @@ apps/zcode-mac/
 │   │   ├── NativeWorkspaceTools.swift # Read (incl. PDFKit/Vision OCR), Outline, Glob, Grep, Edit, Write, Bash + safety classifier
 │   │   ├── NativePDFExtractor.swift   # Pure Swift PDFKit text extraction + automatic Vision OCR fallback
 │   │   ├── NativeImageOCR.swift       # Pure Swift ImageIO + Vision OCR for standalone images & JPEG transcoding for Vision Supervisor
+│   │   ├── NativeAttachmentProcessor.swift # Off-main-thread bounded-concurrency attachment OCR/PDF processor with live progress & cache
 │   │   ├── MarkdownParser.swift     # Pure Swift block Markdown parser (headings, code, lists, tables, images)
 │   │   ├── DirectLLMClient.swift      # URLSession SSE streaming + tool_use/tool_calls + retries
 │   │   ├── NativeAgentEngine.swift    # Pure Swift multi-turn tool-calling agent loop + Token Saver pipeline
