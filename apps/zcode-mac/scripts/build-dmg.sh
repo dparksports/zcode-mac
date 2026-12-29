@@ -80,6 +80,10 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>ZCode Native uses your microphone for on-device voice prompt dictation.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>ZCode Native uses on-device Speech Recognition to transcribe your voice prompts.</string>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
 </dict>

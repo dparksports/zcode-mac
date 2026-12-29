@@ -2129,6 +2129,28 @@ struct ZCodeCoreTests {
     #expect(compactedErr.foldedPassLines == 0)
     #expect(compactedErr.compactedBytes > OutputCompactor.saverInlineBytes)
   }
+
+  @Test("SpeechTextSanitizer strips Markdown formatting and omits fenced code blocks")
+  func speechTextSanitizerCleansMarkdown() {
+    let md = """
+    ## Summary
+    Here is **bold** `inlineCode` and a [link](https://example.com).
+
+    ```swift
+    let secret = 42
+    ```
+
+    - Done!
+    """
+    let spoken = SpeechTextSanitizer.plainTextForSpeech(from: md)
+    #expect(spoken.contains("Summary"))
+    #expect(spoken.contains("Here is bold inlineCode and a link."))
+    #expect(spoken.contains("Code block omitted."))
+    #expect(!spoken.contains("let secret = 42"))
+    #expect(!spoken.contains("**"))
+    #expect(!spoken.contains("##"))
+    #expect(spoken.contains("Done!"))
+  }
 }
 
 private actor ActorCounter {

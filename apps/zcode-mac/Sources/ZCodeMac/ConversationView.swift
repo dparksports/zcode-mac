@@ -39,8 +39,12 @@ private struct MessageTimelineView: View {
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 14) {
             ForEach(viewModel.messages) { msg in
-              MessageRowView(message: msg, workspacePath: viewModel.selectedWorkspacePath)
-                .id(msg.id)
+              MessageRowView(
+                message: msg,
+                workspacePath: viewModel.selectedWorkspacePath,
+                speechOutput: viewModel.speechOutput
+              )
+              .id(msg.id)
             }
             if streamingBuffer.isActive {
               StreamingMessageRowView(
@@ -235,6 +239,58 @@ private struct ComposerBarView: View {
         loopDetectedBanner(notice: loopNotice)
       }
 
+      if viewModel.voiceInput.isRecording {
+        HStack(spacing: 8) {
+          Circle()
+            .fill(Color.red)
+            .frame(width: 7, height: 7)
+          Text("Listening… speak your prompt")
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(.primary)
+          Spacer()
+          Button("Stop") {
+            viewModel.stopVoiceInput()
+          }
+          .controlSize(.mini)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(
+          RoundedRectangle(cornerRadius: 8)
+            .fill(Color.red.opacity(0.08))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.red.opacity(0.25), lineWidth: 1))
+        )
+      } else if let voiceErr = viewModel.voiceInput.errorMessage {
+        HStack(spacing: 8) {
+          Image(systemName: "mic.slash")
+            .font(.system(size: 11.5))
+            .foregroundStyle(.red)
+          Text(voiceErr)
+            .font(.system(size: 11.5))
+            .foregroundStyle(.red)
+            .lineLimit(1)
+          Spacer()
+          Button("Open Settings") {
+            viewModel.voiceInput.openPrivacySettings()
+          }
+          .controlSize(.mini)
+          Button {
+            viewModel.voiceInput.errorMessage = nil
+          } label: {
+            Image(systemName: "xmark")
+              .font(.system(size: 10, weight: .semibold))
+          }
+          .buttonStyle(.plain)
+          .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(
+          RoundedRectangle(cornerRadius: 8)
+            .fill(Color.red.opacity(0.06))
+        )
+      }
+
       if !viewModel.queuedPrompts.isEmpty {
         queuedPromptsStrip
       }
@@ -422,40 +478,8 @@ private struct ComposerBarView: View {
           }
 
           if viewModel.engineMode == .nativeSwiftDirect {
-            Menu {
-              Section("Reasoning Effort") {
-                ForEach(ReasoningEffort.allCases) { effort in
-                  Button {
-                    viewModel.setReasoningEffort(effort)
-                  } label: {
-                    if viewModel.reasoningEffort == effort {
-                      Label(effort.displayName, systemImage: "checkmark")
-                    } else {
-                      Text(effort.displayName)
-                    }
-                  }
-                }
-              }
-              Divider()
-              ForEach(viewModel.availableModelGroups, id: \.provider) { group in
-                Section(group.provider.displayName) {
-                  ForEach(group.models, id: \.self) { model in
-                    Button {
-                      viewModel.selectSessionModel(model, provider: group.provider)
-                    } label: {
-                      if group.provider == viewModel.directProvider && model == viewModel.directModel {
-                        Label(model, systemImage: "checkmark")
-                      } else {
-                        Text(model)
-                      }
-                    }
-                  }
-                }
-              }
-              Divider()
-              SettingsLink {
-                Label("Configure Providers & Custom Model…", systemImage: "gearshape")
-              }
+            Button {
+              viewModel.showModelPopover.toggle()
             } label: {
               HStack(spacing: 4) {
                 Image(systemName: "cpu")
@@ -476,16 +500,31 @@ private struct ComposerBarView: View {
               .padding(.vertical, 3.5)
               .background(Capsule().fill(Color.primary.opacity(0.05)))
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
+            .buttonStyle(.plain)
+            .popover(isPresented: $viewModel.showModelPopover, arrowEdge: .top) {
+              ModelAndEffortPopover(viewModel: viewModel)
+            }
             .disabled(viewModel.isGenerating)
-            .help("Switch model or reasoning effort for next turn (or type /model <id>)")
+            .help("Switch model or reasoning effort (⌃T to cycle effort, or /model <id>)")
           } else {
             Text(viewModel.composerEngineLabel)
               .font(.system(size: 11))
               .foregroundStyle(.tertiary)
               .lineLimit(1)
           }
+
+          Button {
+            viewModel.toggleVoiceInput()
+          } label: {
+            Image(systemName: viewModel.voiceInput.isRecording ? "mic.fill" : "mic")
+              .font(.system(size: 14, weight: .medium))
+              .foregroundStyle(viewModel.voiceInput.isRecording ? Color.red : Color.secondary)
+              .padding(4)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .disabled(viewModel.isGenerating)
+          .help(viewModel.voiceInput.isRecording ? "Stop voice dictation" : "Dictate prompt with microphone")
 
           if viewModel.isGenerating {
             if draft.hasContent {
@@ -930,6 +969,242 @@ private final class UserPromptCopyState {
   var copied = false
 }
 
+@MainActor
+@Observable
+private final class ModelPopoverState {
+  var searchQuery = ""
+}
+
+private struct ModelAndEffortPopover: View {
+  @Bindable var viewModel: AppViewModel
+  private let state = ModelPopoverState()
+
+  var body: some View {
+    @Bindable var pop = state
+    let query = pop.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+    VStack(alignment: .leading, spacing: 0) {
+      // Provider header
+      HStack(spacing: 8) {
+        Image(systemName: "sparkles")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(Color.accentColor)
+        Text(viewModel.directProvider.displayName)
+          .font(.system(size: 13, weight: .semibold))
+        if viewModel.hasActiveCredentials {
+          Text("Connected")
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color.primary.opacity(0.08)))
+        }
+        Spacer()
+        Button {
+          viewModel.showModelPopover = false
+          viewModel.openInAppSettings(.general)
+        } label: {
+          Image(systemName: "chevron.right")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .help("Configure Providers & Custom Model…")
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 11)
+
+      Divider()
+
+      // Search models header
+      HStack(spacing: 6) {
+        Text("Models")
+          .font(.system(size: 11.5, weight: .medium))
+          .foregroundStyle(.secondary)
+        Image(systemName: "magnifyingglass")
+          .font(.system(size: 11))
+          .foregroundStyle(.tertiary)
+        TextField("Search models…", text: $pop.searchQuery)
+          .textFieldStyle(.plain)
+          .font(.system(size: 11.5))
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 8)
+
+      // Model rows
+      ScrollView {
+        VStack(alignment: .leading, spacing: 2) {
+          ForEach(viewModel.availableModelGroups, id: \.provider) { group in
+            let filtered = group.models.filter {
+              query.isEmpty || $0.lowercased().contains(query) || group.provider.displayName.lowercased().contains(query)
+            }
+            if !filtered.isEmpty {
+              if viewModel.availableModelGroups.count > 1 {
+                Text(group.provider.displayName)
+                  .font(.system(size: 10, weight: .semibold))
+                  .foregroundStyle(.tertiary)
+                  .padding(.horizontal, 10)
+                  .padding(.top, 6)
+                  .padding(.bottom, 2)
+              }
+
+              ForEach(filtered, id: \.self) { model in
+                let isSelected = group.provider == viewModel.directProvider && model == viewModel.directModel
+                Button {
+                  viewModel.selectSessionModel(model, provider: group.provider)
+                  viewModel.showModelPopover = false
+                } label: {
+                  HStack(spacing: 7) {
+                    Text(model)
+                      .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                      .foregroundStyle(.primary)
+                    if supportsVisionBadge(model) {
+                      Text("Vision")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    }
+                    Spacer()
+                    if isSelected {
+                      Image(systemName: "checkmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    }
+                  }
+                  .padding(.horizontal, 10)
+                  .padding(.vertical, 6)
+                  .background(
+                    RoundedRectangle(cornerRadius: 7)
+                      .fill(isSelected ? Color.primary.opacity(0.07) : Color.clear)
+                  )
+                  .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+              }
+            }
+          }
+        }
+        .padding(.horizontal, 6)
+        .padding(.bottom, 8)
+      }
+      .frame(maxHeight: 200)
+
+      Divider()
+
+      // Graphical Effort section
+      VStack(alignment: .leading, spacing: 8) {
+        HStack {
+          Text("Effort")
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+          Text(viewModel.reasoningEffort.displayName)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(.primary)
+          Spacer()
+          Text("⌃T")
+            .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+              RoundedRectangle(cornerRadius: 5)
+                .fill(Color.primary.opacity(0.07))
+            )
+        }
+
+        ReasoningEffortSlider(
+          effort: Binding(
+            get: { viewModel.reasoningEffort },
+            set: { viewModel.setReasoningEffort($0) }
+          )
+        )
+      }
+      .padding(14)
+    }
+    .frame(width: 280)
+  }
+
+  private func supportsVisionBadge(_ model: String) -> Bool {
+    let lower = model.lowercased()
+    return lower.contains("glm-5.4") || lower.contains("flash") || lower.contains("claude") || lower.contains("gpt-4") || lower.contains("o4")
+  }
+}
+
+private struct ReasoningEffortSlider: View {
+  @Binding var effort: ReasoningEffort
+  private let levels = ReasoningEffort.allCases
+
+  var body: some View {
+    let selectedIndex = levels.firstIndex(of: effort) ?? 0
+    let maxIndex = max(1, levels.count - 1)
+    let fraction = CGFloat(selectedIndex) / CGFloat(maxIndex)
+
+    GeometryReader { geo in
+      let trackHeight: CGFloat = 24
+      let thumbDiameter: CGFloat = 20
+      let usableWidth = max(1, geo.size.width - thumbDiameter - 4)
+      let thumbX = 2 + usableWidth * fraction
+
+      ZStack(alignment: .leading) {
+        // Base capsule track
+        Capsule()
+          .fill(Color.primary.opacity(0.1))
+          .frame(height: trackHeight)
+
+        // Gradient active fill
+        Capsule()
+          .fill(
+            LinearGradient(
+              colors: effort == .off
+                ? [Color.secondary.opacity(0.35), Color.secondary.opacity(0.45)]
+                : [Color(red: 0.14, green: 0.78, blue: 0.48), Color(red: 0.08, green: 0.68, blue: 0.90), Color(red: 0.05, green: 0.52, blue: 0.96)],
+              startPoint: .leading,
+              endPoint: .trailing
+            )
+          )
+          .frame(width: max(trackHeight, thumbX + thumbDiameter + 2), height: trackHeight)
+
+        // Subtle step ticks
+        HStack(spacing: 0) {
+          ForEach(0..<levels.count, id: \.self) { idx in
+            Circle()
+              .fill(Color.white.opacity(idx <= selectedIndex ? 0.5 : 0.25))
+              .frame(width: 3.5, height: 3.5)
+            if idx < levels.count - 1 {
+              Spacer()
+            }
+          }
+        }
+        .padding(.horizontal, thumbDiameter / 2)
+
+        // White circular thumb
+        Circle()
+          .fill(Color.white)
+          .shadow(color: .black.opacity(0.25), radius: 2, x: 0, y: 1)
+          .frame(width: thumbDiameter, height: thumbDiameter)
+          .offset(x: thumbX)
+      }
+      .frame(height: trackHeight)
+      .contentShape(Rectangle())
+      .gesture(
+        DragGesture(minimumDistance: 0)
+          .onChanged { value in
+            let clamped = min(max(0, value.location.x - thumbDiameter / 2), usableWidth)
+            let ratio = clamped / usableWidth
+            let nearest = Int((ratio * CGFloat(maxIndex)).rounded())
+            let clampedIdx = min(max(0, nearest), levels.count - 1)
+            if effort != levels[clampedIdx] {
+              effort = levels[clampedIdx]
+            }
+          }
+      )
+    }
+    .frame(height: 24)
+  }
+}
+
 private struct UserPromptBubbleView: View {
   let text: String
   private let copyState = UserPromptCopyState()
@@ -998,6 +1273,7 @@ private struct UserPromptBubbleView: View {
 private struct MessageRowView: View {
   let message: ChatMessage
   let workspacePath: String
+  var speechOutput: NativeSpeechOutputService? = nil
 
   var body: some View {
     switch message.role {
@@ -1023,6 +1299,7 @@ private struct MessageRowView: View {
 
     case .assistant:
       AssistantTurnView(
+        messageID: message.id,
         segments: message.effectiveSegments,
         fallbackText: message.text,
         model: message.model,
@@ -1032,7 +1309,8 @@ private struct MessageRowView: View {
         wasInterrupted: message.wasInterrupted,
         compactedPlaceholder: message.compactedPlaceholder,
         activeTools: [],
-        workspacePath: workspacePath
+        workspacePath: workspacePath,
+        speechOutput: speechOutput
       )
     }
   }
@@ -1042,6 +1320,7 @@ private struct MessageRowView: View {
 /// top live/final elapsed time counter header, collapsible chronological trace
 /// (`Thought N seconds`, narration, grouped tool rows `Ran N commands`), and anchored final response.
 private struct AssistantTurnView: View {
+  var messageID: String = ""
   let segments: [AssistantTurnSegment]
   let fallbackText: String
   let model: String?
@@ -1052,6 +1331,7 @@ private struct AssistantTurnView: View {
   let compactedPlaceholder: Bool
   let activeTools: [StreamingToolStatus]
   let workspacePath: String
+  var speechOutput: NativeSpeechOutputService? = nil
 
   private let renderState = MessageRenderState()
 
@@ -1217,6 +1497,24 @@ private struct AssistantTurnView: View {
               .help(state.copied ? "Copied response" : "Copy response")
             }
 
+            if !copyableResponseText.isEmpty, let speechOutput, !messageID.isEmpty {
+              let isSpeaking = speechOutput.speakingMessageID == messageID
+              Button {
+                speechOutput.toggleSpeak(messageID: messageID, markdownText: copyableResponseText)
+              } label: {
+                HStack(spacing: 4) {
+                  Image(systemName: isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
+                    .font(.system(size: 10.5))
+                  Text(isSpeaking ? "Stop" : "Speak")
+                    .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(isSpeaking ? Color.accentColor : Color.secondary)
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .help(isSpeaking ? "Stop speaking response" : "Speak response aloud")
+            }
+
             if !rawSource.isEmpty {
               Button {
                 state.showRawMarkdown.toggle()
@@ -1248,6 +1546,14 @@ private struct AssistantTurnView: View {
           GeneratedFileAccess.copyText(copyableResponseText)
         } label: {
           Label("Copy Response", systemImage: "doc.on.doc")
+        }
+      }
+      if !isStreaming && !copyableResponseText.isEmpty, let speechOutput, !messageID.isEmpty {
+        let isSpeaking = speechOutput.speakingMessageID == messageID
+        Button {
+          speechOutput.toggleSpeak(messageID: messageID, markdownText: copyableResponseText)
+        } label: {
+          Label(isSpeaking ? "Stop Speaking" : "Speak Response", systemImage: isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
         }
       }
       if !isStreaming && !rawSource.isEmpty {

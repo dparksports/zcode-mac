@@ -322,3 +322,74 @@ public enum MarkdownBlockParser {
     return nil
   }
 }
+
+/// Converts Markdown assistant responses into clean spoken prose for `AVSpeechSynthesizer`,
+/// replacing fenced code blocks with a brief spoken cue and stripping formatting tokens.
+public enum SpeechTextSanitizer {
+  public static func plainTextForSpeech(from markdown: String) -> String {
+    let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    var out: [String] = []
+    var inFence = false
+
+    for line in lines {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if trimmed.hasPrefix("```") {
+        if !inFence {
+          inFence = true
+          out.append("Code block omitted.")
+        } else {
+          inFence = false
+        }
+        continue
+      }
+      if inFence { continue }
+
+      var clean = trimmed
+      if clean.isEmpty {
+        if out.last != "" { out.append("") }
+        continue
+      }
+
+      // Strip ATX headings (#, ##, ...)
+      while clean.hasPrefix("#") {
+        clean.removeFirst()
+      }
+      clean = clean.trimmingCharacters(in: .whitespaces)
+
+      // Strip blockquote prefix
+      if clean.hasPrefix("> ") {
+        clean = String(clean.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+      }
+
+      // Strip unordered list bullets
+      if clean.hasPrefix("- ") || clean.hasPrefix("* ") || clean.hasPrefix("+ ") {
+        clean = String(clean.dropFirst(2))
+      }
+
+      // Convert [label](url) -> label
+      clean = stripMarkdownLinks(clean)
+      // Strip inline formatting markers
+      clean = clean
+        .replacingOccurrences(of: "**", with: "")
+        .replacingOccurrences(of: "__", with: "")
+        .replacingOccurrences(of: "`", with: "")
+        .replacingOccurrences(of: "~~", with: "")
+
+      if !clean.isEmpty {
+        out.append(clean)
+      }
+    }
+
+    return out
+      .joined(separator: "\n")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private static func stripMarkdownLinks(_ input: String) -> String {
+    guard let regex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#) else {
+      return input
+    }
+    let nsRange = NSRange(location: 0, length: input.utf16.count)
+    return regex.stringByReplacingMatches(in: input, options: [], range: nsRange, withTemplate: "$1")
+  }
+}

@@ -109,6 +109,7 @@ public final class AppViewModel {
   public var showContextPopover = false
   public var showQuotaPopover = false
   public var showModePopover = false
+  public var showModelPopover = false
   public var showUserMenuPopover = false
   public var showSidebarSearch = false
   public var sidebarFilter = ""
@@ -183,6 +184,8 @@ public final class AppViewModel {
   // Isolated composer draft & 30 Hz active streaming buffer (zero-lag typing during streaming)
   public let composerDraft = ComposerDraftState()
   public let streamingBuffer = StreamingTurnBuffer()
+  public let voiceInput = NativeVoiceInputService()
+  public let speechOutput = NativeSpeechOutputService()
   public var queuedPrompts: [QueuedPrompt] = []
 
   // Native OAuth & Credential Import State (Zero Node)
@@ -713,6 +716,16 @@ public final class AppViewModel {
   public func setReasoningEffort(_ effort: ReasoningEffort) {
     reasoningEffort = effort
     defaults.set(effort.rawValue, forKey: "zcode.mac.reasoningEffort")
+  }
+
+  public func cycleReasoningEffort() {
+    let all = ReasoningEffort.allCases
+    guard let idx = all.firstIndex(of: reasoningEffort) else {
+      setReasoningEffort(.medium)
+      return
+    }
+    let next = all[(idx + 1) % all.count]
+    setReasoningEffort(next)
   }
 
   // MARK: - Composer File & Image Attachments
@@ -1489,6 +1502,9 @@ public final class AppViewModel {
   public func continueAfterTurnLimit(extraSteps: Int = 32) {
     turnLimitReachedTurns = nil
     loopDetectedNotice = nil
+    if voiceInput.isRecording {
+      voiceInput.stop()
+    }
     sendPrompt(
       "Continue from where you left off and finish the task.",
       maxTurnsOverride: max(extraSteps, maxAgentSteps.maxTurnsValue ?? extraSteps)
@@ -1498,6 +1514,9 @@ public final class AppViewModel {
   public func dismissTurnLimitBanner() {
     turnLimitReachedTurns = nil
     loopDetectedNotice = nil
+    if voiceInput.isRecording {
+      voiceInput.stop()
+    }
   }
 
   // MARK: - Coding Plan Quota Hover & Popover Coordination
@@ -1707,6 +1726,20 @@ public final class AppViewModel {
     )
   }
 
+  public func toggleVoiceInput() {
+    voiceInput.toggleRecording(draft: composerDraft) { [weak self] in
+      self?.speechOutput.stop()
+    }
+  }
+
+  public func stopVoiceInput() {
+    voiceInput.stop()
+  }
+
+  public func toggleSpeakMessage(id: String, text: String) {
+    speechOutput.toggleSpeak(messageID: id, markdownText: text)
+  }
+
   public func sendPrompt(
     _ prompt: String,
     attachments explicitAttachments: [PromptAttachment]? = nil,
@@ -1717,6 +1750,9 @@ public final class AppViewModel {
     statusBanner = nil
     turnLimitReachedTurns = nil
     loopDetectedNotice = nil
+    if voiceInput.isRecording {
+      voiceInput.stop()
+    }
     if appendUserMessage {
       pendingAuthPrompt = nil
     }

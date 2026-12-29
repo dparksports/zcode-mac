@@ -58,6 +58,11 @@ struct ZCodeMacApp: App {
         }
         .keyboardShortcut("e", modifiers: [.command, .shift])
 
+        Button("Cycle Reasoning Effort") {
+          viewModel.cycleReasoningEffort()
+        }
+        .keyboardShortcut("t", modifiers: .control)
+
         Button("Compact Context Now") {
           viewModel.runMicrocompactNow()
         }

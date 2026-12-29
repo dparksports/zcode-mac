@@ -33,6 +33,10 @@ let package = Package(
       dependencies: ["ZCodeCore"],
       resources: [
         .copy("Resources/PluginIcons"),
+      ],
+      linkerSettings: [
+        .linkedFramework("AVFoundation"),
+        .linkedFramework("Speech"),
       ]
     ),
     .testTarget(
