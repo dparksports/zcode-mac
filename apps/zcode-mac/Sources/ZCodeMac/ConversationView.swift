@@ -1211,6 +1211,8 @@ private struct ToolCallDisclosureCard: View {
     case "Read": return "doc.text"
     case "Glob": return "folder.badge.magnifyingglass"
     case "Grep": return "magnifyingglass"
+    case "WebSearch": return "magnifyingglass.circle"
+    case "WebFetch": return "globe"
     case "Edit": return "pencil.line"
     case "Write": return "square.and.pencil"
     case "Agent": return "cpu"

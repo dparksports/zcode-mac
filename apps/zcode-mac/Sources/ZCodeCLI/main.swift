@@ -105,6 +105,44 @@ struct ZCodeSwiftCLI {
         exit(1)
       }
 
+    case "browsers":
+      let found = InstalledBrowser.detectInstalled()
+      if found.isEmpty {
+        print("No supported macOS browsers detected.")
+      } else {
+        for browser in found {
+          let cap = browser.supportsAppleScriptRead ? "open + tab-read" : "open only"
+          print("- \(browser.displayName) (\(browser.bundleID)) [\(cap)]")
+        }
+      }
+
+    case "websearch":
+      let query = args.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !query.isEmpty else {
+        fputs("Usage: zcode-swift websearch <query>\n", stderr)
+        exit(1)
+      }
+      do {
+        let preferred = resolvedAppDefaults().string(forKey: "zcode.mac.preferredBrowser")
+        print(try await NativeWebTools.search(query: query, preferredBrowserRaw: preferred))
+      } catch {
+        fputs("Error: \(error.localizedDescription)\n", stderr)
+        exit(1)
+      }
+
+    case "webfetch":
+      guard args.count >= 2 else {
+        fputs("Usage: zcode-swift webfetch <url>\n", stderr)
+        exit(1)
+      }
+      do {
+        let preferred = resolvedAppDefaults().string(forKey: "zcode.mac.preferredBrowser")
+        print(try await NativeWebTools.fetch(urlString: args[1], preferredBrowserRaw: preferred))
+      } catch {
+        fputs("Error: \(error.localizedDescription)\n", stderr)
+        exit(1)
+      }
+
     case "ask":
       let prompt = args.dropFirst().joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
       guard !prompt.isEmpty else {
@@ -210,6 +248,9 @@ struct ZCodeSwiftCLI {
         outline <file>        Extract structural symbols and line ranges
         pdf <file> [p] [n]    Extract PDF text with automatic Vision OCR fallback (page p, max n pages)
         ocr <image-file>      Extract text from an image via on-device Apple Vision OCR
+        browsers              List installed macOS browsers supported by WebSearch/WebFetch
+        websearch <query>     Search the web natively (zero Node/Chromium)
+        webfetch <url>        Fetch a web page as compact clean text
         snapshot [dir]        Generate ≤1 KB 2-level workspace layout & scripts snapshot
         compact [--fail]      Compact stdin command output (ANSI/spinner strip + error hydration)
         benchmark [dir]       Analyze ~/.zcode/cli/rollout/model-io-*.jsonl telemetry

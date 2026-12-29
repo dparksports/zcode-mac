@@ -1872,6 +1872,33 @@ struct ZCodeCoreTests {
     #expect(vaultExec.record.compactedOutput.contains("vault"))
   }
 
+  @Test("NativeWebTools parses DuckDuckGo Lite HTML, unwraps redirects, detects challenges, and converts HTML to text")
+  func nativeWebToolsParsingAndChallengeDetection() {
+    let sampleHTML = """
+    <table>
+      <tr><td><a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs&amp;rut=123">Example &amp; Docs</a></td></tr>
+      <tr><td class="result-snippet">Fast <b>pure Swift</b> guide &mdash; zero deps.</td></tr>
+    </table>
+    """
+    let parsed = NativeWebTools.parseDuckDuckGoLiteHTML(sampleHTML, limit: 5)
+    #expect(parsed.count == 1)
+    #expect(parsed[0].title == "Example & Docs")
+    #expect(parsed[0].url == "https://example.com/docs")
+    #expect(parsed[0].snippet.contains("pure Swift"))
+
+    #expect(NativeWebTools.detectChallengePage(html: "<div class='cf-challenge-running'></div>", httpStatus: 403) != nil)
+    #expect(NativeWebTools.detectChallengePage(html: "<html>ok</html>", httpStatus: 200) == nil)
+
+    let cleaned = NativeWebTools.htmlToText("<html><script>alert(1)</script><h1>Title</h1><p>Hello &amp; world</p><li>Item 1</li></html>")
+    #expect(!cleaned.contains("alert(1)"))
+    #expect(cleaned.contains("Title"))
+    #expect(cleaned.contains("Hello & world"))
+    #expect(cleaned.contains("- Item 1"))
+
+    let installed = InstalledBrowser.detectInstalled()
+    #expect(!installed.isEmpty) // Safari is always present on macOS
+  }
+
   @Test("NativeImageOCR extracts text from PNG, supports Read tool, and transcodes TIFF to JPEG for Vision Supervisor")
   func nativeImageOCRExtractionAndVisionTranscode() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-img-ocr-\(UUID().uuidString)")

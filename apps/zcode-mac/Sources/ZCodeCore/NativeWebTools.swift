@@ -1,0 +1,539 @@
+import Foundation
+
+/// Installed macOS web browsers supported for search handoff and optional active-tab reading.
+public enum InstalledBrowser: String, CaseIterable, Identifiable, Codable, Sendable {
+  case chrome
+  case safari
+  case arc
+  case brave
+  case edge
+  case firefox
+
+  public var id: String { rawValue }
+
+  public var displayName: String {
+    switch self {
+    case .chrome: return "Google Chrome"
+    case .safari: return "Safari"
+    case .arc: return "Arc"
+    case .brave: return "Brave Browser"
+    case .edge: return "Microsoft Edge"
+    case .firefox: return "Firefox"
+    }
+  }
+
+  public var bundleID: String {
+    switch self {
+    case .chrome: return "com.google.Chrome"
+    case .safari: return "com.apple.Safari"
+    case .arc: return "company.thebrowser.Browser"
+    case .brave: return "com.brave.Browser"
+    case .edge: return "com.microsoft.edgemac"
+    case .firefox: return "org.mozilla.firefox"
+    }
+  }
+
+  public var applicationName: String {
+    switch self {
+    case .chrome: return "Google Chrome"
+    case .safari: return "Safari"
+    case .arc: return "Arc"
+    case .brave: return "Brave Browser"
+    case .edge: return "Microsoft Edge"
+    case .firefox: return "Firefox"
+    }
+  }
+
+  public var supportsAppleScriptRead: Bool {
+    self != .firefox
+  }
+
+  private var candidateAppPaths: [String] {
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    switch self {
+    case .safari:
+      return ["/System/Applications/Safari.app", "/Applications/Safari.app"]
+    case .chrome:
+      return ["/Applications/Google Chrome.app", "\(home)/Applications/Google Chrome.app"]
+    case .arc:
+      return ["/Applications/Arc.app", "\(home)/Applications/Arc.app"]
+    case .brave:
+      return ["/Applications/Brave Browser.app", "\(home)/Applications/Brave Browser.app"]
+    case .edge:
+      return ["/Applications/Microsoft Edge.app", "\(home)/Applications/Microsoft Edge.app"]
+    case .firefox:
+      return ["/Applications/Firefox.app", "\(home)/Applications/Firefox.app"]
+    }
+  }
+
+  public var isInstalled: Bool {
+    let fm = FileManager.default
+    return candidateAppPaths.contains { fm.fileExists(atPath: $0) }
+  }
+
+  public static func detectInstalled() -> [InstalledBrowser] {
+    allCases.filter(\.isInstalled)
+  }
+
+  public static func preferred(savedRawValue: String?) -> InstalledBrowser? {
+    if let savedRawValue, let browser = InstalledBrowser(rawValue: savedRawValue), browser.isInstalled {
+      return browser
+    }
+    let installed = detectInstalled()
+    return installed.first(where: \.supportsAppleScriptRead) ?? installed.first
+  }
+}
+
+public struct WebSearchResult: Sendable, Equatable {
+  public let title: String
+  public let url: String
+  public let snippet: String
+
+  public init(title: String, url: String, snippet: String) {
+    self.title = title
+    self.url = url
+    self.snippet = snippet
+  }
+}
+
+public struct BrowserTabSnapshot: Sendable, Equatable {
+  public let browser: InstalledBrowser
+  public let url: String
+  public let title: String
+  public let text: String
+
+  public init(browser: InstalledBrowser, url: String, title: String, text: String) {
+    self.browser = browser
+    self.url = url
+    self.title = title
+    self.text = text
+  }
+}
+
+public enum NativeWebError: Error, LocalizedError, Sendable {
+  case invalidURL(String)
+  case emptyQuery
+  case httpStatus(Int, String)
+  case browserNotInstalled(String)
+  case appleScriptUnsupported(InstalledBrowser)
+  case appleScriptFailed(String)
+
+  public var errorDescription: String? {
+    switch self {
+    case .invalidURL(let raw):
+      return "Invalid URL '\(raw)'. Only http:// and https:// URLs are supported."
+    case .emptyQuery:
+      return "Search query cannot be empty."
+    case .httpStatus(let code, let url):
+      return "HTTP \(code) while fetching \(url)."
+    case .browserNotInstalled(let name):
+      return "Browser '\(name)' is not installed on this Mac."
+    case .appleScriptUnsupported(let browser):
+      return "\(browser.displayName) does not support AppleScript tab reading. Choose Safari, Chrome, Arc, Brave, or Edge."
+    case .appleScriptFailed(let message):
+      return "Unable to read browser tab via AppleScript: \(message)"
+    }
+  }
+}
+
+/// Pure-Swift web search, page fetch, installed macOS browser handoff, and read-only AppleScript tab reader.
+/// Uses Apple system frameworks only (`Foundation` + `/usr/bin/open` + `/usr/bin/osascript`) — zero Node/Chromium deps.
+/// Never attempts to bypass CAPTCHAs, bot challenges, or login walls.
+public enum NativeWebTools {
+  private static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+  public static let defaultMaxFetchBytes = 16_000
+
+  public static func searchURL(for query: String) -> URL? {
+    var comps = URLComponents(string: "https://duckduckgo.com/")
+    comps?.queryItems = [URLQueryItem(name: "q", value: query)]
+    return comps?.url
+  }
+
+  public static func searchLiteURL(for query: String) -> URL? {
+    var comps = URLComponents(string: "https://lite.duckduckgo.com/lite/")
+    comps?.queryItems = [URLQueryItem(name: "q", value: query)]
+    return comps?.url
+  }
+
+  public static func search(
+    query: String,
+    limit: Int = 8,
+    openInBrowser: Bool = false,
+    preferredBrowserRaw: String? = nil
+  ) async throws -> String {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { throw NativeWebError.emptyQuery }
+
+    if openInBrowser, let webURL = searchURL(for: trimmed) {
+      let browser = InstalledBrowser.preferred(savedRawValue: preferredBrowserRaw)
+      _ = try? Self.openInBrowser(urlString: webURL.absoluteString, browser: browser)
+      return "Opened web search for \"\(trimmed)\" in \(browser?.displayName ?? "default browser"): \(webURL.absoluteString)\nYou can review the results in your browser and call WebFetch(use_browser_tab: true) to read the active page."
+    }
+
+    guard let liteURL = searchLiteURL(for: trimmed) else {
+      throw NativeWebError.invalidURL("duckduckgo")
+    }
+
+    var request = URLRequest(url: liteURL, timeoutInterval: 15)
+    request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+    request.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+    request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+
+    let (data, response) = try await URLSession.shared.data(for: request)
+    let code = (response as? HTTPURLResponse)?.statusCode ?? 200
+    let html = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+
+    if let challenge = detectChallengePage(html: html, httpStatus: code) {
+      let browser = InstalledBrowser.preferred(savedRawValue: preferredBrowserRaw)
+      let urlHint = searchURL(for: trimmed)?.absoluteString ?? liteURL.absoluteString
+      let browserHint = browser.map { "Try calling WebSearch(query: \"\(trimmed)\", open_in_browser: true) to open it directly in \($0.displayName)." }
+        ?? "Open \(urlHint) directly in your browser."
+      return "WebSearch was blocked by a bot check/challenge (\(challenge)).\n\(browserHint)"
+    }
+
+    guard (200..<300).contains(code) else {
+      throw NativeWebError.httpStatus(code, liteURL.absoluteString)
+    }
+
+    let results = parseDuckDuckGoLiteHTML(html, limit: max(1, min(15, limit)))
+    if results.isEmpty {
+      let urlHint = searchURL(for: trimmed)?.absoluteString ?? liteURL.absoluteString
+      return "No search results parsed for \"\(trimmed)\". You can open it directly in your browser: \(urlHint) (or call WebSearch with open_in_browser: true)."
+    }
+
+    var lines: [String] = ["WebSearch results for \"\(trimmed)\" (\(results.count)):"]
+    for (idx, item) in results.enumerated() {
+      lines.append("\(idx + 1). [\(item.title)](\(item.url))")
+      if !item.snippet.isEmpty {
+        lines.append("   \(item.snippet)")
+      }
+    }
+    return lines.joined(separator: "\n")
+  }
+
+  public static func fetch(
+    urlString: String,
+    maxBytes: Int = defaultMaxFetchBytes,
+    openInBrowser: Bool = false,
+    useBrowserTab: Bool = false,
+    preferredBrowserRaw: String? = nil
+  ) async throws -> String {
+    if useBrowserTab {
+      guard let browser = InstalledBrowser.preferred(savedRawValue: preferredBrowserRaw) else {
+        throw NativeWebError.browserNotInstalled("any supported browser")
+      }
+      let snap = try readActiveBrowserTab(browser: browser, maxBytes: maxBytes)
+      return "Browser Tab (\(browser.displayName))\nTitle: \(snap.title)\nURL: \(snap.url)\n\n\(snap.text)"
+    }
+
+    let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: trimmed),
+      let scheme = url.scheme?.lowercased(),
+      scheme == "http" || scheme == "https"
+    else {
+      throw NativeWebError.invalidURL(trimmed)
+    }
+
+    if openInBrowser {
+      let browser = InstalledBrowser.preferred(savedRawValue: preferredBrowserRaw)
+      _ = try Self.openInBrowser(urlString: url.absoluteString, browser: browser)
+      return "Opened \(url.absoluteString) in \(browser?.displayName ?? "default browser"). Once the page finishes loading, call WebFetch(use_browser_tab: true) to read the rendered text."
+    }
+
+    var request = URLRequest(url: url, timeoutInterval: 20)
+    request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+    request.setValue("text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+    request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+
+    let (data, response) = try await URLSession.shared.data(for: request)
+    let code = (response as? HTTPURLResponse)?.statusCode ?? 200
+    let contentType = ((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+    let raw = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+
+    if let challenge = detectChallengePage(html: raw, httpStatus: code) {
+      let browser = InstalledBrowser.preferred(savedRawValue: preferredBrowserRaw)
+      let name = browser?.displayName ?? "your browser"
+      return "WebFetch for \(url.absoluteString) hit a challenge/anti-bot gate (\(challenge)).\nCall WebFetch(url: \"\(url.absoluteString)\", open_in_browser: true) to open it in \(name), complete the check yourself, then call WebFetch(use_browser_tab: true) to read the page."
+    }
+
+    guard (200..<300).contains(code) else {
+      throw NativeWebError.httpStatus(code, url.absoluteString)
+    }
+
+    let finalURL = response.url?.absoluteString ?? url.absoluteString
+    let safeMax = max(512, min(64_000, maxBytes))
+    let body: String
+    if contentType.contains("json") || contentType.contains("text/plain") || contentType.contains("markdown") {
+      body = clipUTF8(raw.trimmingCharacters(in: .whitespacesAndNewlines), maxBytes: safeMax)
+    } else {
+      body = htmlToText(raw, maxBytes: safeMax)
+    }
+
+    return "URL: \(finalURL)\nHTTP: \(code)\n\n\(body)"
+  }
+
+  // MARK: - Installed Browser Control
+
+  @discardableResult
+  public static func openInBrowser(urlString: String, browser: InstalledBrowser?) throws -> String {
+    guard let url = URL(string: urlString),
+      let scheme = url.scheme?.lowercased(),
+      scheme == "http" || scheme == "https"
+    else {
+      throw NativeWebError.invalidURL(urlString)
+    }
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    if let browser, browser.isInstalled {
+      process.arguments = ["-b", browser.bundleID, url.absoluteString]
+    } else {
+      process.arguments = [url.absoluteString]
+    }
+    try process.run()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else {
+      throw NativeWebError.browserNotInstalled(browser?.displayName ?? "default browser")
+    }
+    return browser?.displayName ?? "default browser"
+  }
+
+  /// Reads the active tab's URL, title, and rendered text via read-only AppleScript.
+  /// Works for Safari, Google Chrome, Arc, Brave Browser, and Microsoft Edge (requires Automation permission).
+  public static func readActiveBrowserTab(
+    browser: InstalledBrowser,
+    maxBytes: Int = defaultMaxFetchBytes
+  ) throws -> BrowserTabSnapshot {
+    guard browser.isInstalled else {
+      throw NativeWebError.browserNotInstalled(browser.displayName)
+    }
+    guard browser.supportsAppleScriptRead else {
+      throw NativeWebError.appleScriptUnsupported(browser)
+    }
+
+    let script: String
+    switch browser {
+    case .safari:
+      script = """
+      tell application "Safari"
+        if (count of windows) is 0 then error "No Safari window open"
+        set t to current tab of front window
+        set u to URL of t
+        set ttl to name of t
+        set txt to do JavaScript "document.body ? document.body.innerText : ''" in t
+        return u & linefeed & ttl & linefeed & "---ZCODE-TAB-SEP---" & linefeed & txt
+      end tell
+      """
+    case .arc:
+      script = """
+      tell application "Arc"
+        if (count of windows) is 0 then error "No Arc window open"
+        set t to active tab of front window
+        set u to URL of t
+        set ttl to title of t
+        set txt to execute t javascript "document.body ? document.body.innerText : ''"
+        return u & linefeed & ttl & linefeed & "---ZCODE-TAB-SEP---" & linefeed & txt
+      end tell
+      """
+    case .chrome, .brave, .edge:
+      script = """
+      tell application "\(browser.applicationName)"
+        if (count of windows) is 0 then error "No \(browser.displayName) window open"
+        set t to active tab of front window
+        set u to URL of t
+        set ttl to title of t
+        set txt to execute t javascript "document.body ? document.body.innerText : ''"
+        return u & linefeed & ttl & linefeed & "---ZCODE-TAB-SEP---" & linefeed & txt
+      end tell
+      """
+    case .firefox:
+      throw NativeWebError.appleScriptUnsupported(browser)
+    }
+
+    let process = Process()
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    process.arguments = ["-e", script]
+    process.standardOutput = outPipe
+    process.standardError = errPipe
+    try process.run()
+    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+
+    guard process.terminationStatus == 0 else {
+      let errText = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      throw NativeWebError.appleScriptFailed(errText.isEmpty ? "exit \(process.terminationStatus)" : errText)
+    }
+
+    let combined = String(data: outData, encoding: .utf8) ?? ""
+    let marker = "\n---ZCODE-TAB-SEP---\n"
+    let parts = combined.components(separatedBy: marker)
+    let headerLines = (parts.first ?? "").split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
+    let url = headerLines.first.map(String.init) ?? ""
+    let title = headerLines.count > 1 ? String(headerLines[1]) : ""
+    let rawBody = parts.count > 1 ? parts[1] : ""
+    let body = clipUTF8(rawBody.trimmingCharacters(in: .whitespacesAndNewlines), maxBytes: max(512, maxBytes))
+    return BrowserTabSnapshot(browser: browser, url: url, title: title, text: body)
+  }
+
+  // MARK: - Pure HTML Parsing & Challenge Detection (Testable)
+
+  public static func parseDuckDuckGoLiteHTML(_ html: String, limit: Int = 8) -> [WebSearchResult] {
+    var links: [(title: String, url: String)] = []
+    var snippets: [String] = []
+
+    if let linkRegex = try? NSRegularExpression(
+      pattern: #"<a[^>]*class=["'][^"']*result-link[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)</a>"#,
+      options: [.caseInsensitive]
+    ) {
+      let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+      for match in linkRegex.matches(in: html, options: [], range: nsRange) {
+        guard match.numberOfRanges >= 3,
+          let hrefRange = Range(match.range(at: 1), in: html),
+          let textRange = Range(match.range(at: 2), in: html)
+        else { continue }
+        let rawHref = decodeHTMLEntities(String(html[hrefRange]))
+        let resolvedURL = unwrapDuckDuckGoRedirect(rawHref)
+        let title = stripTags(String(html[textRange])).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, resolvedURL.hasPrefix("http") else { continue }
+        links.append((title: title, url: resolvedURL))
+      }
+    }
+
+    if let snipRegex = try? NSRegularExpression(
+      pattern: #"<td[^>]*class=["'][^"']*result-snippet[^"']*["'][^>]*>([\s\S]*?)</td>"#,
+      options: [.caseInsensitive]
+    ) {
+      let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+      for match in snipRegex.matches(in: html, options: [], range: nsRange) {
+        guard match.numberOfRanges >= 2,
+          let snipRange = Range(match.range(at: 1), in: html)
+        else { continue }
+        let snippet = stripTags(String(html[snipRange]))
+          .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        snippets.append(snippet)
+      }
+    }
+
+    var results: [WebSearchResult] = []
+    for (idx, link) in links.prefix(limit).enumerated() {
+      let snip = idx < snippets.count ? snippets[idx] : ""
+      results.append(WebSearchResult(title: link.title, url: link.url, snippet: snip))
+    }
+    return results
+  }
+
+  public static func unwrapDuckDuckGoRedirect(_ href: String) -> String {
+    let normalized = href.hasPrefix("//") ? "https:\(href)" : href
+    guard let url = URL(string: normalized),
+      let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+      let target = comps.queryItems?.first(where: { $0.name == "uddg" })?.value,
+      target.hasPrefix("http")
+    else {
+      return normalized
+    }
+    return target
+  }
+
+  public static func detectChallengePage(html: String, httpStatus: Int) -> String? {
+    let lower = html.lowercased()
+    if httpStatus == 403 || httpStatus == 429 || httpStatus == 503 {
+      if lower.contains("captcha") || lower.contains("cloudflare") || lower.contains("turnstile") || lower.contains("challenge") {
+        return "HTTP \(httpStatus) anti-bot challenge"
+      }
+      if httpStatus == 429 {
+        return "HTTP 429 rate limit"
+      }
+    }
+    if lower.contains("anomaly-modal") || lower.contains("cf-challenge-running") || lower.contains("recaptcha") || lower.contains("hcaptcha") {
+      return "CAPTCHA / verification gate"
+    }
+    return nil
+  }
+
+  public static func htmlToText(_ html: String, maxBytes: Int = defaultMaxFetchBytes) -> String {
+    var cleaned = html
+    let dropPatterns = [
+      #"<!--[\s\S]*?-->"#,
+      #"<script\b[\s\S]*?</script>"#,
+      #"<style\b[\s\S]*?</style>"#,
+      #"<noscript\b[\s\S]*?</noscript>"#,
+      #"<svg\b[\s\S]*?</svg>"#,
+    ]
+    for pattern in dropPatterns {
+      cleaned = cleaned.replacingOccurrences(of: pattern, with: " ", options: [.regularExpression, .caseInsensitive])
+    }
+
+    let breakPatterns: [(String, String)] = [
+      (#"</(p|div|li|tr|h[1-6]|section|article|header|footer|br)\s*>"#, "\n"),
+      (#"<br\s*/?>"#, "\n"),
+      (#"<li\b[^>]*>"#, "\n- "),
+      (#"<h[1-6]\b[^>]*>"#, "\n## "),
+    ]
+    for (pattern, replacement) in breakPatterns {
+      cleaned = cleaned.replacingOccurrences(of: pattern, with: replacement, options: [.regularExpression, .caseInsensitive])
+    }
+
+    cleaned = stripTags(cleaned)
+    let lines = cleaned
+      .replacingOccurrences(of: "\r\n", with: "\n")
+      .split(separator: "\n", omittingEmptySubsequences: false)
+      .map { $0.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces) }
+
+    var compacted: [String] = []
+    var blankRun = 0
+    for line in lines {
+      if line.isEmpty {
+        blankRun += 1
+        if blankRun <= 1 && !compacted.isEmpty { compacted.append("") }
+      } else {
+        blankRun = 0
+        compacted.append(line)
+      }
+    }
+    while compacted.last == "" { compacted.removeLast() }
+    let text = compacted.joined(separator: "\n")
+    return clipUTF8(text, maxBytes: maxBytes)
+  }
+
+  public static func stripTags(_ input: String) -> String {
+    let withoutTags = input.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+    return decodeHTMLEntities(withoutTags)
+  }
+
+  public static func decodeHTMLEntities(_ input: String) -> String {
+    var s = input
+    let entities: [(String, String)] = [
+      ("&amp;", "&"),
+      ("&lt;", "<"),
+      ("&gt;", ">"),
+      ("&quot;", "\""),
+      ("&#39;", "'"),
+      ("&#x27;", "'"),
+      ("&apos;", "'"),
+      ("&nbsp;", " "),
+      ("&mdash;", "—"),
+      ("&ndash;", "–"),
+      ("&hellip;", "…"),
+    ]
+    for (entity, replacement) in entities {
+      s = s.replacingOccurrences(of: entity, with: replacement)
+    }
+    return s
+  }
+
+  private static func clipUTF8(_ text: String, maxBytes: Int) -> String {
+    guard text.utf8.count > maxBytes else { return text }
+    var total = 0
+    var endIndex = text.startIndex
+    for idx in text.indices {
+      let charBytes = String(text[idx]).utf8.count
+      if total + charBytes > maxBytes { break }
+      total += charBytes
+      endIndex = text.index(after: idx)
+    }
+    return String(text[..<endIndex]) + "\n… (truncated)"
+  }
+}

@@ -684,7 +684,7 @@ public enum ToolSummaryCategory: String, Codable, Hashable, Sendable {
   public static func category(forToolName name: String) -> ToolSummaryCategory {
     switch name {
     case "Bash": return .run
-    case "Read", "Outline", "Glob", "Grep": return .explore
+    case "Read", "Outline", "Glob", "Grep", "WebSearch", "WebFetch": return .explore
     case "Edit", "Write": return .change
     case "Agent": return .subagent
     default: return .other

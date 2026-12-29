@@ -134,6 +134,8 @@ public final class AppViewModel {
   public var maxAgentSteps: AgentStepLimit = .steps64
   /// Per-session toggle: forces strictly on-device PDF/Vision OCR with zero image bytes sent to cloud.
   public var localExtractionOnly: Bool = false
+  public var preferredBrowser: InstalledBrowser?
+  public var installedBrowsers: [InstalledBrowser] = []
   private let attachmentCache = AttachmentExtractionCache()
   public var pendingToolApproval: ToolApprovalRequest?
   public var turnLimitReachedTurns: Int?
@@ -271,6 +273,8 @@ public final class AppViewModel {
     } else {
       self.maxAgentSteps = .steps64
     }
+    self.installedBrowsers = InstalledBrowser.detectInstalled()
+    self.preferredBrowser = InstalledBrowser.preferred(savedRawValue: defaults.string(forKey: "zcode.mac.preferredBrowser"))
     self.appTheme = defaults.string(forKey: "zcode.mac.appTheme")
       .flatMap(AppThemePreference.init(rawValue:)) ?? .system
     if defaults.object(forKey: "zcode.mac.interfaceZoom") != nil,
@@ -1443,6 +1447,11 @@ public final class AppViewModel {
 
   public func toggleLocalExtractionOnly() {
     localExtractionOnly.toggle()
+  }
+
+  public func setPreferredBrowser(_ browser: InstalledBrowser) {
+    preferredBrowser = browser
+    defaults.set(browser.rawValue, forKey: "zcode.mac.preferredBrowser")
   }
 
   /// One-click resume when a turn reaches its configured step limit.
