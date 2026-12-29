@@ -2,11 +2,19 @@ import AppKit
 import SwiftUI
 import ZCodeCore
 
+@MainActor
+@Observable
+private final class MarkdownLinkPreviewState {
+  var previewTarget: FilePreviewTarget?
+}
+
 struct MarkdownContentView: View {
   let text: String
   let workspacePath: String
+  private let previewState = MarkdownLinkPreviewState()
 
   var body: some View {
+    @Bindable var linkState = previewState
     let blocks = MarkdownBlockCache.shared.parseCached(text)
     VStack(alignment: .leading, spacing: 10) {
       ForEach(blocks) { block in
@@ -14,6 +22,28 @@ struct MarkdownContentView: View {
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+    .environment(\.openURL, OpenURLAction { url in
+      guard url.isFileURL else {
+        return .systemAction
+      }
+      let targetURL = url.standardizedFileURL
+      if GeneratedFileAccess.isProtectedVault(targetURL, workspacePath: workspacePath) {
+        return .handled
+      }
+      if GeneratedFileAccess.isTextPreviewable(targetURL) {
+        linkState.previewTarget = FilePreviewTarget(url: targetURL, workspacePath: workspacePath)
+      } else {
+        GeneratedFileAccess.openInDefaultApp(targetURL)
+      }
+      return .handled
+    })
+    .sheet(item: $linkState.previewTarget) { target in
+      FilePreviewSheet(
+        fileURL: target.url,
+        workspacePath: target.workspacePath,
+        onDismiss: { linkState.previewTarget = nil }
+      )
+    }
   }
 
   @ViewBuilder

@@ -1,0 +1,633 @@
+import AppKit
+import Foundation
+import SwiftUI
+import ZCodeCore
+
+enum GeneratedFileAccess {
+  private static let textExtensions: Set<String> = [
+    "md", "markdown", "txt", "json", "yaml", "yml", "toml",
+    "swift", "ts", "tsx", "js", "jsx", "mjs", "cjs",
+    "py", "sh", "zsh", "css", "html", "htm", "xml",
+    "csv", "log", "sql", "rs", "go", "c", "cpp", "h", "hpp",
+  ]
+
+  private static let browserExtensions: Set<String> = [
+    "html", "htm", "svg", "md", "markdown", "pdf", "txt",
+  ]
+
+  private static let markdownExtensions: Set<String> = ["md", "markdown"]
+
+  static func resolveURL(rawPath: String, workspacePath: String) -> URL? {
+    let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed != "(unknown path)" else { return nil }
+
+    let expanded = (trimmed as NSString).expandingTildeInPath
+    if expanded.hasPrefix("/") {
+      return URL(fileURLWithPath: expanded).standardizedFileURL
+    }
+    guard !workspacePath.isEmpty else { return nil }
+    return URL(fileURLWithPath: workspacePath)
+      .appendingPathComponent(expanded)
+      .standardizedFileURL
+  }
+
+  static func isProtectedVault(_ url: URL, workspacePath: String) -> Bool {
+    NativeWorkspaceTools.isProtectedVaultPath(url.path, workspacePath: workspacePath)
+  }
+
+  static func isExternal(_ url: URL, workspacePath: String) -> Bool {
+    guard !workspacePath.isEmpty else { return true }
+    let root = URL(fileURLWithPath: workspacePath).standardizedFileURL.path
+    let normalizedRoot = root.hasSuffix("/") ? root : root + "/"
+    return url.path != root && !url.path.hasPrefix(normalizedRoot)
+  }
+
+  static func isMarkdown(_ url: URL) -> Bool {
+    markdownExtensions.contains(url.pathExtension.lowercased())
+  }
+
+  static func isTextPreviewable(_ url: URL) -> Bool {
+    textExtensions.contains(url.pathExtension.lowercased())
+  }
+
+  static func prefersBrowserOption(_ url: URL) -> Bool {
+    browserExtensions.contains(url.pathExtension.lowercased())
+  }
+
+  static func revealInFinder(_ url: URL) {
+    NSWorkspace.shared.activateFileViewerSelecting([url])
+  }
+
+  static func openInDefaultApp(_ url: URL) {
+    NSWorkspace.shared.open(url)
+  }
+
+  static func openInBrowser(_ url: URL) {
+    guard let probe = URL(string: "https://example.com"),
+      let browserURL = NSWorkspace.shared.urlForApplication(toOpen: probe)
+    else {
+      openInDefaultApp(url)
+      return
+    }
+    NSWorkspace.shared.open(
+      [url],
+      withApplicationAt: browserURL,
+      configuration: NSWorkspace.OpenConfiguration()
+    )
+  }
+
+  static func copyText(_ text: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+  }
+
+  static func copyPath(_ url: URL) {
+    copyText(url.path)
+  }
+
+  static func fileSizeBytes(_ url: URL) -> Int? {
+    let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+    return (attrs?[.size] as? NSNumber)?.intValue
+  }
+
+  static func loadPreviewText(_ url: URL, maxBytes: Int = 1_048_576) -> (text: String, wasTruncated: Bool)? {
+    guard let data = FileManager.default.contents(atPath: url.path) else { return nil }
+    let wasTruncated = data.count > maxBytes
+    let slice = wasTruncated ? data.prefix(maxBytes) : data
+    guard let str = String(data: slice, encoding: .utf8) ?? String(data: slice, encoding: .isoLatin1) else {
+      return nil
+    }
+    return (str, wasTruncated)
+  }
+
+  static func extractDeliverables(from tools: [ToolCallRecord], workspacePath: String) -> [GeneratedDeliverable] {
+    var byPath: [String: GeneratedDeliverable] = [:]
+    var order: [String] = []
+
+    for tool in tools {
+      guard tool.toolName == "Write" || tool.toolName == "Edit",
+        (tool.exitCode ?? 0) == 0,
+        let url = resolveURL(rawPath: tool.summary, workspacePath: workspacePath),
+        !isProtectedVault(url, workspacePath: workspacePath)
+      else { continue }
+
+      let key = url.path
+      let isCreated = tool.toolName == "Write"
+      let isDoc = isMarkdown(url) || ["html", "htm", "pdf", "svg", "txt"].contains(url.pathExtension.lowercased())
+
+      if var existing = byPath[key] {
+        existing.wasCreated = existing.wasCreated || isCreated
+        byPath[key] = existing
+      } else {
+        order.append(key)
+        byPath[key] = GeneratedDeliverable(
+          url: url,
+          wasCreated: isCreated,
+          isDocument: isDoc,
+          isExternal: isExternal(url, workspacePath: workspacePath)
+        )
+      }
+    }
+
+    let items = order.compactMap { byPath[$0] }
+    // Mirror v4.2.0 `primary` ordering: newly created documents first, then created files, then edited files.
+    return items.sorted { lhs, rhs in
+      if lhs.priorityScore != rhs.priorityScore {
+        return lhs.priorityScore > rhs.priorityScore
+      }
+      return false
+    }
+  }
+
+  static func symbolName(for url: URL) -> String {
+    switch url.pathExtension.lowercased() {
+    case "md", "markdown": return "doc.richtext"
+    case "html", "htm", "svg": return "globe"
+    case "pdf": return "doc.text.fill"
+    case "png", "jpg", "jpeg", "gif", "webp", "heic": return "photo"
+    default: return "doc.text"
+    }
+  }
+}
+
+struct GeneratedDeliverable: Identifiable, Hashable {
+  var id: String { url.path }
+  let url: URL
+  var wasCreated: Bool
+  let isDocument: Bool
+  let isExternal: Bool
+
+  var priorityScore: Int {
+    if wasCreated && isDocument { return 3 }
+    if wasCreated { return 2 }
+    if isDocument { return 1 }
+    return 0
+  }
+}
+
+@MainActor
+@Observable
+private final class GeneratedFilesChipStripState {
+  var previewTarget: FilePreviewTarget?
+  var showAll = false
+}
+
+/// Per-turn deliverable chip strip rendered directly beneath the assistant's final answer,
+/// combining v4.2.0's surface-level `primary`/capped-8 chip discoverability with native macOS actions.
+struct GeneratedFilesChipStrip: View {
+  let deliverables: [GeneratedDeliverable]
+  let workspacePath: String
+  private let state = GeneratedFilesChipStripState()
+  private let maxVisible = 8
+
+  var body: some View {
+    @Bindable var strip = state
+    let visible = strip.showAll ? deliverables : Array(deliverables.prefix(maxVisible))
+    let hiddenCount = max(0, deliverables.count - visible.count)
+
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        Image(systemName: "doc.on.doc")
+          .font(.system(size: 10.5, weight: .semibold))
+          .foregroundStyle(.secondary)
+        Text(deliverables.count == 1 ? "File" : "Files (\(deliverables.count))")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(.secondary)
+      }
+
+      ScrollView(.horizontal, showsIndicators: false) {
+        HStack(spacing: 6) {
+          ForEach(visible) { item in
+            let exists = FileManager.default.fileExists(atPath: item.url.path)
+            Button {
+              guard exists else { return }
+              if GeneratedFileAccess.isTextPreviewable(item.url) {
+                strip.previewTarget = FilePreviewTarget(url: item.url, workspacePath: workspacePath)
+              } else {
+                GeneratedFileAccess.openInDefaultApp(item.url)
+              }
+            } label: {
+              HStack(spacing: 5) {
+                Image(systemName: GeneratedFileAccess.symbolName(for: item.url))
+                  .font(.system(size: 11))
+                  .foregroundStyle(exists ? Color.accentColor : Color.secondary)
+                Text(item.url.lastPathComponent)
+                  .font(.system(size: 11.5, weight: .medium))
+                  .foregroundStyle(exists ? Color.primary : Color.secondary)
+                  .lineLimit(1)
+                if item.isExternal && exists {
+                  Text("External")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                } else if !exists {
+                  Text("Missing")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.tertiary)
+                }
+              }
+              .padding(.horizontal, 9)
+              .padding(.vertical, 5)
+              .background(
+                Capsule()
+                  .fill(Color.primary.opacity(0.045))
+                  .overlay(
+                    Capsule()
+                      .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.75)
+                  )
+              )
+            }
+            .buttonStyle(.plain)
+            .help(exists ? "\(item.url.path)\nClick to preview, right-click for more options." : "File was moved or deleted: \(item.url.path)")
+            .contextMenu {
+              if exists {
+                if GeneratedFileAccess.isTextPreviewable(item.url) {
+                  Button {
+                    strip.previewTarget = FilePreviewTarget(url: item.url, workspacePath: workspacePath)
+                  } label: {
+                    Label("Preview in ZCode Native", systemImage: "eye")
+                  }
+                }
+                Button {
+                  GeneratedFileAccess.revealInFinder(item.url)
+                } label: {
+                  Label("Show in Finder", systemImage: "folder")
+                }
+                Button {
+                  GeneratedFileAccess.openInDefaultApp(item.url)
+                } label: {
+                  Label("Open in Default App", systemImage: "arrow.up.forward.app")
+                }
+                if GeneratedFileAccess.prefersBrowserOption(item.url) {
+                  Button {
+                    GeneratedFileAccess.openInBrowser(item.url)
+                  } label: {
+                    Label("Open in Browser", systemImage: "safari")
+                  }
+                }
+                Divider()
+              }
+              Button {
+                GeneratedFileAccess.copyPath(item.url)
+              } label: {
+                Label("Copy Path", systemImage: "doc.on.doc")
+              }
+            }
+          }
+
+          if hiddenCount > 0 {
+            Button("+\(hiddenCount) more") {
+              strip.showAll = true
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(Color.primary.opacity(0.04)))
+          }
+        }
+      }
+    }
+    .padding(.top, 6)
+    .sheet(item: $strip.previewTarget) { target in
+      FilePreviewSheet(
+        fileURL: target.url,
+        workspacePath: target.workspacePath,
+        onDismiss: { strip.previewTarget = nil }
+      )
+    }
+  }
+}
+
+struct FilePreviewTarget: Identifiable, Hashable {
+  let id: String
+  let url: URL
+  let workspacePath: String
+
+  init(url: URL, workspacePath: String) {
+    self.id = url.standardizedFileURL.path
+    self.url = url.standardizedFileURL
+    self.workspacePath = workspacePath
+  }
+}
+
+@MainActor
+@Observable
+private final class FileActionMenuState {
+  var previewTarget: FilePreviewTarget?
+  var copied = false
+}
+
+struct FileActionMenu: View {
+  let fileURL: URL
+  let workspacePath: String
+  private let state = FileActionMenuState()
+
+  private var isBlocked: Bool {
+    GeneratedFileAccess.isProtectedVault(fileURL, workspacePath: workspacePath)
+  }
+
+  private var exists: Bool {
+    !isBlocked && FileManager.default.fileExists(atPath: fileURL.path)
+  }
+
+  private var isExternal: Bool {
+    GeneratedFileAccess.isExternal(fileURL, workspacePath: workspacePath)
+  }
+
+  var body: some View {
+    @Bindable var menu = state
+    HStack(spacing: 4) {
+      if isExternal && exists {
+        Text("External")
+          .font(.system(size: 10, weight: .medium))
+          .foregroundStyle(.secondary)
+          .padding(.horizontal, 5)
+          .padding(.vertical, 1)
+          .background(Capsule().fill(Color.primary.opacity(0.07)))
+      }
+
+      if isBlocked {
+        Image(systemName: "lock.fill")
+          .font(.system(size: 10.5))
+          .foregroundStyle(.secondary)
+          .help("Access to ZCode Native encrypted vault files is blocked.")
+      } else if !exists {
+        Text("Missing")
+          .font(.system(size: 10))
+          .foregroundStyle(.tertiary)
+          .help("File was moved or deleted: \(fileURL.path)")
+      } else {
+        if GeneratedFileAccess.isTextPreviewable(fileURL) {
+          Button("Preview") {
+            menu.previewTarget = FilePreviewTarget(url: fileURL, workspacePath: workspacePath)
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
+          .help("Preview \(fileURL.lastPathComponent) inside ZCode Native.")
+        } else {
+          Button("Open") {
+            GeneratedFileAccess.openInDefaultApp(fileURL)
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
+          .help("Open \(fileURL.lastPathComponent) in its default app.")
+        }
+
+        Menu {
+          if GeneratedFileAccess.isTextPreviewable(fileURL) {
+            Button {
+              menu.previewTarget = FilePreviewTarget(url: fileURL, workspacePath: workspacePath)
+            } label: {
+              Label("Preview in ZCode Native", systemImage: "eye")
+            }
+          }
+          Button {
+            GeneratedFileAccess.revealInFinder(fileURL)
+          } label: {
+            Label("Show in Finder", systemImage: "folder")
+          }
+          Button {
+            GeneratedFileAccess.openInDefaultApp(fileURL)
+          } label: {
+            Label("Open in Default App", systemImage: "arrow.up.forward.app")
+          }
+          if GeneratedFileAccess.prefersBrowserOption(fileURL) {
+            Button {
+              GeneratedFileAccess.openInBrowser(fileURL)
+            } label: {
+              Label("Open in Browser", systemImage: "safari")
+            }
+          }
+          Divider()
+          Button {
+            GeneratedFileAccess.copyPath(fileURL)
+            menu.copied = true
+            Task {
+              try? await Task.sleep(for: .seconds(1.2))
+              menu.copied = false
+            }
+          } label: {
+            Label(menu.copied ? "Copied Path" : "Copy Path", systemImage: menu.copied ? "checkmark" : "doc.on.doc")
+          }
+        } label: {
+          Image(systemName: "ellipsis.circle")
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("More actions for \(fileURL.lastPathComponent)")
+      }
+    }
+    .sheet(item: $menu.previewTarget) { target in
+      FilePreviewSheet(
+        fileURL: target.url,
+        workspacePath: target.workspacePath,
+        onDismiss: { menu.previewTarget = nil }
+      )
+    }
+  }
+}
+
+@MainActor
+@Observable
+private final class FilePreviewSheetState {
+  var showRaw = false
+  var copied = false
+}
+
+struct FilePreviewSheet: View {
+  let fileURL: URL
+  let workspacePath: String
+  let onDismiss: () -> Void
+
+  private let state = FilePreviewSheetState()
+
+  private var isBlocked: Bool {
+    GeneratedFileAccess.isProtectedVault(fileURL, workspacePath: workspacePath)
+  }
+
+  private var isMarkdown: Bool {
+    GeneratedFileAccess.isMarkdown(fileURL)
+  }
+
+  private var isExternal: Bool {
+    GeneratedFileAccess.isExternal(fileURL, workspacePath: workspacePath)
+  }
+
+  var body: some View {
+    @Bindable var sheet = state
+    VStack(spacing: 0) {
+      HStack(spacing: 10) {
+        Image(systemName: isMarkdown ? "doc.richtext" : "doc.text")
+          .font(.system(size: 15))
+          .foregroundStyle(Color.accentColor)
+
+        VStack(alignment: .leading, spacing: 1) {
+          HStack(spacing: 6) {
+            Text(fileURL.lastPathComponent)
+              .font(.system(size: 13.5, weight: .semibold))
+              .lineLimit(1)
+            if isExternal {
+              Text("External")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+            }
+          }
+          Text(fileURL.path)
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+
+        Spacer()
+
+        if isMarkdown && !isBlocked {
+          Picker("View", selection: $sheet.showRaw) {
+            Text("Rendered").tag(false)
+            Text("Raw").tag(true)
+          }
+          .pickerStyle(.segmented)
+          .labelsHidden()
+          .frame(width: 140)
+        }
+
+        if !isBlocked && FileManager.default.fileExists(atPath: fileURL.path) {
+          Button {
+            GeneratedFileAccess.revealInFinder(fileURL)
+          } label: {
+            Label("Finder", systemImage: "folder")
+          }
+          .controlSize(.small)
+          .help("Show in Finder")
+
+          Button {
+            GeneratedFileAccess.openInDefaultApp(fileURL)
+          } label: {
+            Label("Open", systemImage: "arrow.up.forward.app")
+          }
+          .controlSize(.small)
+          .help("Open in Default App")
+
+          if GeneratedFileAccess.prefersBrowserOption(fileURL) {
+            Button {
+              GeneratedFileAccess.openInBrowser(fileURL)
+            } label: {
+              Label("Browser", systemImage: "safari")
+            }
+            .controlSize(.small)
+            .help("Open in Browser")
+          }
+
+          Button {
+            GeneratedFileAccess.copyPath(fileURL)
+            sheet.copied = true
+            Task {
+              try? await Task.sleep(for: .seconds(1.2))
+              sheet.copied = false
+            }
+          } label: {
+            Image(systemName: sheet.copied ? "checkmark" : "doc.on.doc")
+          }
+          .controlSize(.small)
+          .help("Copy File Path")
+        }
+
+        Button("Done") {
+          onDismiss()
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+        .keyboardShortcut(.cancelAction)
+      }
+      .padding(.horizontal, 16)
+      .padding(.vertical, 12)
+
+      Divider()
+
+      contentBody
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .frame(minWidth: 640, idealWidth: 780, minHeight: 440, idealHeight: 580)
+  }
+
+  @ViewBuilder
+  private var contentBody: some View {
+    if isBlocked {
+      VStack(spacing: 8) {
+        Image(systemName: "lock.fill")
+          .font(.system(size: 28))
+          .foregroundStyle(.secondary)
+        Text("Access to ZCode Native encrypted vault files is blocked.")
+          .font(.system(size: 13))
+          .foregroundStyle(.secondary)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else if !FileManager.default.fileExists(atPath: fileURL.path) {
+      VStack(spacing: 8) {
+        Image(systemName: "doc.questionmark")
+          .font(.system(size: 28))
+          .foregroundStyle(.secondary)
+        Text("This file was moved or deleted.")
+          .font(.system(size: 13))
+          .foregroundStyle(.secondary)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else if let loaded = GeneratedFileAccess.loadPreviewText(fileURL) {
+      VStack(spacing: 0) {
+        if loaded.wasTruncated {
+          HStack(spacing: 6) {
+            Image(systemName: "info.circle")
+            Text("Preview truncated to the first 1 MB. Use Open to view the full file.")
+          }
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.horizontal, 16)
+          .padding(.vertical, 6)
+          .background(Color.orange.opacity(0.08))
+        }
+        ScrollView {
+          if isMarkdown && !state.showRaw {
+            MarkdownContentView(
+              text: loaded.text,
+              workspacePath: fileURL.deletingLastPathComponent().path
+            )
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          } else {
+            Text(loaded.text)
+              .font(.system(size: 12, design: .monospaced))
+              .textSelection(.enabled)
+              .padding(16)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+      }
+    } else {
+      VStack(spacing: 10) {
+        Image(systemName: "doc")
+          .font(.system(size: 28))
+          .foregroundStyle(.secondary)
+        Text("Binary or unsupported file format for inline preview.")
+          .font(.system(size: 13))
+          .foregroundStyle(.secondary)
+        Button("Open in Default App") {
+          GeneratedFileAccess.openInDefaultApp(fileURL)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+  }
+}

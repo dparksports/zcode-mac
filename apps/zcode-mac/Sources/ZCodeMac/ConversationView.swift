@@ -13,6 +13,8 @@ struct ConversationView: View {
         Divider()
         SubagentRunsPanel(
           runs: viewModel.subagentRuns,
+          onStop: { viewModel.stopSubagent($0) },
+          onStopAll: { viewModel.stopAllSubagents() },
           onResume: { viewModel.resumeSubagent($0) }
         )
       }
@@ -918,6 +920,69 @@ private struct ComposerBarView: View {
 private final class MessageRenderState {
   var showRawMarkdown = false
   var isWorkTraceExpanded = true
+  var copied = false
+}
+
+@MainActor
+@Observable
+private final class UserPromptCopyState {
+  var isHovered = false
+  var copied = false
+}
+
+private struct UserPromptBubbleView: View {
+  let text: String
+  private let copyState = UserPromptCopyState()
+
+  var body: some View {
+    HStack(alignment: .center, spacing: 6) {
+      Spacer(minLength: 72)
+
+      if copyState.isHovered || copyState.copied {
+        Button {
+          GeneratedFileAccess.copyText(text)
+          copyState.copied = true
+          Task {
+            try? await Task.sleep(for: .seconds(1.2))
+            copyState.copied = false
+          }
+        } label: {
+          Image(systemName: copyState.copied ? "checkmark" : "doc.on.doc")
+            .font(.system(size: 11))
+            .foregroundStyle(copyState.copied ? Color.green : Color.secondary)
+            .padding(5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(copyState.copied ? "Copied prompt" : "Copy prompt")
+        .transition(.opacity)
+      }
+
+      Text(text)
+        .font(.system(size: 13.5))
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+          RoundedRectangle(cornerRadius: 14)
+            .fill(Color.primary.opacity(0.08))
+        )
+        .contextMenu {
+          Button {
+            GeneratedFileAccess.copyText(text)
+          } label: {
+            Label("Copy Prompt", systemImage: "doc.on.doc")
+          }
+        }
+    }
+    .padding(.top, 6)
+    .onHover { hovering in
+      withAnimation(.easeInOut(duration: 0.12)) {
+        copyState.isHovered = hovering
+      }
+    }
+  }
 }
 
 private struct MessageRowView: View {
@@ -927,20 +992,7 @@ private struct MessageRowView: View {
   var body: some View {
     switch message.role {
     case .user:
-      HStack {
-        Spacer(minLength: 72)
-        Text(message.text)
-          .font(.system(size: 13.5))
-          .textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
-          .padding(.horizontal, 14)
-          .padding(.vertical, 10)
-          .background(
-            RoundedRectangle(cornerRadius: 14)
-              .fill(Color.primary.opacity(0.08))
-          )
-      }
-      .padding(.top, 6)
+      UserPromptBubbleView(text: message.text)
 
     case .system:
       HStack(spacing: 8) {
@@ -999,6 +1051,10 @@ private struct AssistantTurnView: View {
     let hasTrace = !split.trace.isEmpty || !activeTools.isEmpty
     let showHeader = isStreaming || hasTrace || completedDurationMs != nil || wasInterrupted
     let rawSource = fallbackText.isEmpty ? (split.finalText ?? "") : fallbackText
+    let copyableResponseText: String = {
+      if let final = split.finalText, !final.isEmpty { return final }
+      return fallbackText
+    }()
 
     VStack(alignment: .leading, spacing: 12) {
       if showHeader {
@@ -1042,6 +1098,23 @@ private struct AssistantTurnView: View {
                 .foregroundStyle(.tertiary)
             }
 
+            if !isStreaming && !copyableResponseText.isEmpty {
+              Button {
+                GeneratedFileAccess.copyText(copyableResponseText)
+                state.copied = true
+                Task {
+                  try? await Task.sleep(for: .seconds(1.2))
+                  state.copied = false
+                }
+              } label: {
+                Image(systemName: state.copied ? "checkmark" : "doc.on.doc")
+                  .font(.system(size: 11))
+                  .foregroundStyle(state.copied ? Color.green : Color.secondary)
+              }
+              .buttonStyle(.plain)
+              .help(state.copied ? "Copied response" : "Copy response")
+            }
+
             if !isStreaming && !rawSource.isEmpty {
               Button {
                 state.showRawMarkdown.toggle()
@@ -1083,7 +1156,7 @@ private struct AssistantTurnView: View {
               }
 
             case .toolGroup(_, let category, let tools):
-              ToolSummaryGroupRow(category: category, tools: tools)
+              ToolSummaryGroupRow(category: category, tools: tools, workspacePath: workspacePath)
             }
           }
 
@@ -1128,9 +1201,59 @@ private struct AssistantTurnView: View {
           MarkdownContentView(text: fallbackText, workspacePath: workspacePath)
         }
       }
+
+      if !isStreaming {
+        let turnTools = segments.flatMap { segment -> [ToolCallRecord] in
+          if case .toolGroup(_, _, let tools) = segment { return tools }
+          return []
+        }
+        let deliverables = GeneratedFileAccess.extractDeliverables(from: turnTools, workspacePath: workspacePath)
+        if !deliverables.isEmpty {
+          GeneratedFilesChipStrip(deliverables: deliverables, workspacePath: workspacePath)
+        }
+      }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .padding(.vertical, 4)
+    .contextMenu {
+      if !isStreaming && !copyableResponseText.isEmpty {
+        Button {
+          GeneratedFileAccess.copyText(copyableResponseText)
+        } label: {
+          Label("Copy Response", systemImage: "doc.on.doc")
+        }
+      }
+      if !isStreaming && !rawSource.isEmpty {
+        Button {
+          GeneratedFileAccess.copyText(fullTurnMarkdown(segments: segments, fallbackText: fallbackText))
+        } label: {
+          Label("Copy Full Turn", systemImage: "doc.plaintext")
+        }
+      }
+    }
+  }
+
+  private func fullTurnMarkdown(segments: [AssistantTurnSegment], fallbackText: String) -> String {
+    guard !segments.isEmpty else { return fallbackText }
+    var parts: [String] = []
+    for segment in segments {
+      switch segment {
+      case .thought(_, let text, let duration):
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+          parts.append("> Thought (\(WorkDurationFormatter.formatCompleted(durationMs: Int(duration * 1000)))):\n> \(trimmed.replacingOccurrences(of: "\n", with: "\n> "))")
+        }
+      case .text(_, let content):
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+          parts.append(trimmed)
+        }
+      case .toolGroup(_, let category, let tools):
+        let summaryList = tools.map { "- \($0.toolName): \($0.summary)" }.joined(separator: "\n")
+        parts.append("**\(category.completedLabel(count: tools.count))**\n\(summaryList)")
+      }
+    }
+    return parts.isEmpty ? fallbackText : parts.joined(separator: "\n\n")
   }
 
   @ViewBuilder
@@ -1234,6 +1357,7 @@ private final class ToolGroupRowState {
 private struct ToolSummaryGroupRow: View {
   let category: ToolSummaryCategory
   let tools: [ToolCallRecord]
+  var workspacePath: String = ""
   private let state = ToolGroupRowState()
 
   var body: some View {
@@ -1275,7 +1399,7 @@ private struct ToolSummaryGroupRow: View {
       if row.isExpanded {
         VStack(alignment: .leading, spacing: 6) {
           ForEach(tools) { tool in
-            ToolCallDisclosureCard(tool: tool)
+            ToolCallDisclosureCard(tool: tool, workspacePath: workspacePath)
           }
         }
         .padding(.leading, 18)
@@ -1293,6 +1417,7 @@ private final class ToolDisclosureState {
 
 private struct ToolCallDisclosureCard: View {
   let tool: ToolCallRecord
+  var workspacePath: String = ""
   private let state = ToolDisclosureState()
 
   var body: some View {
@@ -1346,6 +1471,12 @@ private struct ToolCallDisclosureCard: View {
           .font(.system(size: 12, design: .monospaced))
           .foregroundStyle(.secondary)
           .lineLimit(1)
+        if (tool.toolName == "Write" || tool.toolName == "Edit"),
+          (tool.exitCode ?? 0) == 0,
+          let fileURL = GeneratedFileAccess.resolveURL(rawPath: tool.summary, workspacePath: workspacePath)
+        {
+          FileActionMenu(fileURL: fileURL, workspacePath: workspacePath)
+        }
         Spacer()
         if tool.durationMs > 0 {
           Text("\(tool.durationMs)ms")
@@ -1400,44 +1531,59 @@ private final class SubagentPanelState {
 
 private struct SubagentRunsPanel: View {
   let runs: [SubagentRunRecord]
+  let onStop: (SubagentRunRecord) -> Void
+  let onStopAll: () -> Void
   let onResume: (SubagentRunRecord) -> Void
   private let state = SubagentPanelState()
 
   var body: some View {
     @Bindable var panel = state
-    let runningCount = runs.filter { $0.status == .running || $0.status == .queued }.count
+    let runningCount = runs.filter { $0.canStop }.count
     let interruptedCount = runs.filter { $0.status.canResume }.count
 
     VStack(alignment: .leading, spacing: 6) {
-      Button {
-        panel.isExpanded.toggle()
-      } label: {
-        HStack(spacing: 8) {
-          Image(systemName: "cpu")
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(runningCount > 0 ? Color.accentColor : Color.secondary)
-          Text("Subagents (\(runs.count))")
-            .font(.system(size: 12, weight: .semibold))
-          if runningCount > 0 {
-            HStack(spacing: 4) {
-              ProgressView().controlSize(.mini)
-              Text("\(runningCount) running")
+      HStack(spacing: 8) {
+        Button {
+          panel.isExpanded.toggle()
+        } label: {
+          HStack(spacing: 8) {
+            Image(systemName: "cpu")
+              .font(.system(size: 11.5, weight: .semibold))
+              .foregroundStyle(runningCount > 0 ? Color.accentColor : Color.secondary)
+            Text("Subagents (\(runs.count))")
+              .font(.system(size: 12, weight: .semibold))
+            if runningCount > 0 {
+              HStack(spacing: 4) {
+                ProgressView().controlSize(.mini)
+                Text("\(runningCount) running")
+                  .font(.system(size: 11))
+                  .foregroundStyle(Color.accentColor)
+              }
+            } else if interruptedCount > 0 {
+              Text("\(interruptedCount) resumable")
                 .font(.system(size: 11))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(.orange)
             }
-          } else if interruptedCount > 0 {
-            Text("\(interruptedCount) resumable")
-              .font(.system(size: 11))
-              .foregroundStyle(.orange)
+            Spacer()
+            Image(systemName: panel.isExpanded ? "chevron.down" : "chevron.right")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(.tertiary)
           }
-          Spacer()
-          Image(systemName: panel.isExpanded ? "chevron.down" : "chevron.right")
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.tertiary)
+          .contentShape(Rectangle())
         }
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
+
+        if runningCount > 1 {
+          Button {
+            onStopAll()
+          } label: {
+            Label("Stop All", systemImage: "stop.fill")
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
+          .help("Stop all running and queued subagents.")
+        }
       }
-      .buttonStyle(.plain)
 
       if panel.isExpanded {
         ScrollView {
@@ -1453,6 +1599,7 @@ private struct SubagentRunsPanel: View {
                     panel.expandedRunIDs.insert(run.id)
                   }
                 },
+                onStop: { onStop(run) },
                 onResume: { onResume(run) }
               )
             }
@@ -1471,6 +1618,7 @@ private struct SubagentDisclosureRow: View {
   let run: SubagentRunRecord
   let isExpanded: Bool
   let onToggle: () -> Void
+  let onStop: () -> Void
   let onResume: () -> Void
 
   var body: some View {
@@ -1491,10 +1639,21 @@ private struct SubagentDisclosureRow: View {
               .padding(.horizontal, 5)
               .padding(.vertical, 1)
               .background(Capsule().fill(Color.primary.opacity(0.06)))
-            if !run.toolCalls.isEmpty {
+            if run.status == .running, let activeTool = run.activeToolName, !activeTool.isEmpty {
+              Text("Running \(activeTool)…")
+                .font(.system(size: 10.5))
+                .foregroundStyle(Color.accentColor)
+                .lineLimit(1)
+            } else if !run.toolCalls.isEmpty {
               Text("\(run.toolCalls.count) tools")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.tertiary)
+            }
+            if let elapsedLabel = formattedDuration {
+              Text(elapsedLabel)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .monospacedDigit()
             }
             Spacer()
           }
@@ -1502,7 +1661,16 @@ private struct SubagentDisclosureRow: View {
         }
         .buttonStyle(.plain)
 
-        if run.status.canResume {
+        if run.canStop {
+          Button {
+            onStop()
+          } label: {
+            Label("Stop", systemImage: "stop.fill")
+          }
+          .buttonStyle(.bordered)
+          .controlSize(.mini)
+          .help("Stop this subagent.")
+        } else if run.status.canResume {
           Button("Resume") {
             onResume()
           }
@@ -1528,7 +1696,7 @@ private struct SubagentDisclosureRow: View {
           if !run.toolCalls.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
               ForEach(run.toolCalls) { tool in
-                ToolCallDisclosureCard(tool: tool)
+                ToolCallDisclosureCard(tool: tool, workspacePath: run.workspacePath)
               }
             }
           }
@@ -1567,10 +1735,27 @@ private struct SubagentDisclosureRow: View {
           .fill(statusColor)
           .frame(width: 6, height: 6)
       }
-      Text(run.status.displayName)
+      Text(statusLabel)
         .font(.system(size: 10.5, weight: .semibold))
         .foregroundStyle(statusColor)
     }
+  }
+
+  private var statusLabel: String {
+    if run.status == .interrupted && run.stopInitiator == "user" {
+      return "Stopped"
+    }
+    return run.status.displayName
+  }
+
+  private var formattedDuration: String? {
+    let end = run.endedAt ?? (run.status == .running ? Date() : nil)
+    guard let end else { return nil }
+    let seconds = max(0, Int(end.timeIntervalSince(run.startedAt)))
+    if seconds < 60 {
+      return "\(seconds)s"
+    }
+    return "\(seconds / 60)m \(seconds % 60)s"
   }
 
   private var statusColor: Color {

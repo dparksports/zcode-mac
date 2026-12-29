@@ -93,39 +93,73 @@ struct TokenTelemetryView: View {
         }
 
         // Recent Sessions Table
-        GroupBox("Recent Rollout Sessions") {
+        GroupBox("Recent Sessions") {
           VStack(spacing: 0) {
-            ForEach(viewModel.benchmarkReport.sessions) { session in
+            if viewModel.benchmarkReport.sessions.isEmpty {
+              Text("No recent sessions recorded yet.")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 10)
+                .padding(.horizontal, 8)
+            } else {
               HStack {
-                Text(session.fileName)
-                  .font(.system(size: 12, design: .monospaced))
-                  .lineLimit(1)
-                  .truncationMode(.middle)
+                Text("Session")
+                  .help("Saved conversation log from your Mac.")
                 Spacer()
-                Text("\(session.turns) turns")
-                  .font(.system(size: 12))
-                  .foregroundStyle(.secondary)
-                  .monospacedDigit()
+                Text("Turns")
                   .frame(width: 72, alignment: .trailing)
-                Text(String(format: "%.2fx", session.batchingRatio))
-                  .font(.system(size: 12))
-                  .foregroundStyle(.secondary)
-                  .monospacedDigit()
-                  .frame(width: 54, alignment: .trailing)
-                Text(String(format: "%.1f%%", session.cacheHitRate * 100))
-                  .font(.system(size: 12, weight: .medium))
-                  .foregroundStyle(.green)
-                  .monospacedDigit()
-                  .frame(width: 58, alignment: .trailing)
-                Text(ByteFormatter.format(session.totalToolBytes))
-                  .font(.system(size: 12))
-                  .monospacedDigit()
+                  .help("Number of back-and-forth steps the assistant took.")
+                Text("Batching")
+                  .frame(width: 64, alignment: .trailing)
+                  .help("Average actions grouped into each step (higher means fewer round-trips).")
+                Text("Reused")
+                  .frame(width: 62, alignment: .trailing)
+                  .help("Percentage of context reused from memory instead of re-sent (higher saves tokens and cost).")
+                Text("Tool Data")
                   .frame(width: 76, alignment: .trailing)
+                  .help("Total size of file reads and command outputs processed in this session.")
               }
-              .padding(.vertical, 7)
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(.secondary)
+              .padding(.vertical, 6)
               .padding(.horizontal, 8)
-              if session.id != viewModel.benchmarkReport.sessions.last?.id {
-                Divider()
+
+              Divider()
+
+              ForEach(viewModel.benchmarkReport.sessions) { session in
+                HStack {
+                  Text(session.fileName)
+                    .font(.system(size: 12, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(session.fileName)
+                  Spacer()
+                  Text("\(session.turns) turns")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .frame(width: 72, alignment: .trailing)
+                  Text(String(format: "%.2fx", session.batchingRatio))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .frame(width: 64, alignment: .trailing)
+                  Text(String(format: "%.1f%%", session.cacheHitRate * 100))
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.green)
+                    .monospacedDigit()
+                    .frame(width: 62, alignment: .trailing)
+                  Text(ByteFormatter.format(session.totalToolBytes))
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .frame(width: 76, alignment: .trailing)
+                }
+                .padding(.vertical, 7)
+                .padding(.horizontal, 8)
+                if session.id != viewModel.benchmarkReport.sessions.last?.id {
+                  Divider()
+                }
               }
             }
           }

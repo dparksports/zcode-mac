@@ -814,6 +814,13 @@ public struct SubagentRunRecord: Identifiable, Codable, Hashable, Sendable {
   public let startedAt: Date
   public var endedAt: Date?
   public var toolCalls: [ToolCallRecord]
+  public var activeToolName: String?
+  public var lastProgressAt: Date?
+  public var stopInitiator: String?
+
+  public var canStop: Bool {
+    status == .queued || status == .running
+  }
 
   public init(
     id: String = "subagent_\(UUID().uuidString)",
@@ -829,7 +836,10 @@ public struct SubagentRunRecord: Identifiable, Codable, Hashable, Sendable {
     isReadOnly: Bool = true,
     startedAt: Date = Date(),
     endedAt: Date? = nil,
-    toolCalls: [ToolCallRecord] = []
+    toolCalls: [ToolCallRecord] = [],
+    activeToolName: String? = nil,
+    lastProgressAt: Date? = nil,
+    stopInitiator: String? = nil
   ) {
     self.id = id
     self.parentSessionID = parentSessionID
@@ -845,6 +855,9 @@ public struct SubagentRunRecord: Identifiable, Codable, Hashable, Sendable {
     self.startedAt = startedAt
     self.endedAt = endedAt
     self.toolCalls = toolCalls
+    self.activeToolName = activeToolName
+    self.lastProgressAt = lastProgressAt
+    self.stopInitiator = stopInitiator
   }
 }
 

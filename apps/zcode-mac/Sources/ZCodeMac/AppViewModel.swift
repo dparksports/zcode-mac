@@ -205,6 +205,8 @@ public final class AppViewModel {
   public var isTasksSectionExpanded: Bool = true
   public var selectedTaskID: String?
   public var subagentRuns: [SubagentRunRecord] = []
+  public let subagentCancellationRegistry = SubagentCancellationRegistry()
+  private var activeResumedSubagentTasks: [String: Task<Void, Never>] = [:]
   private var activeNativeSessionID: String = "native_\(UUID().uuidString)"
 
   // Mobile Remote Control (default: Official ZCode Cloud Relay, disabled by default)
@@ -2006,7 +2008,8 @@ public final class AppViewModel {
       maxTurns: maxTurns,
       parentSessionID: activeNativeSessionID,
       allowSubagentSpawn: true,
-      sessionStore: nativeSessionStore
+      sessionStore: nativeSessionStore,
+      cancellationRegistry: subagentCancellationRegistry
     )
     for try await event in stream {
       switch event {
@@ -2235,24 +2238,56 @@ public final class AppViewModel {
     remoteControlError = nil
   }
 
+  /// Requests a user-initiated stop for a single queued or running subagent.
+  public func stopSubagent(_ record: SubagentRunRecord) {
+    guard record.canStop else { return }
+    if let idx = subagentRuns.firstIndex(where: { $0.id == record.id }) {
+      subagentRuns[idx].stopInitiator = "user"
+      subagentRuns[idx].activeToolName = nil
+      subagentRuns[idx].lastProgressAt = Date()
+    }
+    if let task = activeResumedSubagentTasks.removeValue(forKey: record.id) {
+      task.cancel()
+    }
+    let id = record.id
+    let registry = subagentCancellationRegistry
+    Task {
+      await registry.requestStop(id: id)
+    }
+  }
+
+  /// Requests a user-initiated stop for all queued or running subagents in the active session.
+  public func stopAllSubagents() {
+    let active = subagentRuns.filter { $0.canStop }
+    for run in active {
+      stopSubagent(run)
+    }
+  }
+
   /// Resumes an interrupted or failed subagent from its persisted SQLite message history.
   public func resumeSubagent(_ record: SubagentRunRecord) {
     guard record.status.canResume else { return }
-    Task {
-      let provider = directProvider
-      let endpointURL = directEndpoint
-      let manualKey = directAPIKey
-      let effort = reasoningEffort
-      let (resolvedKey, _) = (try? await resolveRuntimeKey(
+    activeResumedSubagentTasks[record.id]?.cancel()
+    let runID = record.id
+    let task = Task { [weak self] in
+      guard let self else { return }
+      defer {
+        self.activeResumedSubagentTasks.removeValue(forKey: runID)
+      }
+      let provider = self.directProvider
+      let endpointURL = self.directEndpoint
+      let manualKey = self.directAPIKey
+      let effort = self.reasoningEffort
+      let (resolvedKey, _) = (try? await self.resolveRuntimeKey(
         provider: provider,
         manualAPIKey: manualKey,
         forceRefreshPAT: false
       )) ?? (nil, false)
       guard let apiKey = resolvedKey, !apiKey.isEmpty else {
-        authErrorMessage = "No active credentials configured to resume subagent."
+        self.authErrorMessage = "No active credentials configured to resume subagent."
         return
       }
-      let targetModel = record.model.isEmpty ? directModel : record.model
+      let targetModel = record.model.isEmpty ? self.directModel : record.model
       let childConfig = DirectLLMConfig(
         provider: provider,
         endpointURL: endpointURL,
@@ -2264,9 +2299,12 @@ public final class AppViewModel {
       var updated = record
       updated.status = .running
       updated.errorMessage = nil
-      upsertSubagentRun(updated)
+      updated.stopInitiator = nil
+      updated.activeToolName = nil
+      updated.lastProgressAt = Date()
+      self.upsertSubagentRun(updated)
 
-      var history = nativeSessionStore.loadSubagentMessages(id: record.id)
+      var history = self.nativeSessionStore.loadSubagentMessages(id: record.id)
       if history.isEmpty {
         history = [ChatMessage(role: .user, text: record.prompt)]
       }
@@ -2276,10 +2314,10 @@ public final class AppViewModel {
           text: "Continue where you left off and finish the task concisely."
         )
       )
-      try? nativeSessionStore.saveSubagent(updated, messages: history)
+      try? self.nativeSessionStore.saveSubagent(updated, messages: history)
 
       let profile = NativeCapabilitiesStore.resolveSubagentProfile(named: record.subagentType)
-      let childMode: AgentInteractionMode = record.isReadOnly ? .plan : interactionMode
+      let childMode: AgentInteractionMode = record.isReadOnly ? .plan : self.interactionMode
       let allowedTools: Set<String>? = profile.allowedTools.map(Set.init) ?? (record.isReadOnly ? SubagentProfile.readOnlyToolNames : nil)
       var resumedText = ""
       var childTools = record.toolCalls
@@ -2288,9 +2326,9 @@ public final class AppViewModel {
         let stream = NativeAgentEngine.runAgentLoop(
           config: childConfig,
           workspacePath: record.workspacePath,
-          workspaceSnapshot: workspaceSnapshot,
+          workspaceSnapshot: self.workspaceSnapshot,
           history: history,
-          tokenMode: preferences.tokenOptimizationMode,
+          tokenMode: self.preferences.tokenOptimizationMode,
           interactionMode: childMode,
           maxTurns: 24,
           parentSessionID: record.parentSessionID,
@@ -2299,19 +2337,28 @@ public final class AppViewModel {
           allowedToolNames: allowedTools
         )
         for try await event in stream {
+          try Task.checkCancellation()
           switch event {
           case .textDelta(let delta):
             resumedText += delta
+          case .toolCallStarted(_, let name):
+            updated.activeToolName = name
+            updated.lastProgressAt = Date()
+            self.upsertSubagentRun(updated)
           case .toolResult(let tool):
             childTools.append(tool)
             updated.toolCalls = childTools
-            upsertSubagentRun(updated)
+            updated.activeToolName = nil
+            updated.lastProgressAt = Date()
+            self.upsertSubagentRun(updated)
           default:
             break
           }
         }
         updated.status = .completed
         updated.endedAt = Date()
+        updated.lastProgressAt = Date()
+        updated.activeToolName = nil
         updated.toolCalls = childTools
         let finalSummary = resumedText.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.summary = finalSummary.isEmpty ? updated.summary : finalSummary
@@ -2323,22 +2370,28 @@ public final class AppViewModel {
             toolCalls: childTools
           )
         )
-        try? nativeSessionStore.saveSubagent(updated, messages: history)
-        upsertSubagentRun(updated)
+        try? self.nativeSessionStore.saveSubagent(updated, messages: history)
+        self.upsertSubagentRun(updated)
       } catch is CancellationError {
         updated.status = .interrupted
         updated.endedAt = Date()
-        updated.errorMessage = "Interrupted again before completion."
-        try? nativeSessionStore.saveSubagent(updated, messages: history)
-        upsertSubagentRun(updated)
+        updated.lastProgressAt = Date()
+        updated.activeToolName = nil
+        updated.stopInitiator = "user"
+        updated.errorMessage = "Stopped by user."
+        try? self.nativeSessionStore.saveSubagent(updated, messages: history)
+        self.upsertSubagentRun(updated)
       } catch {
         updated.status = .failed
         updated.endedAt = Date()
+        updated.lastProgressAt = Date()
+        updated.activeToolName = nil
         updated.errorMessage = error.localizedDescription
-        try? nativeSessionStore.saveSubagent(updated, messages: history)
-        upsertSubagentRun(updated)
+        try? self.nativeSessionStore.saveSubagent(updated, messages: history)
+        self.upsertSubagentRun(updated)
       }
     }
+    activeResumedSubagentTasks[record.id] = task
   }
 
   private func executeLocalShellCommand(_ command: String) {

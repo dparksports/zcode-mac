@@ -280,6 +280,39 @@ public actor AsyncConcurrencyLimiter {
   }
 }
 
+/// Tracks per-subagent user stop requests so individual running/queued subagents can be cancelled cleanly
+/// (mirroring v4.2.0 `cancelBackgroundTask` with `initiator: "user"`).
+public actor SubagentCancellationRegistry {
+  private var stoppedIDs: Set<String> = []
+  private var cancelHandlers: [String: @Sendable () -> Void] = [:]
+
+  public init() {}
+
+  public func register(id: String, onCancel: @escaping @Sendable () -> Void) {
+    if stoppedIDs.contains(id) {
+      onCancel()
+      return
+    }
+    cancelHandlers[id] = onCancel
+  }
+
+  public func requestStop(id: String) {
+    stoppedIDs.insert(id)
+    if let handler = cancelHandlers.removeValue(forKey: id) {
+      handler()
+    }
+  }
+
+  public func isStopped(id: String) -> Bool {
+    stoppedIDs.contains(id)
+  }
+
+  public func clear(id: String) {
+    cancelHandlers.removeValue(forKey: id)
+    stoppedIDs.remove(id)
+  }
+}
+
 /// Default coordinator executing child `Agent` calls with persistence, strict terminal state
 /// transitions (`running` → `completed` / `failed` / `interrupted`), concurrency capping, and path locking.
 public enum SubagentCoordinator {
@@ -297,6 +330,7 @@ public enum SubagentCoordinator {
     sessionStore: NativeSessionStore? = nil,
     pathLock: WorkspacePathLock = WorkspacePathLock(),
     limiter: AsyncConcurrencyLimiter = AsyncConcurrencyLimiter(maxConcurrent: defaultMaxConcurrent),
+    cancellationRegistry: SubagentCancellationRegistry? = nil,
     maxTurns: Int? = 24,
     streamTurn: @escaping LLMStreamTurnProvider,
     onUpdate: (@Sendable (SubagentRunRecord) -> Void)? = nil
@@ -351,121 +385,189 @@ public enum SubagentCoordinator {
 
     return await limiter.withPermit {
       var runRecord = initialRunRecord
+      if await cancellationRegistry?.isStopped(id: runRecord.id) == true {
+        runRecord.status = .interrupted
+        runRecord.endedAt = Date()
+        runRecord.lastProgressAt = Date()
+        runRecord.activeToolName = nil
+        runRecord.stopInitiator = "user"
+        runRecord.errorMessage = "Stopped by user before starting."
+        try? sessionStore?.saveSubagent(runRecord, messages: initialMessages)
+        onUpdate?(runRecord)
+        await cancellationRegistry?.clear(id: runRecord.id)
+        let msg = "Subagent \(profile.name) (\(title)) was stopped by user."
+        return NativeToolExecutionResult(
+          record: ToolCallRecord(toolName: "Agent", summary: "\(profile.name): \(title)", rawOutput: msg, compactedOutput: msg, exitCode: 130, durationMs: Int(Date().timeIntervalSince(started) * 1000)),
+          isError: true
+        )
+      }
+
       runRecord.status = .running
+      runRecord.lastProgressAt = Date()
       try? sessionStore?.saveSubagent(runRecord, messages: initialMessages)
       onUpdate?(runRecord)
 
       var childText = ""
       var childTools: [ToolCallRecord] = []
+      let recordSnapshot = runRecord
 
-      do {
-        let stream = NativeAgentEngine.runAgentLoop(
-          config: childConfig,
-          workspacePath: workspacePath,
-          workspaceSnapshot: workspaceSnapshot,
-          history: initialMessages,
-          tokenMode: tokenMode,
-          interactionMode: childMode,
-          maxTurns: maxTurns,
-          parentSessionID: parentSessionID,
-          allowSubagentSpawn: false,
-          extraSystemPrompt: profile.systemPrompt,
-          allowedToolNames: allowedTools,
-          pathLock: pathLock,
-          streamTurn: streamTurn
-        )
-        for try await event in stream {
-          try Task.checkCancellation()
-          switch event {
-          case .textDelta(let delta):
-            childText += delta
-          case .toolResult(let tool):
-            childTools.append(tool)
-            runRecord.toolCalls = childTools
-            onUpdate?(runRecord)
-          default:
-            break
+      let childTask = Task { () -> (String, [ToolCallRecord], Error?) in
+        var localText = ""
+        var localTools: [ToolCallRecord] = []
+        do {
+          let stream = NativeAgentEngine.runAgentLoop(
+            config: childConfig,
+            workspacePath: workspacePath,
+            workspaceSnapshot: workspaceSnapshot,
+            history: initialMessages,
+            tokenMode: tokenMode,
+            interactionMode: childMode,
+            maxTurns: maxTurns,
+            parentSessionID: parentSessionID,
+            allowSubagentSpawn: false,
+            extraSystemPrompt: profile.systemPrompt,
+            allowedToolNames: allowedTools,
+            pathLock: pathLock,
+            streamTurn: streamTurn
+          )
+          var liveRecord = recordSnapshot
+          for try await event in stream {
+            try Task.checkCancellation()
+            switch event {
+            case .textDelta(let delta):
+              localText += delta
+            case .toolCallStarted(_, let name):
+              liveRecord.activeToolName = name
+              liveRecord.lastProgressAt = Date()
+              onUpdate?(liveRecord)
+            case .toolResult(let tool):
+              localTools.append(tool)
+              liveRecord.toolCalls = localTools
+              liveRecord.activeToolName = nil
+              liveRecord.lastProgressAt = Date()
+              onUpdate?(liveRecord)
+            default:
+              break
+            }
           }
+          return (localText, localTools, nil)
+        } catch {
+          return (localText, localTools, error)
         }
-
-        let summary = childText.trimmingCharacters(in: .whitespacesAndNewlines)
-        runRecord.status = .completed
-        runRecord.endedAt = Date()
-        runRecord.toolCalls = childTools
-        runRecord.summary = summary.isEmpty ? "Completed with \(childTools.count) tool call\(childTools.count == 1 ? "" : "s")." : summary
-
-        let persistedMessages: [ChatMessage] = [
-          ChatMessage(role: .user, text: prompt),
-          ChatMessage(
-            role: .assistant,
-            text: runRecord.summary ?? "",
-            model: chosenModel,
-            toolCalls: childTools,
-            durationMs: Int(Date().timeIntervalSince(started) * 1000)
-          ),
-        ]
-        try? sessionStore?.saveSubagent(runRecord, messages: persistedMessages)
-        onUpdate?(runRecord)
-
-        let rendered = "[\(profile.name) · \(chosenModel) · completed]\n\(runRecord.summary ?? "")"
-        let record = ToolCallRecord(
-          toolName: "Agent",
-          summary: "\(profile.name): \(title)",
-          rawOutput: rendered,
-          compactedOutput: rendered,
-          exitCode: 0,
-          durationMs: Int(Date().timeIntervalSince(started) * 1000)
-        )
-        return NativeToolExecutionResult(record: record, isError: false)
-      } catch is CancellationError {
-        runRecord.status = .interrupted
-        runRecord.endedAt = Date()
-        runRecord.toolCalls = childTools
-        runRecord.errorMessage = "Interrupted before completion."
-        let persistedMessages: [ChatMessage] = [
-          ChatMessage(role: .user, text: prompt),
-          ChatMessage(
-            role: .assistant,
-            text: childText,
-            model: chosenModel,
-            toolCalls: childTools,
-            durationMs: Int(Date().timeIntervalSince(started) * 1000),
-            wasInterrupted: true
-          ),
-        ]
-        try? sessionStore?.saveSubagent(runRecord, messages: persistedMessages)
-        onUpdate?(runRecord)
-
-        let msg = "Subagent \(profile.name) (\(title)) was interrupted before completing."
-        return NativeToolExecutionResult(
-          record: ToolCallRecord(toolName: "Agent", summary: "\(profile.name): \(title)", rawOutput: msg, compactedOutput: msg, exitCode: 130, durationMs: Int(Date().timeIntervalSince(started) * 1000)),
-          isError: true
-        )
-      } catch {
-        runRecord.status = .failed
-        runRecord.endedAt = Date()
-        runRecord.toolCalls = childTools
-        runRecord.errorMessage = error.localizedDescription
-        let persistedMessages: [ChatMessage] = [
-          ChatMessage(role: .user, text: prompt),
-          ChatMessage(
-            role: .assistant,
-            text: childText,
-            model: chosenModel,
-            toolCalls: childTools,
-            durationMs: Int(Date().timeIntervalSince(started) * 1000),
-            wasInterrupted: true
-          ),
-        ]
-        try? sessionStore?.saveSubagent(runRecord, messages: persistedMessages)
-        onUpdate?(runRecord)
-
-        let msg = "Subagent \(profile.name) (\(title)) failed: \(error.localizedDescription)"
-        return NativeToolExecutionResult(
-          record: ToolCallRecord(toolName: "Agent", summary: "\(profile.name): \(title)", rawOutput: msg, compactedOutput: msg, exitCode: 1, durationMs: Int(Date().timeIntervalSince(started) * 1000)),
-          isError: true
-        )
       }
+
+      if let cancellationRegistry {
+        await cancellationRegistry.register(id: runRecord.id) {
+          childTask.cancel()
+        }
+      }
+
+      let (finishedText, finishedTools, caughtError) = await withTaskCancellationHandler {
+        await childTask.value
+      } onCancel: {
+        childTask.cancel()
+      }
+
+      let stoppedByUser = await cancellationRegistry?.isStopped(id: runRecord.id) == true
+      await cancellationRegistry?.clear(id: runRecord.id)
+
+      childText = finishedText
+      childTools = finishedTools
+
+      if let error = caughtError {
+        if error is CancellationError || stoppedByUser {
+          runRecord.status = .interrupted
+          runRecord.endedAt = Date()
+          runRecord.lastProgressAt = Date()
+          runRecord.activeToolName = nil
+          runRecord.toolCalls = childTools
+          if stoppedByUser {
+            runRecord.stopInitiator = "user"
+            runRecord.errorMessage = "Stopped by user."
+          } else {
+            runRecord.errorMessage = "Interrupted before completion."
+          }
+          let persistedMessages: [ChatMessage] = [
+            ChatMessage(role: .user, text: prompt),
+            ChatMessage(
+              role: .assistant,
+              text: childText,
+              model: chosenModel,
+              toolCalls: childTools,
+              durationMs: Int(Date().timeIntervalSince(started) * 1000),
+              wasInterrupted: true
+            ),
+          ]
+          try? sessionStore?.saveSubagent(runRecord, messages: persistedMessages)
+          onUpdate?(runRecord)
+
+          let msg = stoppedByUser
+            ? "Subagent \(profile.name) (\(title)) was stopped by user."
+            : "Subagent \(profile.name) (\(title)) was interrupted before completing."
+          return NativeToolExecutionResult(
+            record: ToolCallRecord(toolName: "Agent", summary: "\(profile.name): \(title)", rawOutput: msg, compactedOutput: msg, exitCode: 130, durationMs: Int(Date().timeIntervalSince(started) * 1000)),
+            isError: true
+          )
+        } else {
+          runRecord.status = .failed
+          runRecord.endedAt = Date()
+          runRecord.lastProgressAt = Date()
+          runRecord.activeToolName = nil
+          runRecord.toolCalls = childTools
+          runRecord.errorMessage = error.localizedDescription
+          let persistedMessages: [ChatMessage] = [
+            ChatMessage(role: .user, text: prompt),
+            ChatMessage(
+              role: .assistant,
+              text: childText,
+              model: chosenModel,
+              toolCalls: childTools,
+              durationMs: Int(Date().timeIntervalSince(started) * 1000),
+              wasInterrupted: true
+            ),
+          ]
+          try? sessionStore?.saveSubagent(runRecord, messages: persistedMessages)
+          onUpdate?(runRecord)
+
+          let msg = "Subagent \(profile.name) (\(title)) failed: \(error.localizedDescription)"
+          return NativeToolExecutionResult(
+            record: ToolCallRecord(toolName: "Agent", summary: "\(profile.name): \(title)", rawOutput: msg, compactedOutput: msg, exitCode: 1, durationMs: Int(Date().timeIntervalSince(started) * 1000)),
+            isError: true
+          )
+        }
+      }
+
+      let summary = childText.trimmingCharacters(in: .whitespacesAndNewlines)
+      runRecord.status = .completed
+      runRecord.endedAt = Date()
+      runRecord.lastProgressAt = Date()
+      runRecord.activeToolName = nil
+      runRecord.toolCalls = childTools
+      runRecord.summary = summary.isEmpty ? "Completed with \(childTools.count) tool call\(childTools.count == 1 ? "" : "s")." : summary
+
+      let persistedMessages: [ChatMessage] = [
+        ChatMessage(role: .user, text: prompt),
+        ChatMessage(
+          role: .assistant,
+          text: runRecord.summary ?? "",
+          model: chosenModel,
+          toolCalls: childTools,
+          durationMs: Int(Date().timeIntervalSince(started) * 1000)
+        ),
+      ]
+      try? sessionStore?.saveSubagent(runRecord, messages: persistedMessages)
+      onUpdate?(runRecord)
+
+      let rendered = "[\(profile.name) · \(chosenModel) · completed]\n\(runRecord.summary ?? "")"
+      let record = ToolCallRecord(
+        toolName: "Agent",
+        summary: "\(profile.name): \(title)",
+        rawOutput: rendered,
+        compactedOutput: rendered,
+        exitCode: 0,
+        durationMs: Int(Date().timeIntervalSince(started) * 1000)
+      )
+      return NativeToolExecutionResult(record: record, isError: false)
     }
   }
 }
@@ -620,6 +722,7 @@ public enum NativeAgentEngine {
     extraSystemPrompt: String? = nil,
     allowedToolNames: Set<String>? = nil,
     pathLock: WorkspacePathLock? = nil,
+    cancellationRegistry: SubagentCancellationRegistry? = nil,
     streamTurn: @escaping LLMStreamTurnProvider = { cfg, sys, msgs, tools in
       DirectLLMClient.streamTurn(config: cfg, systemPrompt: sys, messages: msgs, tools: tools)
     }
@@ -799,6 +902,7 @@ public enum NativeAgentEngine {
                     sessionStore: sessionStore,
                     pathLock: sharedPathLock,
                     limiter: subagentLimiter,
+                    cancellationRegistry: cancellationRegistry,
                     streamTurn: streamTurn,
                     onUpdate: { record in
                       continuation.yield(.subagentUpdated(record))
