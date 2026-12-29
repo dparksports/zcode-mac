@@ -62,8 +62,8 @@ Supported built-in presets in `DirectProviderKind`:
 
 | Preset              | Protocol                    | Default Endpoint                                          | Default Model | Auth Sources                                                                 |
 | ------------------- | --------------------------- | --------------------------------------------------------- | ------------- | ---------------------------------------------------------------------------- |
-| `zaiCodingPlan`     | Anthropic Messages API      | `https://api.z.ai/api/anthropic/v1/messages`              | `GLM-5.4`     | Native Browser OAuth (`zai`) → Coding Plan PAT, Keychain API key, `ZAI_API_KEY` |
-| `bigmodelCodingPlan`| Anthropic Messages API      | `https://open.bigmodel.cn/api/anthropic/v1/messages`      | `GLM-5.4`     | Native Browser OAuth (`bigmodel`) → Coding Plan PAT, Keychain API key, `BIGMODEL_API_KEY` |
+| `zaiCodingPlan`     | Anthropic Messages API      | `https://api.z.ai/api/anthropic/v1/messages`              | `GLM-5.4`     | Native Browser OAuth (`zai`) → Coding Plan PAT, Keychain API key, `ZAI_API_KEY`; picker shows latest 3 canonical GLM models (`GLM-5.4`, `GLM-5.3`, `GLM-5.3-Flash`) matching `4.2.0` (`official-glm-model-id.ts`) |
+| `bigmodelCodingPlan`| Anthropic Messages API      | `https://open.bigmodel.cn/api/anthropic/v1/messages`      | `GLM-5.4`     | Native Browser OAuth (`bigmodel`) → Coding Plan PAT, Keychain API key, `BIGMODEL_API_KEY`; picker shows latest 3 canonical GLM models (`GLM-5.4`, `GLM-5.3`, `GLM-5.3-Flash`) matching `4.2.0` (`official-glm-model-id.ts`) |
 | `anthropic`         | Anthropic Messages API      | `https://api.anthropic.com/v1/messages`                   | `claude-sonnet-4-20250514` | Keychain API key, `ANTHROPIC_API_KEY`                           |
 | `openAICompatible`  | OpenAI Chat Completions API | `https://api.openai.com/v1/chat/completions`              | `gpt-4.1`     | Keychain API key, `OPENAI_API_KEY`                                           |
 

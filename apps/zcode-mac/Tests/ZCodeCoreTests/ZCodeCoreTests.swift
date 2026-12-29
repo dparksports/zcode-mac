@@ -573,6 +573,8 @@ struct ZCodeCoreTests {
     #expect(DirectProviderKind.contextWindow(forModel: "GLM-5.4") == 200_000)
     #expect(DirectProviderKind.contextWindow(forModel: "gpt-4.1") == 1_000_000)
     #expect(DirectProviderKind.contextWindow(forModel: "glm-4-plus") == 128_000)
+    #expect(DirectProviderKind.zaiCodingPlan.suggestedModels == ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"])
+    #expect(DirectProviderKind.bigmodelCodingPlan.suggestedModels == ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"])
   }
 
   @Test("CodingPlanQuotaClient parses 5-hour, Weekly, and ZCode MCP limits with remaining inversion")

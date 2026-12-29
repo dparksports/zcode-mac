@@ -440,7 +440,8 @@ public enum DirectProviderKind: String, Codable, Sendable, CaseIterable, Identif
   public var suggestedModels: [String] {
     switch self {
     case .zaiCodingPlan, .bigmodelCodingPlan:
-      return ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash", "GLM-5.1", "GLM-4.7"]
+      // Matches 4.2.0 canonical top-3 executable GLM models (older IDs remain reachable via /model <id>).
+      return ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"]
     case .anthropic:
       return ["claude-sonnet-4-20250514", "claude-opus-4-20250514", "claude-3-7-sonnet-latest"]
     case .openAICompatible:
