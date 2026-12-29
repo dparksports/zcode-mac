@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import WebKit
 
 /// Installed macOS web browsers supported for search handoff and optional active-tab reading.
 public enum InstalledBrowser: String, CaseIterable, Identifiable, Codable, Sendable {
@@ -307,6 +308,29 @@ public enum NativeWebTools {
 
     let results = parseDuckDuckGoLiteHTML(html, limit: max(1, min(15, limit)))
     if results.isEmpty {
+      // Zero-interrupt ephemeral WebKit fallback (non-persistent store, no personal browser access).
+      if let webURL = searchURL(for: trimmed),
+        let rendered = await EphemeralWebRenderer.render(url: webURL, userAgent: userAgent, timeoutSeconds: 6.0)
+      {
+        if let challenge = detectChallengePage(html: rendered.html, httpStatus: 200) {
+          let browser = InstalledBrowser.preferred(savedRawValue: preferredBrowserRaw)
+          let urlHint = webURL.absoluteString
+          let browserHint = browser.map { "Try calling WebSearch(query: \"\(trimmed)\", open_in_browser: true) to open it directly in \($0.displayName)." }
+            ?? "Open \(urlHint) directly in your browser."
+          return "WebSearch was blocked by a bot check/challenge (\(challenge)).\n\(browserHint)"
+        }
+        let renderedResults = parseDuckDuckGoRenderedResults(html: rendered.html, limit: max(1, min(15, limit)))
+        if !renderedResults.isEmpty {
+          var lines: [String] = ["WebSearch results for \"\(trimmed)\" (\(renderedResults.count), ephemeral WebKit):"]
+          for (idx, item) in renderedResults.enumerated() {
+            lines.append("\(idx + 1). [\(item.title)](\(item.url))")
+            if !item.snippet.isEmpty {
+              lines.append("   \(item.snippet)")
+            }
+          }
+          return lines.joined(separator: "\n")
+        }
+      }
       let urlHint = searchURL(for: trimmed)?.absoluteString ?? liteURL.absoluteString
       return "No search results parsed for \"\(trimmed)\". You can open it directly in your browser: \(urlHint) (or call WebSearch with open_in_browser: true)."
     }
@@ -393,11 +417,27 @@ public enum NativeWebTools {
 
     let finalURL = response.url?.absoluteString ?? url.absoluteString
     let safeMax = max(512, min(64_000, maxBytes))
-    let body: String
+    var body: String
     if contentType.contains("json") || contentType.contains("text/plain") || contentType.contains("markdown") {
       body = clipUTF8(raw.trimmingCharacters(in: .whitespacesAndNewlines), maxBytes: safeMax)
     } else {
       body = htmlToText(raw, maxBytes: safeMax)
+      // Zero-interrupt ephemeral WebKit fallback for JS-only SPA shells (non-persistent, no personal browser access).
+      if looksLikeJSShell(html: raw, extractedText: body),
+        let rendered = await EphemeralWebRenderer.render(url: url, userAgent: userAgent, timeoutSeconds: 6.0)
+      {
+        if let challenge = detectChallengePage(html: rendered.html, httpStatus: 200) {
+          let browser = InstalledBrowser.preferred(savedRawValue: preferredBrowserRaw)
+          let name = browser?.displayName ?? "your browser"
+          return "WebFetch for \(rendered.url) hit a challenge/anti-bot gate (\(challenge)).\nCall WebFetch(url: \"\(rendered.url)\", open_in_browser: true) to open it in \(name), complete the check yourself, then call WebFetch(use_browser_tab: true) to read the page."
+        }
+        let trimmedRendered = rendered.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedRendered.count > body.count + 40 {
+          body = clipUTF8(trimmedRendered, maxBytes: safeMax)
+          let titleLine = rendered.title.isEmpty ? "" : "\nTitle: \(rendered.title)"
+          return "URL: \(rendered.url)\(titleLine)\nHTTP: \(code) (rendered privately via ephemeral WebKit)\n\n\(body)"
+        }
+      }
     }
 
     return "URL: \(finalURL)\nHTTP: \(code)\n\n\(body)"
@@ -735,6 +775,56 @@ public enum NativeWebTools {
     return s
   }
 
+  /// Heuristic identifying JS-only SPA shells where `URLSession` returns a minimal mount node.
+  public static func looksLikeJSShell(html: String, extractedText: String) -> Bool {
+    let trimmedText = extractedText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmedText.count < 220 else { return false }
+    let lower = html.lowercased()
+    if lower.contains("id=\"root\"")
+      || lower.contains("id='root'")
+      || lower.contains("id=\"app\"")
+      || lower.contains("id='app'")
+      || lower.contains("id=\"__next\"")
+      || lower.contains("id=\"__nuxt\"")
+      || lower.contains("data-reactroot")
+    {
+      return true
+    }
+    let scriptCount = lower.components(separatedBy: "<script").count - 1
+    return scriptCount >= 3 && trimmedText.count < 80
+  }
+
+  /// Parses rendered DuckDuckGo HTML (from ephemeral WebKit) for result links and snippets.
+  public static func parseDuckDuckGoRenderedResults(html: String, limit: Int) -> [WebSearchResult] {
+    let lite = parseDuckDuckGoLiteHTML(html, limit: limit)
+    if !lite.isEmpty { return lite }
+    guard let linkRegex = try? NSRegularExpression(
+      pattern: #"<a[^>]*data-testid="result-title-a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#,
+      options: [.caseInsensitive]
+    ) else {
+      return []
+    }
+    let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
+    let matches = linkRegex.matches(in: html, options: [], range: nsRange)
+    var results: [WebSearchResult] = []
+    var seen = Set<String>()
+    for match in matches {
+      guard results.count < limit,
+        let hrefRange = Range(match.range(at: 1), in: html),
+        let titleRange = Range(match.range(at: 2), in: html)
+      else { continue }
+      let rawHref = decodeHTMLEntities(String(html[hrefRange]))
+      let targetURL = unwrapDuckDuckGoRedirect(rawHref)
+      guard targetURL.hasPrefix("http://") || targetURL.hasPrefix("https://"),
+        seen.insert(targetURL).inserted
+      else { continue }
+      let title = stripTags(String(html[titleRange])).trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !title.isEmpty else { continue }
+      results.append(WebSearchResult(title: title, url: targetURL, snippet: ""))
+    }
+    return results
+  }
+
   private static func clipUTF8(_ text: String, maxBytes: Int) -> String {
     guard text.utf8.count > maxBytes else { return text }
     var total = 0
@@ -746,5 +836,96 @@ public enum NativeWebTools {
       endIndex = text.index(after: idx)
     }
     return String(text[..<endIndex]) + "\n… (truncated)"
+  }
+}
+
+/// Result of a one-shot, zero-persistence off-screen `WKWebView` render.
+public struct EphemeralRenderedPage: Sendable {
+  public let url: String
+  public let title: String
+  public let text: String
+  public let html: String
+}
+
+/// Zero-persistence off-screen WebKit renderer for JS-heavy public pages & search fallback.
+/// Uses `WKWebsiteDataStore.nonPersistent()` so cookies, history, and personal browser data
+/// are never accessed or persisted; every `WKWebView` is torn down immediately after extraction.
+@MainActor
+public enum EphemeralWebRenderer {
+  public static func render(
+    url: URL,
+    userAgent: String,
+    timeoutSeconds: TimeInterval = 6.0,
+    domSettleNanoseconds: UInt64 = 500_000_000
+  ) async -> EphemeralRenderedPage? {
+    let config = WKWebViewConfiguration()
+    config.websiteDataStore = .nonPersistent()
+    config.defaultWebpagePreferences.allowsContentJavaScript = true
+
+    let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 800), configuration: config)
+    webView.customUserAgent = userAgent
+    let delegate = NavigationWaiter()
+    webView.navigationDelegate = delegate
+
+    defer {
+      webView.stopLoading()
+      webView.navigationDelegate = nil
+    }
+
+    let finished = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+      delegate.continuation = continuation
+      webView.load(URLRequest(url: url, timeoutInterval: timeoutSeconds))
+
+      Task { @MainActor in
+        let nanos = UInt64(max(1.0, timeoutSeconds) * 1_000_000_000)
+        try? await Task.sleep(nanoseconds: nanos)
+        delegate.complete(false)
+      }
+    }
+
+    guard finished || webView.url != nil else { return nil }
+    if domSettleNanoseconds > 0 {
+      try? await Task.sleep(nanoseconds: domSettleNanoseconds)
+    }
+
+    let script = """
+      ({
+        url: window.location.href || "",
+        title: document.title || "",
+        text: document.body ? (document.body.innerText || "") : "",
+        html: document.documentElement ? (document.documentElement.outerHTML || "") : ""
+      })
+      """
+    guard let payload = try? await webView.evaluateJavaScript(script) as? [String: Any] else {
+      return nil
+    }
+    return EphemeralRenderedPage(
+      url: (payload["url"] as? String) ?? url.absoluteString,
+      title: (payload["title"] as? String) ?? "",
+      text: (payload["text"] as? String) ?? "",
+      html: (payload["html"] as? String) ?? ""
+    )
+  }
+
+  private final class NavigationWaiter: NSObject, WKNavigationDelegate {
+    var continuation: CheckedContinuation<Bool, Never>?
+
+    func complete(_ result: Bool) {
+      guard let cont = continuation else { return }
+      continuation = nil
+      cont.resume(returning: result)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+      complete(true)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+      complete(false)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+      complete(false)
+    }
   }
 }

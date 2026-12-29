@@ -573,6 +573,8 @@ struct ZCodeCoreTests {
     #expect(DirectProviderKind.contextWindow(forModel: "GLM-5.4") == 200_000)
     #expect(DirectProviderKind.contextWindow(forModel: "gpt-4.1") == 1_000_000)
     #expect(DirectProviderKind.contextWindow(forModel: "glm-4-plus") == 128_000)
+    #expect(DirectProviderKind.zaiCodingPlan.suggestedModels == ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"])
+    #expect(DirectProviderKind.bigmodelCodingPlan.suggestedModels == ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"])
   }
 
   @Test("CodingPlanQuotaClient parses 5-hour, Weekly, and ZCode MCP limits with remaining inversion")
@@ -2223,6 +2225,26 @@ struct BrowserAccessGateTests {
     )
     #expect(jsLockPrompt?.host == "news.ycombinator.com")
     #expect(jsLockPrompt?.reason.contains("locked") == true)
+  }
+
+  @Test func looksLikeJSShellAndRenderedDDGParsingWork() {
+    let spaHTML = """
+      <!doctype html><html><head><title>App</title></head><body><div id="root"></div><script src="/app.js"></script></body></html>
+      """
+    #expect(NativeWebTools.looksLikeJSShell(html: spaHTML, extractedText: ""))
+
+    let normalHTML = "<html><body><h1>Docs</h1><p>" + String(repeating: "Detailed documentation text. ", count: 15) + "</p></body></html>"
+    #expect(!NativeWebTools.looksLikeJSShell(html: normalHTML, extractedText: NativeWebTools.htmlToText(normalHTML)))
+
+    let renderedDDG = """
+      <article><a data-testid="result-title-a" href="https://swift.org/documentation/">Swift Documentation</a></article>
+      <article><a data-testid="result-title-a" href="https://developer.apple.com/documentation/webkit">WebKit Docs</a></article>
+      """
+    let parsed = NativeWebTools.parseDuckDuckGoRenderedResults(html: renderedDDG, limit: 5)
+    #expect(parsed.count == 2)
+    #expect(parsed[0].title == "Swift Documentation")
+    #expect(parsed[0].url == "https://swift.org/documentation/")
+    #expect(parsed[1].title == "WebKit Docs")
   }
 }
 

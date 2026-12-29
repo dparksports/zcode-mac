@@ -23,6 +23,7 @@ let package = Package(
         .linkedFramework("ImageIO"),
         .linkedFramework("UniformTypeIdentifiers"),
         .linkedFramework("Network"),
+        .linkedFramework("WebKit"),
       ]
     ),
     .executableTarget(
