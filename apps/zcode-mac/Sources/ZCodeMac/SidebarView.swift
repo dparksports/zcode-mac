@@ -84,38 +84,31 @@ struct SidebarView: View {
       }
 
       // Middle Scrollable Task List & Projects Tree
-      List {
-        Section {
-          ForEach(viewModel.projects) { project in
-            projectGroup(project)
-          }
-
-          HStack(spacing: 12) {
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 6) {
+          // Task list Header (leading chevron + trailing Search & + actions, no duplicate macOS sidebar chevron)
+          HStack(spacing: 6) {
             Button {
-              viewModel.presentNewProjectSheet()
+              withAnimation(.easeInOut(duration: 0.14)) {
+                viewModel.toggleTaskListExpanded()
+              }
             } label: {
-              Label("New Project…", systemImage: "folder.badge.plus")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+              HStack(spacing: 5) {
+                Image(systemName: viewModel.isTaskListExpanded ? "chevron.down" : "chevron.right")
+                  .font(.system(size: 9.5, weight: .semibold))
+                  .foregroundStyle(.tertiary)
+                  .frame(width: 10)
+                Text("Task list")
+                  .font(.system(size: 11.5, weight: .semibold))
+                  .foregroundStyle(.secondary)
+              }
+              .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .help(viewModel.isTaskListExpanded ? "Collapse Task list" : "Expand Task list")
 
-            Button {
-              viewModel.openWorkspacePanel()
-            } label: {
-              Label("Open Folder…", systemImage: "folder")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-          }
-          .padding(.top, 2)
-        } header: {
-          HStack(spacing: 8) {
-            Text("Task list")
-              .font(.system(size: 11.5, weight: .semibold))
-              .foregroundStyle(.secondary)
             Spacer()
+
             Button {
               viewModel.showSidebarSearch.toggle()
               if !viewModel.showSidebarSearch {
@@ -125,6 +118,8 @@ struct SidebarView: View {
               Image(systemName: "magnifyingglass")
                 .font(.system(size: 11))
                 .foregroundStyle(viewModel.showSidebarSearch ? Color.accentColor : .secondary)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Search tasks")
@@ -155,15 +150,87 @@ struct SidebarView: View {
               Image(systemName: "plus")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(.secondary)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
             .help("Add Project or New Task")
           }
-        }
+          .padding(.top, 6)
 
-        // Bottom Collapsible "Tasks" Category (unassigned / ~/.zcode/workspace/default, matching ZCode 4.2.0)
-        Section {
+          if viewModel.isTaskListExpanded {
+            ForEach(viewModel.projects) { project in
+              projectGroup(project)
+            }
+
+            HStack(spacing: 12) {
+              Button {
+                viewModel.presentNewProjectSheet()
+              } label: {
+                Label("New Project…", systemImage: "folder.badge.plus")
+                  .font(.system(size: 12))
+                  .foregroundStyle(.secondary)
+              }
+              .buttonStyle(.plain)
+
+              Button {
+                viewModel.openWorkspacePanel()
+              } label: {
+                Label("Open Folder…", systemImage: "folder")
+                  .font(.system(size: 12))
+                  .foregroundStyle(.secondary)
+              }
+              .buttonStyle(.plain)
+            }
+            .padding(.top, 4)
+            .padding(.bottom, 6)
+          }
+
+          Divider()
+            .opacity(0.4)
+            .padding(.vertical, 2)
+
+          // Bottom Collapsible "Tasks" Category (unassigned / ~/.zcode/workspace/default, matching ZCode 4.2.0)
+          HStack(spacing: 6) {
+            Button {
+              withAnimation(.easeInOut(duration: 0.14)) {
+                viewModel.toggleTasksSectionExpanded()
+              }
+            } label: {
+              HStack(spacing: 5) {
+                Image(systemName: viewModel.isTasksSectionExpanded ? "chevron.down" : "chevron.right")
+                  .font(.system(size: 9.5, weight: .semibold))
+                  .foregroundStyle(.tertiary)
+                  .frame(width: 10)
+                Text("Tasks")
+                  .font(.system(size: 11.5, weight: .semibold))
+                  .foregroundStyle(.secondary)
+                if !viewModel.unassignedTasks.isEmpty {
+                  Text("\(viewModel.unassignedTasks.count)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+                }
+              }
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            Button {
+              viewModel.startNewUnassignedTask()
+            } label: {
+              Image(systemName: "square.and.pencil")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("New Task (unassigned)")
+          }
+
           if viewModel.isTasksSectionExpanded {
             let unassigned = viewModel.unassignedTasks
             if unassigned.isEmpty {
@@ -191,44 +258,10 @@ struct SidebarView: View {
               }
             }
           }
-        } header: {
-          HStack(spacing: 6) {
-            Button {
-              viewModel.toggleTasksSectionExpanded()
-            } label: {
-              HStack(spacing: 5) {
-                Image(systemName: viewModel.isTasksSectionExpanded ? "chevron.down" : "chevron.right")
-                  .font(.system(size: 9.5, weight: .semibold))
-                  .foregroundStyle(.tertiary)
-                  .frame(width: 10)
-                Text("Tasks")
-                  .font(.system(size: 11.5, weight: .semibold))
-                  .foregroundStyle(.secondary)
-                if !viewModel.unassignedTasks.isEmpty {
-                  Text("\(viewModel.unassignedTasks.count)")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-                    .monospacedDigit()
-                }
-              }
-              .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            Spacer()
-            Button {
-              viewModel.startNewUnassignedTask()
-            } label: {
-              Image(systemName: "square.and.pencil")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("New Task (unassigned)")
-          }
         }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
       }
-      .listStyle(.sidebar)
-      .scrollContentBackground(.hidden)
       .background(ZCodeTheme.sidebarBackground(colorScheme))
 
       Divider()

@@ -210,6 +210,7 @@ public final class AppViewModel {
   public var tasks: [TaskRecord] = []
   public var tasksByWorkspace: [String: [TaskRecord]] = [:]
   public var expandedProjectPaths: Set<String> = []
+  public var isTaskListExpanded: Bool = true
   public var isTasksSectionExpanded: Bool = true
   public var selectedTaskID: String?
   public var subagentRuns: [SubagentRunRecord] = []
@@ -313,6 +314,12 @@ public final class AppViewModel {
       self.interfaceZoom = savedZoom
     } else {
       self.interfaceZoom = .z100
+    }
+
+    if defaults.object(forKey: "zcode.mac.taskListExpanded") != nil {
+      self.isTaskListExpanded = defaults.bool(forKey: "zcode.mac.taskListExpanded")
+    } else {
+      self.isTaskListExpanded = true
     }
 
     if defaults.object(forKey: "zcode.mac.tasksSectionExpanded") != nil {
@@ -878,6 +885,11 @@ public final class AppViewModel {
       registeredProjectPaths: Set(projects.map(\.rootPath)),
       filter: sidebarFilter
     )
+  }
+
+  public func toggleTaskListExpanded() {
+    isTaskListExpanded.toggle()
+    defaults.set(isTaskListExpanded, forKey: "zcode.mac.taskListExpanded")
   }
 
   public func toggleTasksSectionExpanded() {
