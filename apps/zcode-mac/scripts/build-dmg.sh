@@ -35,6 +35,12 @@ if [ -d "$PLUGIN_ICONS_SRC" ]; then
   cp -R "$PLUGIN_ICONS_SRC" "$APP_BUNDLE/Contents/Resources/PluginIcons"
 fi
 
+# Copy bundled activeTab-only MV3 browser extension into Contents/Resources/BrowserExtension
+BROWSER_EXT_SRC="$PKG_DIR/Resources/BrowserExtension"
+if [ -d "$BROWSER_EXT_SRC" ]; then
+  cp -R "$BROWSER_EXT_SRC" "$APP_BUNDLE/Contents/Resources/BrowserExtension"
+fi
+
 # Generate native AppIcon.icns from ZCode's 1024x1024 logo
 if [ -f "$ICON_SRC" ]; then
   ICONSET_DIR="$DIST_DIR/AppIcon.iconset"

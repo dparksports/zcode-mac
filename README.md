@@ -7,9 +7,10 @@
 **ZCode Native** is a streamlined, pure-Swift macOS fork of **ZCode**:
 
 1. **Native Swift 6 macOS App (`ZCode Native`)** — zero Electron, zero Chromium, zero external `node` dependency, `0` external Swift packages (**~3.2 MB** unpacked `.app`, **~2.1 MB** `.dmg`).
-2. **Pure Swift Multi-Turn Agent & Native Auth** — `URLSession` SSE streaming (`Anthropic` + `OpenAI/Z.AI/BigModel`), native browser OAuth + Coding Plan PATs, read-only `CryptoKit` import from `~/.zcode/v2/credentials.json`, inline mid-session model switching, native block Markdown rendering, and 7 built-in workspace tools (`Read`, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, `Bash`).
+2. **Pure Swift Multi-Turn Agent & Native Auth** — `URLSession` SSE streaming (`Anthropic` + `OpenAI/Z.AI/BigModel`), native browser OAuth + Coding Plan PATs, read-only `CryptoKit` import from `~/.zcode/v2/credentials.json`, inline mid-session model switching, native block Markdown rendering, and 9 built-in workspace tools (`Read` incl. PDFKit/Vision OCR, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, `Bash`, `WebSearch`, `WebFetch`).
 3. **Native `Token Saver` Runtime** — built-in output compaction & error hydration, structural outlining, disjoint-path parallel scheduling, `≤1 KB` workspace layout snapshotting, and 5-minute cache-TTL `microcompact`.
 4. **Mobile Remote Control** — dual-mode remote monitoring & control (**Official ZCode Cloud Relay** default for anywhere access + **Local LAN / Tailscale** companion server) with QR pairing; see [Mobile Remote Control Guide](docs/mobile-remote-control.md).
+5. **Privacy-First Web Access & Browser Control** — built-in `WebSearch`/`WebFetch` plus a visible **`Browser: Closed` / `Browser: Open`** composer toggle with an **Ephemeral `WKWebView` Reader** and a default-closed **`activeTab`-only extension bridge**; see [Web Access & Browser Privacy Guide](docs/web-access-and-privacy.md).
 
 Licensed under **Apache License 2.0** ([LICENSE](LICENSE)) · Releases: [dparksports/zode-native](https://github.com/dparksports/zode-native/releases)
 
@@ -25,6 +26,22 @@ By replacing Electron (`240 MB` Chromium + 4 helper processes) and `node_modules
 - **Zero Chromium / Node helper overhead**: Native 3-column `NavigationSplitView`, `URLSession` SSE streaming, Keychain-backed credentials (`Security.framework`), system `/usr/lib/libsqlite3.dylib` for `~/.zcode/`, and direct Darwin `forkpty` terminal sessions.
 - **Zero migration**: Reads `~/.zcode/v2/setting.json`, `~/.zcode/v2/tasks-index.sqlite` (read-only), `~/.zcode/cli/db/db.sqlite` (read-only), and `~/.zcode/cli/rollout/model-io-*.jsonl` telemetry, while storing native sessions in `~/.zcode/native/sessions.sqlite`.
 - **Clean Apple Silicon signing**: Built and verified with `codesign --force --deep --sign -` + `codesign --verify --deep --strict` in [apps/zcode-mac/scripts/build-dmg.sh](apps/zcode-mac/scripts/build-dmg.sh).
+
+---
+
+## Privacy-First Web Access & Browser Control
+
+![The Browser Door: Closed by Default](docs/assets/browser-privacy-door.png)
+
+By default, **agents cannot see what you browse, read your history, or peek at your open tabs**. The chat composer shows a live **`Browser: Closed` / `Browser: Open`** toggle giving you two zero-bypass ways to share a page only when you choose:
+
+- **Ephemeral In-App Reader** *(recommended, zero setup)* — private `WKWebView` (`nonPersistent()`) inside `ZCode Native` that wipes cookies & cache automatically on close without touching Brave/Chrome/Safari settings.
+- **`activeTab`-Only Companion Extension Bridge** — closed-by-default `127.0.0.1` port with a fresh **256-bit random token**, **5-minute idle auto-close**, and no background worker or `<all_urls>` permissions.
+- **Native `WebSearch` & `WebFetch`** — fast read-only search/fetch with safe `URL + Title` fallback when AppleScript JS is turned off.
+
+Read the full comparison against `4.2.0` and setup guide in **[Web Access & Browser Privacy Guide](docs/web-access-and-privacy.md)**.
+
+![What's at Stake: Broad Browser Bridge vs. ZCode Native](docs/assets/browser-security-comparison.png)
 
 ---
 

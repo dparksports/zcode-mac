@@ -1899,6 +1899,41 @@ struct ZCodeCoreTests {
     #expect(!installed.isEmpty) // Safari is always present on macOS
   }
 
+  @Test("BrowserExtensionBridge is closed by default, mints unique tokens, validates auth, and closes cleanly")
+  func browserExtensionBridgeLifecycleAndSecurity() async throws {
+    let bridge = BrowserExtensionBridge()
+    let initial = await bridge.status
+    #expect(!initial.isOpen)
+    #expect(initial.port == nil)
+
+    let opened = try await bridge.open(idleTimeoutSeconds: 60)
+    #expect(opened.isOpen)
+    let port = try #require(opened.port)
+    let token = try #require(opened.sessionToken)
+    #expect(port > 0)
+    #expect(token.count == 64)
+    #expect(BrowserExtensionBridge.constantTimeEquals(token, token))
+    #expect(!BrowserExtensionBridge.constantTimeEquals(token, "wrong"))
+
+    // Rejects unauthorized requests
+    let unauthURL = try #require(URL(string: "http://127.0.0.1:\(port)/status"))
+    let (_, unauthResp) = try await URLSession.shared.data(from: unauthURL)
+    #expect((unauthResp as? HTTPURLResponse)?.statusCode == 401)
+
+    // Accepts authorized /status
+    var authReq = URLRequest(url: unauthURL)
+    authReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    let (statusData, statusResp) = try await URLSession.shared.data(for: authReq)
+    #expect((statusResp as? HTTPURLResponse)?.statusCode == 200)
+    #expect((String(data: statusData, encoding: .utf8) ?? "").contains("activeTab-only"))
+
+    await bridge.close()
+    let closed = await bridge.status
+    #expect(!closed.isOpen)
+    #expect(closed.port == nil)
+    #expect(closed.sessionToken == nil)
+  }
+
   @Test("NativeImageOCR extracts text from PNG, supports Read tool, and transcodes TIFF to JPEG for Vision Supervisor")
   func nativeImageOCRExtractionAndVisionTranscode() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-img-ocr-\(UUID().uuidString)")

@@ -101,12 +101,23 @@ public struct BrowserTabSnapshot: Sendable, Equatable {
   public let url: String
   public let title: String
   public let text: String
+  public let jsAccessEnabled: Bool
+  public let note: String?
 
-  public init(browser: InstalledBrowser, url: String, title: String, text: String) {
+  public init(
+    browser: InstalledBrowser,
+    url: String,
+    title: String,
+    text: String,
+    jsAccessEnabled: Bool = true,
+    note: String? = nil
+  ) {
     self.browser = browser
     self.url = url
     self.title = title
     self.text = text
+    self.jsAccessEnabled = jsAccessEnabled
+    self.note = note
   }
 }
 
@@ -223,7 +234,28 @@ public enum NativeWebTools {
         throw NativeWebError.browserNotInstalled("any supported browser")
       }
       let snap = try readActiveBrowserTab(browser: browser, maxBytes: maxBytes)
-      return "Browser Tab (\(browser.displayName))\nTitle: \(snap.title)\nURL: \(snap.url)\n\n\(snap.text)"
+      if snap.jsAccessEnabled {
+        return "Browser Tab (\(browser.displayName))\nTitle: \(snap.title)\nURL: \(snap.url)\n\n\(snap.text)"
+      }
+      // Graceful fallback: AppleScript JS is turned off, so read public URL via URLSession without touching browser settings.
+      var lines: [String] = [
+        "Browser Tab (\(browser.displayName) — tab JS door is closed)",
+        "Title: \(snap.title)",
+        "URL: \(snap.url)",
+      ]
+      if let note = snap.note, !note.isEmpty {
+        lines.append("\nNote: \(note)")
+      }
+      if let targetURL = URL(string: snap.url),
+        let scheme = targetURL.scheme?.lowercased(),
+        scheme == "http" || scheme == "https",
+        let fetched = try? await Self.fetch(urlString: snap.url, maxBytes: maxBytes, openInBrowser: false, useBrowserTab: false)
+      {
+        lines.append("\n--- Public Page Fetch (no browser access needed) ---\n\(fetched)")
+      } else {
+        lines.append("\nTo share a private or JS-rendered page safely, use the composer's \"Browser: Closed\" toggle to open the Ephemeral In-App Reader or the activeTab-only extension bridge.")
+      }
+      return lines.joined(separator: "\n")
     }
 
     let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -319,8 +351,15 @@ public enum NativeWebTools {
         set t to current tab of front window
         set u to URL of t
         set ttl to name of t
-        set txt to do JavaScript "document.body ? document.body.innerText : ''" in t
-        return u & linefeed & ttl & linefeed & "---ZCODE-TAB-SEP---" & linefeed & txt
+        set jsOk to "1"
+        set txt to ""
+        try
+          set txt to do JavaScript "document.body ? document.body.innerText : ''" in t
+        on error errMsg
+          set jsOk to "0"
+          set txt to errMsg
+        end try
+        return u & linefeed & ttl & linefeed & jsOk & linefeed & "---ZCODE-TAB-SEP---" & linefeed & txt
       end tell
       """
     case .arc:
@@ -330,8 +369,15 @@ public enum NativeWebTools {
         set t to active tab of front window
         set u to URL of t
         set ttl to title of t
-        set txt to execute t javascript "document.body ? document.body.innerText : ''"
-        return u & linefeed & ttl & linefeed & "---ZCODE-TAB-SEP---" & linefeed & txt
+        set jsOk to "1"
+        set txt to ""
+        try
+          set txt to execute t javascript "document.body ? document.body.innerText : ''"
+        on error errMsg
+          set jsOk to "0"
+          set txt to errMsg
+        end try
+        return u & linefeed & ttl & linefeed & jsOk & linefeed & "---ZCODE-TAB-SEP---" & linefeed & txt
       end tell
       """
     case .chrome, .brave, .edge:
@@ -341,8 +387,15 @@ public enum NativeWebTools {
         set t to active tab of front window
         set u to URL of t
         set ttl to title of t
-        set txt to execute t javascript "document.body ? document.body.innerText : ''"
-        return u & linefeed & ttl & linefeed & "---ZCODE-TAB-SEP---" & linefeed & txt
+        set jsOk to "1"
+        set txt to ""
+        try
+          set txt to execute t javascript "document.body ? document.body.innerText : ''"
+        on error errMsg
+          set jsOk to "0"
+          set txt to errMsg
+        end try
+        return u & linefeed & ttl & linefeed & jsOk & linefeed & "---ZCODE-TAB-SEP---" & linefeed & txt
       end tell
       """
     case .firefox:
@@ -369,12 +422,21 @@ public enum NativeWebTools {
     let combined = String(data: outData, encoding: .utf8) ?? ""
     let marker = "\n---ZCODE-TAB-SEP---\n"
     let parts = combined.components(separatedBy: marker)
-    let headerLines = (parts.first ?? "").split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-    let url = headerLines.first.map(String.init) ?? ""
+    let headerLines = (parts.first ?? "").split(separator: "\n", omittingEmptySubsequences: false)
+    let url = headerLines.count > 0 ? String(headerLines[0]) : ""
     let title = headerLines.count > 1 ? String(headerLines[1]) : ""
+    let jsOk = headerLines.count > 2 ? String(headerLines[2]).trimmingCharacters(in: .whitespacesAndNewlines) == "1" : true
     let rawBody = parts.count > 1 ? parts[1] : ""
-    let body = clipUTF8(rawBody.trimmingCharacters(in: .whitespacesAndNewlines), maxBytes: max(512, maxBytes))
-    return BrowserTabSnapshot(browser: browser, url: url, title: title, text: body)
+    let trimmedBody = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+    if jsOk {
+      let body = clipUTF8(trimmedBody, maxBytes: max(512, maxBytes))
+      return BrowserTabSnapshot(browser: browser, url: url, title: title, text: body, jsAccessEnabled: true)
+    }
+    let menuPath = browser == .safari
+      ? "Develop → Allow JavaScript from Apple Events"
+      : "View → Developer → Allow JavaScript from Apple Events"
+    let note = "\(browser.displayName) has JavaScript from Apple Events turned off (safe default). Enable it temporarily only if needed (\(menuPath)), or use the composer's Ephemeral In-App Reader / activeTab-only extension bridge."
+    return BrowserTabSnapshot(browser: browser, url: url, title: title, text: "", jsAccessEnabled: false, note: note)
   }
 
   // MARK: - Pure HTML Parsing & Challenge Detection (Testable)

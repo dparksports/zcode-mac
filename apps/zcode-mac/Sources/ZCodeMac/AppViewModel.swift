@@ -136,6 +136,12 @@ public final class AppViewModel {
   public var localExtractionOnly: Bool = false
   public var preferredBrowser: InstalledBrowser?
   public var installedBrowsers: [InstalledBrowser] = []
+  public var showBrowserAccessPopover: Bool = false
+  public var showEphemeralReaderSheet: Bool = false
+  public var browserBridgeStatus: BrowserExtensionBridgeStatus = .closed
+  public var lastSharedBrowserTab: SharedBrowserTab?
+  let ephemeralReaderState = EphemeralWebReaderState(initialURL: "https://duckduckgo.com")
+  private let browserExtensionBridge = BrowserExtensionBridge()
   private let attachmentCache = AttachmentExtractionCache()
   public var pendingToolApproval: ToolApprovalRequest?
   public var turnLimitReachedTurns: Int?
@@ -1452,6 +1458,85 @@ public final class AppViewModel {
   public func setPreferredBrowser(_ browser: InstalledBrowser) {
     preferredBrowser = browser
     defaults.set(browser.rawValue, forKey: "zcode.mac.preferredBrowser")
+  }
+
+  // MARK: - Browser Door (Ephemeral Reader & Default-Closed Extension Bridge)
+
+  public var isBrowserDoorOpen: Bool {
+    browserBridgeStatus.isOpen || showEphemeralReaderSheet
+  }
+
+  public func openEphemeralReader(initialURL: String? = nil) {
+    if let initialURL, !initialURL.isEmpty {
+      ephemeralReaderState.urlText = initialURL
+    }
+    showBrowserAccessPopover = false
+    showEphemeralReaderSheet = true
+  }
+
+  public func closeEphemeralReader() {
+    showEphemeralReaderSheet = false
+  }
+
+  public func openBrowserExtensionBridge() {
+    Task { [weak self] in
+      guard let self else { return }
+      await self.browserExtensionBridge.setCallbacks(
+        onTabShared: { [weak self] tab in
+          Task { @MainActor in
+            self?.handleSharedBrowserTab(tab)
+          }
+        },
+        onStatusChange: { [weak self] newStatus in
+          Task { @MainActor in
+            self?.browserBridgeStatus = newStatus
+          }
+        }
+      )
+      do {
+        let opened = try await self.browserExtensionBridge.open()
+        self.browserBridgeStatus = opened
+      } catch {
+        self.statusBanner = "Unable to open browser bridge: \(error.localizedDescription)"
+      }
+    }
+  }
+
+  public func closeBrowserExtensionBridge() {
+    Task {
+      await browserExtensionBridge.close()
+      browserBridgeStatus = .closed
+    }
+  }
+
+  public func revealBrowserExtensionFolder() {
+    if let bundled = Bundle.main.url(forResource: "BrowserExtension", withExtension: nil) {
+      NSWorkspace.shared.activateFileViewerSelecting([bundled])
+      return
+    }
+    let fallback = URL(fileURLWithPath: selectedWorkspacePath)
+      .appendingPathComponent("apps/zcode-mac/Resources/BrowserExtension")
+    if FileManager.default.fileExists(atPath: fallback.path) {
+      NSWorkspace.shared.activateFileViewerSelecting([fallback])
+    } else {
+      statusBanner = "BrowserExtension folder not found in app bundle."
+    }
+  }
+
+  public func handleSharedBrowserTab(url: String, title: String, text: String) {
+    handleSharedBrowserTab(SharedBrowserTab(url: url, title: title, text: text))
+  }
+
+  public func handleSharedBrowserTab(_ tab: SharedBrowserTab) {
+    lastSharedBrowserTab = tab
+    let header = tab.title.isEmpty ? tab.url : "\(tab.title) (\(tab.url))"
+    let snippet = "<shared_browser_tab title=\"\(tab.title)\" url=\"\(tab.url)\">\n\(String(tab.text.prefix(16_000)))\n</shared_browser_tab>"
+    if composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      composerDraft.text = "Regarding \(header):\n\n\(snippet)"
+    } else {
+      composerDraft.text += "\n\n\(snippet)"
+    }
+    statusBanner = "Shared tab text added to composer: \(header)"
   }
 
   /// One-click resume when a turn reaches its configured step limit.

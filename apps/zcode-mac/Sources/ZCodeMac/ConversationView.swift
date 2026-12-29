@@ -370,6 +370,46 @@ private struct ComposerBarView: View {
               : "Auto: local OCR for screenshots & clean text PDFs; cloud vision model for photos & scanned PDFs. Click to use Local OCR only for this session."
           )
 
+          Button {
+            viewModel.showBrowserAccessPopover.toggle()
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: viewModel.isBrowserDoorOpen ? "lock.open.fill" : "lock.fill")
+                .font(.system(size: 10.5))
+              Text(viewModel.isBrowserDoorOpen ? "Browser: Open" : "Browser: Closed")
+                .font(.system(size: 11.5, weight: .medium))
+                .lineLimit(1)
+            }
+            .foregroundStyle(viewModel.isBrowserDoorOpen ? Color.orange : Color.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+              Capsule()
+                .fill(viewModel.isBrowserDoorOpen ? Color.orange.opacity(0.14) : Color.primary.opacity(0.05))
+            )
+          }
+          .buttonStyle(.plain)
+          .help(
+            viewModel.isBrowserDoorOpen
+              ? "Browser Door is open. Click to inspect or close immediately."
+              : "Browser Door is closed — agents cannot see what you browse. Click to open the Ephemeral Reader or temporary activeTab extension bridge."
+          )
+          .popover(isPresented: $viewModel.showBrowserAccessPopover, arrowEdge: .top) {
+            BrowserAccessPopoverView(viewModel: viewModel)
+          }
+          .sheet(isPresented: $viewModel.showEphemeralReaderSheet) {
+            EphemeralWebReaderSheet(
+              state: viewModel.ephemeralReaderState,
+              onShareText: { url, title, text in
+                viewModel.handleSharedBrowserTab(url: url, title: title, text: text)
+                viewModel.closeEphemeralReader()
+              },
+              onClose: {
+                viewModel.closeEphemeralReader()
+              }
+            )
+          }
+
           Spacer()
 
           // Coding Plan Usage Remaining Ring & Hover/Click Popover
@@ -1559,6 +1599,90 @@ private struct ContextUsagePopoverView: View {
     }
     .padding(14)
     .frame(width: 280)
+  }
+}
+
+private struct BrowserAccessPopoverView: View {
+  @Bindable var viewModel: AppViewModel
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 6) {
+        Image(systemName: viewModel.isBrowserDoorOpen ? "lock.open.fill" : "lock.fill")
+          .foregroundStyle(viewModel.isBrowserDoorOpen ? .orange : .green)
+        Text(viewModel.isBrowserDoorOpen ? "Browser Door is Open" : "Browser Door is Closed")
+          .font(.system(size: 13.5, weight: .semibold))
+        Spacer()
+      }
+
+      Text("By default, agents cannot see what you browse, read your history, or peek at your tabs. Choose how to share a page only when you need to:")
+        .font(.system(size: 11.5))
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+
+      Divider()
+
+      VStack(alignment: .leading, spacing: 6) {
+        Text("1. Ephemeral In-App Reader (Recommended)")
+          .font(.system(size: 12, weight: .semibold))
+        Text("Opens a private window inside ZCode Native. No browser settings changed; cookies & session are wiped automatically when closed.")
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
+        Button {
+          viewModel.openEphemeralReader()
+        } label: {
+          Label("Open Ephemeral Reader", systemImage: "safari")
+        }
+        .controlSize(.small)
+      }
+
+      Divider()
+
+      VStack(alignment: .leading, spacing: 6) {
+        Text("2. activeTab Extension Bridge (127.0.0.1)")
+          .font(.system(size: 12, weight: .semibold))
+        Text("Shares only the single tab you click in the helper extension. Bridge is closed by default and auto-closes after 5 min idle.")
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
+
+        if viewModel.browserBridgeStatus.isOpen,
+          let port = viewModel.browserBridgeStatus.port,
+          let token = viewModel.browserBridgeStatus.sessionToken
+        {
+          VStack(alignment: .leading, spacing: 4) {
+            Text("Listening on 127.0.0.1:\(port)")
+              .font(.system(size: 11, design: .monospaced))
+              .foregroundStyle(.orange)
+            HStack(spacing: 8) {
+              Button("Copy Token") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(token, forType: .string)
+              }
+              .controlSize(.small)
+              Button("Close Door Now") {
+                viewModel.closeBrowserExtensionBridge()
+              }
+              .buttonStyle(.borderedProminent)
+              .tint(.orange)
+              .controlSize(.small)
+            }
+          }
+        } else {
+          HStack(spacing: 8) {
+            Button("Open Door (5m auto-close)") {
+              viewModel.openBrowserExtensionBridge()
+            }
+            .controlSize(.small)
+            Button("Show Extension Folder") {
+              viewModel.revealBrowserExtensionFolder()
+            }
+            .controlSize(.small)
+          }
+        }
+      }
+    }
+    .padding(14)
+    .frame(width: 340)
   }
 }
 
