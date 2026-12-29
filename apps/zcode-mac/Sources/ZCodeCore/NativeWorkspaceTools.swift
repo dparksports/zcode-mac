@@ -327,44 +327,12 @@ public enum NativeWorkspaceTools {
       isReadOnly: false
     )
 
-    let webTools: [NativeToolDefinition] = [
-      NativeToolDefinition(
-        name: "WebSearch",
-        description: "Search the web without Node/Chromium. Returns compact title/URL/snippet results. If blocked by a CAPTCHA/challenge, set open_in_browser: true to open the search in the user's installed browser.",
-        parametersSchema: [
-          "type": .string("object"),
-          "properties": .object([
-            "query": .object(["type": .string("string"), "description": .string("Search query.")]),
-            "limit": .object(["type": .string("integer"), "description": .string("Max results to return (default 8, max 15).")]),
-            "open_in_browser": .object(["type": .string("boolean"), "description": .string("Open the search directly in the user's preferred installed macOS browser.")]),
-          ]),
-          "required": .array([.string("query")]),
-        ],
-        isReadOnly: true
-      ),
-      NativeToolDefinition(
-        name: "WebFetch",
-        description: "Fetch a web page (http/https) and return clean compact text, or read the user's active browser tab (use_browser_tab: true) for JS-rendered/signed-in pages via read-only AppleScript.",
-        parametersSchema: [
-          "type": .string("object"),
-          "properties": .object([
-            "url": .object(["type": .string("string"), "description": .string("Target http:// or https:// URL (optional when use_browser_tab is true).")]),
-            "max_bytes": .object(["type": .string("integer"), "description": .string("Max response text bytes (default 16000, max 64000).")]),
-            "open_in_browser": .object(["type": .string("boolean"), "description": .string("Open the URL in the user's preferred installed macOS browser.")]),
-            "use_browser_tab": .object(["type": .string("boolean"), "description": .string("Read the rendered text from the active tab of the user's installed browser via AppleScript.")]),
-          ]),
-          "required": .array([]),
-        ],
-        isReadOnly: true
-      ),
-    ]
-
     var result: [NativeToolDefinition]
     switch mode {
     case .plan:
-      result = readOnlyTools + webTools + [bashTool]
+      result = readOnlyTools + [bashTool]
     case .askBeforeChanges, .autonomous, .fullAccess:
-      result = readOnlyTools + webTools + mutationTools + [bashTool]
+      result = readOnlyTools + mutationTools + [bashTool]
     }
     if let allowedToolNames {
       result = result.filter { allowedToolNames.contains($0.name) }
@@ -424,8 +392,6 @@ public enum NativeWorkspaceTools {
           return .risky(reason: "Searches outside the active workspace (\(rawSub))")
         }
       }
-      return .readOnly
-    case "WebSearch", "WebFetch":
       return .readOnly
     case "Agent":
       let profile = NativeCapabilitiesStore.resolveSubagentProfile(named: args["subagent_type"] as? String)
@@ -515,7 +481,7 @@ public enum NativeWorkspaceTools {
   ) -> ScheduledToolCall {
     let args = request.parsedArguments
     switch request.name {
-    case "Read", "Outline", "Glob", "Grep", "WebSearch", "WebFetch":
+    case "Read", "Outline", "Glob", "Grep":
       return ScheduledToolCall(id: request.id, toolName: request.name, isReadOnly: true)
     case "Agent":
       let profile = NativeCapabilitiesStore.resolveSubagentProfile(named: args["subagent_type"] as? String)
@@ -588,41 +554,6 @@ public enum NativeWorkspaceTools {
         timeoutSeconds: TimeInterval(timeout)
       )
       return NativeToolExecutionResult(record: record, isError: (record.exitCode ?? 0) != 0)
-    case "WebSearch":
-      let query = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      let limit = (args["limit"] as? Int) ?? 8
-      let openInBrowser = (args["open_in_browser"] as? Bool) ?? false
-      let preferredBrowser = (UserDefaults(suiteName: "com.dparksports.zcode.mac") ?? .standard).string(forKey: "zcode.mac.preferredBrowser")
-      do {
-        let output = try await NativeWebTools.search(
-          query: query,
-          limit: limit,
-          openInBrowser: openInBrowser,
-          preferredBrowserRaw: preferredBrowser
-        )
-        return okResult(tool: "WebSearch", summary: query, raw: output, started: started)
-      } catch {
-        return errorResult(tool: "WebSearch", summary: query, message: error.localizedDescription, started: started)
-      }
-    case "WebFetch":
-      let urlStr = ((args["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      let maxBytes = (args["max_bytes"] as? Int) ?? (tokenMode == .saver ? 12_000 : 16_000)
-      let openInBrowser = (args["open_in_browser"] as? Bool) ?? false
-      let useBrowserTab = (args["use_browser_tab"] as? Bool) ?? false
-      let preferredBrowser = (UserDefaults(suiteName: "com.dparksports.zcode.mac") ?? .standard).string(forKey: "zcode.mac.preferredBrowser")
-      do {
-        let output = try await NativeWebTools.fetch(
-          urlString: urlStr,
-          maxBytes: maxBytes,
-          openInBrowser: openInBrowser,
-          useBrowserTab: useBrowserTab,
-          preferredBrowserRaw: preferredBrowser
-        )
-        let summary = useBrowserTab ? "active browser tab" : urlStr
-        return okResult(tool: "WebFetch", summary: summary, raw: output, started: started)
-      } catch {
-        return errorResult(tool: "WebFetch", summary: urlStr.isEmpty ? "active browser tab" : urlStr, message: error.localizedDescription, started: started)
-      }
     default:
       return errorResult(tool: request.name, summary: request.name, message: "Unknown tool '\(request.name)'.", started: started)
     }

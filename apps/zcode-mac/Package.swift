@@ -22,8 +22,6 @@ let package = Package(
         .linkedFramework("CoreGraphics"),
         .linkedFramework("ImageIO"),
         .linkedFramework("UniformTypeIdentifiers"),
-        .linkedFramework("Network"),
-        .linkedFramework("WebKit"),
       ]
     ),
     .executableTarget(

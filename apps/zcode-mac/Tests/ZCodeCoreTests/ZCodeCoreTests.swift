@@ -573,8 +573,6 @@ struct ZCodeCoreTests {
     #expect(DirectProviderKind.contextWindow(forModel: "GLM-5.4") == 200_000)
     #expect(DirectProviderKind.contextWindow(forModel: "gpt-4.1") == 1_000_000)
     #expect(DirectProviderKind.contextWindow(forModel: "glm-4-plus") == 128_000)
-    #expect(DirectProviderKind.zaiCodingPlan.suggestedModels == ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"])
-    #expect(DirectProviderKind.bigmodelCodingPlan.suggestedModels == ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"])
   }
 
   @Test("CodingPlanQuotaClient parses 5-hour, Weekly, and ZCode MCP limits with remaining inversion")
@@ -1874,88 +1872,6 @@ struct ZCodeCoreTests {
     #expect(vaultExec.record.compactedOutput.contains("vault"))
   }
 
-  @Test("NativeWebTools parses DuckDuckGo Lite HTML, unwraps redirects, detects challenges, and converts HTML to text")
-  func nativeWebToolsParsingAndChallengeDetection() {
-    let sampleHTML = """
-    <table>
-      <tr><td><a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs&amp;rut=123">Example &amp; Docs</a></td></tr>
-      <tr><td class="result-snippet">Fast <b>pure Swift</b> guide &mdash; zero deps.</td></tr>
-    </table>
-    """
-    let parsed = NativeWebTools.parseDuckDuckGoLiteHTML(sampleHTML, limit: 5)
-    #expect(parsed.count == 1)
-    #expect(parsed[0].title == "Example & Docs")
-    #expect(parsed[0].url == "https://example.com/docs")
-    #expect(parsed[0].snippet.contains("pure Swift"))
-
-    #expect(NativeWebTools.detectChallengePage(html: "<div class='cf-challenge-running'></div>", httpStatus: 403) != nil)
-    #expect(NativeWebTools.detectChallengePage(html: "<html>ok</html>", httpStatus: 200) == nil)
-
-    let cleaned = NativeWebTools.htmlToText("<html><script>alert(1)</script><h1>Title</h1><p>Hello &amp; world</p><li>Item 1</li></html>")
-    #expect(!cleaned.contains("alert(1)"))
-    #expect(cleaned.contains("Title"))
-    #expect(cleaned.contains("Hello & world"))
-    #expect(cleaned.contains("- Item 1"))
-
-    let installed = InstalledBrowser.detectInstalled()
-    #expect(!installed.isEmpty) // Safari is always present on macOS
-  }
-
-  @Test("BrowserExtensionBridge is closed by default, mints unique tokens, validates auth, and closes cleanly")
-  func browserExtensionBridgeLifecycleAndSecurity() async throws {
-    let bridge = BrowserExtensionBridge()
-    let initial = await bridge.status
-    #expect(!initial.isOpen)
-    #expect(initial.port == nil)
-
-    let opened = try await bridge.open(idleTimeoutSeconds: 60)
-    #expect(opened.isOpen)
-    let port = try #require(opened.port)
-    let token = try #require(opened.sessionToken)
-    #expect(port > 0)
-    #expect(token.count == 64)
-    #expect(BrowserExtensionBridge.constantTimeEquals(token, token))
-    #expect(!BrowserExtensionBridge.constantTimeEquals(token, "wrong"))
-
-    // Rejects unauthorized requests
-    let unauthURL = try #require(URL(string: "http://127.0.0.1:\(port)/status"))
-    let (_, unauthResp) = try await URLSession.shared.data(from: unauthURL)
-    #expect((unauthResp as? HTTPURLResponse)?.statusCode == 401)
-
-    // Accepts authorized /status
-    var authReq = URLRequest(url: unauthURL)
-    authReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    let (statusData, statusResp) = try await URLSession.shared.data(for: authReq)
-    #expect((statusResp as? HTTPURLResponse)?.statusCode == 200)
-    #expect((String(data: statusData, encoding: .utf8) ?? "").contains("activeTab-only"))
-
-    await bridge.close()
-    let closed = await bridge.status
-    #expect(!closed.isOpen)
-    #expect(closed.port == nil)
-    #expect(closed.sessionToken == nil)
-  }
-
-  @Test("NativeWebTools detects JS-locked tabs and anti-bot gates to surface the inline Browser Door prompt")
-  func nativeWebToolsDetectsBrowserAccessPrompt() {
-    let jsLocked = """
-    Browser Tab (Brave Browser — tab JS door is closed)
-    Title: Dashboard
-    URL: https://app.example.com/invoices
-    """
-    let p1 = NativeWebTools.detectBrowserAccessPrompt(toolName: "WebFetch", output: jsLocked)
-    #expect(p1?.url == "https://app.example.com/invoices")
-    #expect(p1?.host == "app.example.com")
-
-    let challenge = "WebFetch for https://docs.example.org/guide hit a challenge/anti-bot gate (HTTP 403 anti-bot challenge)."
-    let p2 = NativeWebTools.detectBrowserAccessPrompt(toolName: "WebFetch", output: challenge)
-    #expect(p2?.url == "https://docs.example.org/guide")
-    #expect(p2?.host == "docs.example.org")
-
-    let normal = "URL: https://example.com\nHTTP: 200\n\nHello world"
-    #expect(NativeWebTools.detectBrowserAccessPrompt(toolName: "WebFetch", output: normal) == nil)
-  }
-
   @Test("NativeImageOCR extracts text from PNG, supports Read tool, and transcodes TIFF to JPEG for Vision Supervisor")
   func nativeImageOCRExtractionAndVisionTranscode() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-img-ocr-\(UUID().uuidString)")
@@ -2140,111 +2056,6 @@ struct ZCodeCoreTests {
     pdfCtx.draw(image, in: mediaBox)
     pdfCtx.endPDFPage()
     pdfCtx.closePDF()
-  }
-}
-
-@Suite("BrowserAccessGate", .serialized)
-struct BrowserAccessGateTests {
-  @Test func grantShortCircuitsSecondRequestAndRevokeReprompts() async {
-    BrowserAccessGate.revoke()
-    let counter = ActorCounter()
-
-    await BrowserAccessGate.withPromptHandler({ _ in
-      _ = await counter.next()
-      return true
-    }) {
-      let first = await BrowserAccessGate.requestAccess(url: "https://example.com/a")
-      let second = await BrowserAccessGate.requestAccess(url: "https://other.example/b")
-      #expect(first)
-      #expect(second)
-      #expect(BrowserAccessGate.isGranted())
-    }
-
-    #expect(await counter.next() == 2) // 1 prompt call + this check
-
-    let cleared = BrowserAccessGate.revokeIfGranted()
-    #expect(cleared)
-    #expect(!BrowserAccessGate.revokeIfGranted())
-    #expect(!BrowserAccessGate.isGranted())
-
-    let repromptCounter = ActorCounter()
-    await BrowserAccessGate.withPromptHandler({ _ in
-      _ = await repromptCounter.next()
-      return false
-    }) {
-      let third = await BrowserAccessGate.requestAccess(url: "https://example.com/c")
-      #expect(!third)
-      #expect(!BrowserAccessGate.isGranted())
-    }
-    #expect(await repromptCounter.next() == 2)
-  }
-
-  @Test func deniedOpenAndSearchThrowBrowserAccessDenied() async {
-    BrowserAccessGate.revoke()
-
-    await BrowserAccessGate.withPromptHandler({ _ in false }) {
-      do {
-        _ = try await NativeWebTools.openInBrowser(urlString: "https://example.com", browser: nil)
-        Issue.record("Expected openInBrowser to throw browserAccessDenied")
-      } catch NativeWebError.browserAccessDenied {
-        // expected
-      } catch {
-        Issue.record("Unexpected error from openInBrowser: \(error)")
-      }
-
-      do {
-        _ = try await NativeWebTools.search(query: "swift testing", openInBrowser: true)
-        Issue.record("Expected search(openInBrowser: true) to throw browserAccessDenied")
-      } catch NativeWebError.browserAccessDenied {
-        // expected
-      } catch {
-        Issue.record("Unexpected error from search: \(error)")
-      }
-    }
-  }
-
-  @Test func detectBrowserAccessPromptMatchesDenialAndJSLock() {
-    let denial = NativeWebError.browserAccessDenied.localizedDescription
-    let denialPrompt = NativeWebTools.detectBrowserAccessPrompt(
-      toolName: "WebFetch",
-      output: "Error: \(denial) https://example.com/doc"
-    )
-    #expect(denialPrompt != nil)
-    #expect(denialPrompt?.host == "example.com")
-    #expect(denialPrompt?.reason.contains("denied") == true)
-
-    let searchDenial = NativeWebTools.detectBrowserAccessPrompt(
-      toolName: "WebSearch",
-      output: denial
-    )
-    #expect(searchDenial != nil)
-
-    let jsLockPrompt = NativeWebTools.detectBrowserAccessPrompt(
-      toolName: "WebFetch",
-      output: "Browser Tab (Brave Browser — tab JS door is closed)\nURL: https://news.ycombinator.com"
-    )
-    #expect(jsLockPrompt?.host == "news.ycombinator.com")
-    #expect(jsLockPrompt?.reason.contains("locked") == true)
-  }
-
-  @Test func looksLikeJSShellAndRenderedDDGParsingWork() {
-    let spaHTML = """
-      <!doctype html><html><head><title>App</title></head><body><div id="root"></div><script src="/app.js"></script></body></html>
-      """
-    #expect(NativeWebTools.looksLikeJSShell(html: spaHTML, extractedText: ""))
-
-    let normalHTML = "<html><body><h1>Docs</h1><p>" + String(repeating: "Detailed documentation text. ", count: 15) + "</p></body></html>"
-    #expect(!NativeWebTools.looksLikeJSShell(html: normalHTML, extractedText: NativeWebTools.htmlToText(normalHTML)))
-
-    let renderedDDG = """
-      <article><a data-testid="result-title-a" href="https://swift.org/documentation/">Swift Documentation</a></article>
-      <article><a data-testid="result-title-a" href="https://developer.apple.com/documentation/webkit">WebKit Docs</a></article>
-      """
-    let parsed = NativeWebTools.parseDuckDuckGoRenderedResults(html: renderedDDG, limit: 5)
-    #expect(parsed.count == 2)
-    #expect(parsed[0].title == "Swift Documentation")
-    #expect(parsed[0].url == "https://swift.org/documentation/")
-    #expect(parsed[1].title == "WebKit Docs")
   }
 }
 

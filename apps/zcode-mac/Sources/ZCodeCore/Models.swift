@@ -440,8 +440,7 @@ public enum DirectProviderKind: String, Codable, Sendable, CaseIterable, Identif
   public var suggestedModels: [String] {
     switch self {
     case .zaiCodingPlan, .bigmodelCodingPlan:
-      // Matches 4.2.0 canonical top-3 executable GLM models (older IDs remain reachable via /model <id>).
-      return ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"]
+      return ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash", "GLM-5.1", "GLM-4.7"]
     case .anthropic:
       return ["claude-sonnet-4-20250514", "claude-opus-4-20250514", "claude-3-7-sonnet-latest"]
     case .openAICompatible:
@@ -685,7 +684,7 @@ public enum ToolSummaryCategory: String, Codable, Hashable, Sendable {
   public static func category(forToolName name: String) -> ToolSummaryCategory {
     switch name {
     case "Bash": return .run
-    case "Read", "Outline", "Glob", "Grep", "WebSearch", "WebFetch": return .explore
+    case "Read", "Outline", "Glob", "Grep": return .explore
     case "Edit", "Write": return .change
     case "Agent": return .subagent
     default: return .other

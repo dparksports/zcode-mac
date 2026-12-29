@@ -217,10 +217,6 @@ private struct ComposerBarView: View {
         toolApprovalCard(approval)
       }
 
-      if let browserPrompt = viewModel.pendingBrowserAccessPrompt {
-        browserAccessPromptCard(browserPrompt)
-      }
-
       if let turns = viewModel.turnLimitReachedTurns {
         turnLimitBanner(turns: turns)
       } else if let loopNotice = viewModel.loopDetectedNotice {
@@ -373,66 +369,6 @@ private struct ComposerBarView: View {
               ? "Local OCR only (this session): extracts text on-device with Apple Vision/PDFKit — zero image bytes sent to cloud. Click to switch back to Auto Vision."
               : "Auto: local OCR for screenshots & clean text PDFs; cloud vision model for photos & scanned PDFs. Click to use Local OCR only for this session."
           )
-
-          Button {
-            viewModel.showBrowserAccessPopover.toggle()
-          } label: {
-            HStack(spacing: 4) {
-              Image(
-                systemName: viewModel.isBrowserDoorOpen
-                  ? "lock.open.fill"
-                  : (viewModel.browserJustLocked ? "checkmark.shield.fill" : "lock.fill")
-              )
-              .font(.system(size: 10.5))
-              Text(
-                viewModel.isBrowserDoorOpen
-                  ? "Browser: Open"
-                  : (viewModel.browserJustLocked ? "Browser: Closed ✓" : "Browser: Closed")
-              )
-              .font(.system(size: 11.5, weight: .medium))
-              .lineLimit(1)
-            }
-            .foregroundStyle(
-              viewModel.isBrowserDoorOpen
-                ? Color.orange
-                : (viewModel.browserJustLocked
-                  ? Color.green
-                  : (viewModel.pendingBrowserAccessPrompt != nil ? Color.accentColor : Color.secondary))
-            )
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(
-              Capsule()
-                .fill(
-                  viewModel.isBrowserDoorOpen
-                    ? Color.orange.opacity(0.14)
-                    : (viewModel.browserJustLocked
-                      ? Color.green.opacity(0.14)
-                      : (viewModel.pendingBrowserAccessPrompt != nil ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05)))
-                )
-            )
-          }
-          .buttonStyle(.plain)
-          .help(
-            viewModel.isBrowserDoorOpen
-              ? "Browser Door is open. Click to inspect or close immediately."
-              : "Browser Door is closed — agents cannot see what you browse. Click to open the Ephemeral Reader or temporary activeTab extension bridge."
-          )
-          .popover(isPresented: $viewModel.showBrowserAccessPopover, arrowEdge: .top) {
-            BrowserAccessPopoverView(viewModel: viewModel)
-          }
-          .sheet(isPresented: $viewModel.showEphemeralReaderSheet) {
-            EphemeralWebReaderSheet(
-              state: viewModel.ephemeralReaderState,
-              onShareText: { url, title, text in
-                viewModel.closeEphemeralReader()
-                viewModel.handleSharedBrowserTab(url: url, title: title, text: text, autoSendIfIdle: true)
-              },
-              onClose: {
-                viewModel.closeEphemeralReader()
-              }
-            )
-          }
 
           Spacer()
 
@@ -615,57 +551,6 @@ private struct ComposerBarView: View {
     .padding(.horizontal, 20)
     .padding(.vertical, 14)
     .background(ZCodeTheme.canvasBackground(colorScheme))
-  }
-
-  private func browserAccessPromptCard(_ prompt: PendingBrowserAccessPrompt) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 6) {
-        Image(systemName: "lock.shield")
-          .foregroundStyle(Color.accentColor)
-        Text("This page needs a private reader")
-          .font(.system(size: 12.5, weight: .semibold))
-        Spacer()
-        Button {
-          viewModel.dismissBrowserAccessPrompt()
-        } label: {
-          Image(systemName: "xmark")
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(.secondary)
-        }
-        .buttonStyle(.plain)
-      }
-
-      Text("\(prompt.host): \(prompt.reason)")
-        .font(.system(size: 11.5))
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-
-      HStack(spacing: 8) {
-        Button {
-          viewModel.openEphemeralReader(initialURL: prompt.url)
-        } label: {
-          Label("Read Privately Here", systemImage: "safari")
-        }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
-
-        Button("Share From My Browser") {
-          viewModel.showBrowserAccessPopover = true
-        }
-        .controlSize(.small)
-
-        Spacer()
-      }
-    }
-    .padding(11)
-    .background(
-      RoundedRectangle(cornerRadius: 10)
-        .fill(Color.accentColor.opacity(0.08))
-        .overlay(
-          RoundedRectangle(cornerRadius: 10)
-            .strokeBorder(Color.accentColor.opacity(0.32), lineWidth: 1)
-        )
-    )
   }
 
   private func toolApprovalCard(_ approval: ToolApprovalRequest) -> some View {
@@ -1326,8 +1211,6 @@ private struct ToolCallDisclosureCard: View {
     case "Read": return "doc.text"
     case "Glob": return "folder.badge.magnifyingglass"
     case "Grep": return "magnifyingglass"
-    case "WebSearch": return "magnifyingglass.circle"
-    case "WebFetch": return "globe"
     case "Edit": return "pencil.line"
     case "Write": return "square.and.pencil"
     case "Agent": return "cpu"
@@ -1674,133 +1557,6 @@ private struct ContextUsagePopoverView: View {
     }
     .padding(14)
     .frame(width: 280)
-  }
-}
-
-private struct BrowserAccessPopoverView: View {
-  @Bindable var viewModel: AppViewModel
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      HStack(spacing: 6) {
-        Image(systemName: viewModel.isBrowserDoorOpen ? "lock.open.fill" : "lock.fill")
-          .foregroundStyle(viewModel.isBrowserDoorOpen ? .orange : .green)
-        Text(viewModel.isBrowserDoorOpen ? "Browser Door is Open" : "Browser Door is Closed")
-          .font(.system(size: 13.5, weight: .semibold))
-        Spacer()
-      }
-
-      Text("By default, agents cannot see what you browse, read your history, or peek at your tabs. Choose how to share a page only when you need to:")
-        .font(.system(size: 11.5))
-        .foregroundStyle(.secondary)
-        .fixedSize(horizontal: false, vertical: true)
-
-      if viewModel.isBrowserAccessTaskGranted {
-        HStack(spacing: 8) {
-          VStack(alignment: .leading, spacing: 2) {
-            Text("Task Browser Access is Unlocked")
-              .font(.system(size: 11.5, weight: .semibold))
-              .foregroundStyle(.orange)
-            Text("Agent can open or read browser tabs until this task ends.")
-              .font(.system(size: 10.5))
-              .foregroundStyle(.secondary)
-          }
-          Spacer()
-          Button("Lock Door Now") {
-            viewModel.lockBrowserAccessNow()
-          }
-          .buttonStyle(.borderedProminent)
-          .tint(.orange)
-          .controlSize(.small)
-        }
-        .padding(8)
-        .background(
-          RoundedRectangle(cornerRadius: 8)
-            .fill(Color.orange.opacity(0.10))
-            .overlay(
-              RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
-            )
-        )
-      }
-
-      Divider()
-
-      VStack(alignment: .leading, spacing: 6) {
-        Text("1. Ephemeral In-App Reader (Recommended)")
-          .font(.system(size: 12, weight: .semibold))
-        Text("Opens a private window inside ZCode Native. No browser settings changed; cookies & session are wiped automatically when closed.")
-          .font(.system(size: 11))
-          .foregroundStyle(.secondary)
-        Button {
-          viewModel.openEphemeralReader()
-        } label: {
-          Label("Open Ephemeral Reader", systemImage: "safari")
-        }
-        .controlSize(.small)
-      }
-
-      Divider()
-
-      VStack(alignment: .leading, spacing: 6) {
-        Text("2. activeTab Extension Bridge (127.0.0.1)")
-          .font(.system(size: 12, weight: .semibold))
-        Text("Shares only the single tab you click in the helper extension. Bridge is closed by default and auto-closes after 5 min idle.")
-          .font(.system(size: 11))
-          .foregroundStyle(.secondary)
-
-        if viewModel.browserBridgeStatus.isOpen,
-          let port = viewModel.browserBridgeStatus.port,
-          let token = viewModel.browserBridgeStatus.sessionToken
-        {
-          VStack(alignment: .leading, spacing: 6) {
-            Text("Listening on 127.0.0.1:\(port) (auto-closes in 5m)")
-              .font(.system(size: 11, design: .monospaced))
-              .foregroundStyle(.orange)
-            HStack(spacing: 8) {
-              Button("Copy Pairing Code") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString("\(port):\(token)", forType: .string)
-              }
-              .controlSize(.small)
-              Button("Close Door Now") {
-                viewModel.closeBrowserExtensionBridge()
-              }
-              .buttonStyle(.borderedProminent)
-              .tint(.orange)
-              .controlSize(.small)
-            }
-          }
-        } else {
-          VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-              Button("Open Door (5m auto-close)") {
-                viewModel.openBrowserExtensionBridge()
-              }
-              .controlSize(.small)
-              Button("Show Extension Folder") {
-                viewModel.revealBrowserExtensionFolder()
-              }
-              .controlSize(.small)
-            }
-
-            DisclosureGroup("First time? Show 2-step setup", isExpanded: $viewModel.showExtensionSetupSteps) {
-              VStack(alignment: .leading, spacing: 3) {
-                Text("1. Open brave://extensions (or chrome://extensions) and enable Developer mode.")
-                Text("2. Click Load unpacked and select the BrowserExtension folder above.")
-              }
-              .font(.system(size: 10.5))
-              .foregroundStyle(.secondary)
-              .padding(.top, 4)
-            }
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-          }
-        }
-      }
-    }
-    .padding(14)
-    .frame(width: 340)
   }
 }
 

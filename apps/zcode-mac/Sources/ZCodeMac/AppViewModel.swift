@@ -134,19 +134,6 @@ public final class AppViewModel {
   public var maxAgentSteps: AgentStepLimit = .steps64
   /// Per-session toggle: forces strictly on-device PDF/Vision OCR with zero image bytes sent to cloud.
   public var localExtractionOnly: Bool = false
-  public var preferredBrowser: InstalledBrowser?
-  public var installedBrowsers: [InstalledBrowser] = []
-  public var showBrowserAccessPopover: Bool = false
-  public var showEphemeralReaderSheet: Bool = false
-  public var browserBridgeStatus: BrowserExtensionBridgeStatus = .closed
-  public var lastSharedBrowserTab: SharedBrowserTab?
-  public var pendingBrowserAccessPrompt: PendingBrowserAccessPrompt?
-  public var isBrowserAccessTaskGranted: Bool = false
-  public var browserJustLocked: Bool = false
-  public var showExtensionSetupSteps: Bool = false
-  private var browserLockedBadgeTask: Task<Void, Never>?
-  let ephemeralReaderState = EphemeralWebReaderState(initialURL: "https://duckduckgo.com")
-  private let browserExtensionBridge = BrowserExtensionBridge()
   private let attachmentCache = AttachmentExtractionCache()
   public var pendingToolApproval: ToolApprovalRequest?
   public var turnLimitReachedTurns: Int?
@@ -284,8 +271,6 @@ public final class AppViewModel {
     } else {
       self.maxAgentSteps = .steps64
     }
-    self.installedBrowsers = InstalledBrowser.detectInstalled()
-    self.preferredBrowser = InstalledBrowser.preferred(savedRawValue: defaults.string(forKey: "zcode.mac.preferredBrowser"))
     self.appTheme = defaults.string(forKey: "zcode.mac.appTheme")
       .flatMap(AppThemePreference.init(rawValue:)) ?? .system
     if defaults.object(forKey: "zcode.mac.interfaceZoom") != nil,
@@ -1393,13 +1378,10 @@ public final class AppViewModel {
     contextUsage = ContextUsageState()
     statusBanner = nil
     activeSection = .chat
-    // New task = door locks again. Browser access must be re-granted per task.
-    revokeBrowserAccessGateAndCue()
   }
 
   public func selectTask(_ task: TaskRecord) {
     cancelGeneration()
-    revokeBrowserAccessGateAndCue()
     selectedTaskID = task.id
     if task.workspacePath != selectedWorkspacePath && FileManager.default.fileExists(atPath: task.workspacePath) {
       selectedWorkspacePath = task.workspacePath
@@ -1461,151 +1443,6 @@ public final class AppViewModel {
 
   public func toggleLocalExtractionOnly() {
     localExtractionOnly.toggle()
-  }
-
-  public func setPreferredBrowser(_ browser: InstalledBrowser) {
-    preferredBrowser = browser
-    defaults.set(browser.rawValue, forKey: "zcode.mac.preferredBrowser")
-  }
-
-  // MARK: - Browser Door (Ephemeral Reader & Default-Closed Extension Bridge)
-
-  public var isBrowserDoorOpen: Bool {
-    browserBridgeStatus.isOpen || showEphemeralReaderSheet || isBrowserAccessTaskGranted
-  }
-
-  public func refreshBrowserAccessGrantState() {
-    isBrowserAccessTaskGranted = BrowserAccessGate.isGranted()
-  }
-
-  public func lockBrowserAccessNow() {
-    let wasOpen = isBrowserDoorOpen
-    BrowserAccessGate.revoke()
-    isBrowserAccessTaskGranted = false
-    showEphemeralReaderSheet = false
-    if browserBridgeStatus.isOpen {
-      Task { [weak self] in
-        guard let self else { return }
-        await self.browserExtensionBridge.close()
-        self.browserBridgeStatus = .closed
-        self.flashBrowserLockedCue()
-      }
-    } else if wasOpen {
-      flashBrowserLockedCue()
-    }
-  }
-
-  public func openEphemeralReader(initialURL: String? = nil) {
-    if let initialURL, !initialURL.isEmpty {
-      ephemeralReaderState.urlText = initialURL
-    } else if let pendingURL = pendingBrowserAccessPrompt?.url, !pendingURL.isEmpty {
-      ephemeralReaderState.urlText = pendingURL
-    }
-    showBrowserAccessPopover = false
-    showEphemeralReaderSheet = true
-  }
-
-  public func closeEphemeralReader() {
-    showEphemeralReaderSheet = false
-    BrowserAccessGate.revoke()
-    isBrowserAccessTaskGranted = false
-    flashBrowserLockedCue()
-  }
-
-  public func dismissBrowserAccessPrompt() {
-    pendingBrowserAccessPrompt = nil
-  }
-
-  private func revokeBrowserAccessGateAndCue() {
-    let cleared = BrowserAccessGate.revokeIfGranted()
-    isBrowserAccessTaskGranted = false
-    if cleared {
-      flashBrowserLockedCue()
-    }
-  }
-
-  private func flashBrowserLockedCue() {
-    guard !isBrowserDoorOpen else { return }
-    browserJustLocked = true
-    browserLockedBadgeTask?.cancel()
-    browserLockedBadgeTask = Task { [weak self] in
-      try? await Task.sleep(nanoseconds: 3_000_000_000)
-      guard !Task.isCancelled, let self else { return }
-      self.browserJustLocked = false
-    }
-  }
-
-  public func openBrowserExtensionBridge() {
-    Task { [weak self] in
-      guard let self else { return }
-      await self.browserExtensionBridge.setCallbacks(
-        onTabShared: { [weak self] tab in
-          Task { @MainActor in
-            self?.handleSharedBrowserTab(tab)
-          }
-        },
-        onStatusChange: { [weak self] newStatus in
-          Task { @MainActor in
-            self?.browserBridgeStatus = newStatus
-          }
-        }
-      )
-      do {
-        let opened = try await self.browserExtensionBridge.open()
-        self.browserBridgeStatus = opened
-      } catch {
-        self.statusBanner = "Unable to open browser bridge: \(error.localizedDescription)"
-      }
-    }
-  }
-
-  public func closeBrowserExtensionBridge() {
-    Task { [weak self] in
-      guard let self else { return }
-      await self.browserExtensionBridge.close()
-      self.browserBridgeStatus = .closed
-      BrowserAccessGate.revoke()
-      self.isBrowserAccessTaskGranted = false
-      self.flashBrowserLockedCue()
-    }
-  }
-
-  public func revealBrowserExtensionFolder() {
-    if let bundled = Bundle.main.url(forResource: "BrowserExtension", withExtension: nil) {
-      NSWorkspace.shared.activateFileViewerSelecting([bundled])
-      return
-    }
-    let fallback = URL(fileURLWithPath: selectedWorkspacePath)
-      .appendingPathComponent("apps/zcode-mac/Resources/BrowserExtension")
-    if FileManager.default.fileExists(atPath: fallback.path) {
-      NSWorkspace.shared.activateFileViewerSelecting([fallback])
-    } else {
-      statusBanner = "BrowserExtension folder not found in app bundle."
-    }
-  }
-
-  public func handleSharedBrowserTab(url: String, title: String, text: String, autoSendIfIdle: Bool = false) {
-    handleSharedBrowserTab(SharedBrowserTab(url: url, title: title, text: text), autoSendIfIdle: autoSendIfIdle)
-  }
-
-  public func handleSharedBrowserTab(_ tab: SharedBrowserTab, autoSendIfIdle: Bool = false) {
-    lastSharedBrowserTab = tab
-    pendingBrowserAccessPrompt = nil
-    let header = tab.title.isEmpty ? tab.url : "\(tab.title) (\(tab.url))"
-    let snippet = "<shared_browser_tab title=\"\(tab.title)\" url=\"\(tab.url)\">\n\(String(tab.text.prefix(16_000)))\n</shared_browser_tab>"
-    let composed: String
-    if composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      composed = "Here is the page content from \(header):\n\n\(snippet)"
-    } else {
-      composed = "\(composerDraft.text)\n\n\(snippet)"
-    }
-    if autoSendIfIdle && !isGenerating {
-      composerDraft.text = ""
-      sendPrompt(composed)
-    } else {
-      composerDraft.text = composed
-      statusBanner = "Shared tab text added to composer: \(header)"
-    }
   }
 
   /// One-click resume when a turn reaches its configured step limit.
@@ -1728,7 +1565,6 @@ public final class AppViewModel {
     activeSteeringInbox = nil
     isGenerating = false
     statusBanner = nil
-    revokeBrowserAccessGateAndCue()
   }
 
   /// Enter key behavior: sends immediately when idle, or queues when the agent is busy.
@@ -2139,12 +1975,6 @@ public final class AppViewModel {
           if let idx = streamingBuffer.activeTools.firstIndex(where: { $0.name == tool.toolName }) {
             streamingBuffer.activeTools.remove(at: idx)
           }
-        }
-        if let accessPrompt = NativeWebTools.detectBrowserAccessPrompt(toolName: tool.toolName, output: tool.compactedOutput) {
-          pendingBrowserAccessPrompt = accessPrompt
-        }
-        if tool.toolName == "WebFetch" || tool.toolName == "WebSearch" {
-          refreshBrowserAccessGrantState()
         }
         appendAssistantTool(id: assistantID, tool: tool)
       case .subagentUpdated(let record):
