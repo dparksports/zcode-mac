@@ -103,14 +103,18 @@ private struct MessageTimelineView: View {
           .buttonStyle(.borderedProminent)
           .controlSize(.regular)
 
-          Button {
-            viewModel.importCredentialsFromSharedZCode()
-          } label: {
-            Label("Import ~/.zcode Login", systemImage: "square.and.arrow.down")
+          if viewModel.hasSharedZCodeCredentialsFile {
+            Button {
+              viewModel.importCredentialsFromSharedZCode()
+            } label: {
+              Label("Import Existing Login", systemImage: "square.and.arrow.down")
+            }
+            .controlSize(.regular)
           }
-          .controlSize(.regular)
 
-          SettingsLink {
+          Button {
+            viewModel.openInAppSettings(.general)
+          } label: {
             Label("API Key…", systemImage: "gearshape")
           }
           .controlSize(.regular)
@@ -215,6 +219,12 @@ private struct ComposerBarView: View {
 
       if let approval = viewModel.pendingToolApproval {
         toolApprovalCard(approval)
+      }
+
+      if viewModel.pendingAuthPrompt != nil {
+        signInRequiredCard
+      } else if viewModel.engineMode == .nativeSwiftDirect && !viewModel.hasActiveCredentials && !viewModel.isGenerating {
+        signedOutComposerBar
       }
 
       if let turns = viewModel.turnLimitReachedTurns {
@@ -604,6 +614,166 @@ private struct ComposerBarView: View {
         .overlay(
           RoundedRectangle(cornerRadius: 10)
             .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
+        )
+    )
+  }
+
+  private var signInRequiredCard: some View {
+    HStack(spacing: 12) {
+      Image(systemName: viewModel.hasActiveCredentials ? "checkmark.circle.fill" : "person.badge.key.fill")
+        .font(.system(size: 16))
+        .foregroundStyle(viewModel.hasActiveCredentials ? Color.green : Color.accentColor)
+
+      VStack(alignment: .leading, spacing: 2) {
+        Text(viewModel.hasActiveCredentials ? "You're signed in" : "Sign in to send your prompt")
+          .font(.system(size: 12.5, weight: .semibold))
+          .foregroundStyle(.primary)
+
+        if viewModel.hasActiveCredentials {
+          Text("Your prompt is ready to send.")
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+        } else if let oauthProvider = viewModel.activeOAuthLoginProvider {
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.mini)
+            Text("Waiting for \(oauthProvider.displayName) sign-in in your browser…")
+              .font(.system(size: 11.5))
+              .foregroundStyle(.secondary)
+          }
+        } else if let err = viewModel.authErrorMessage {
+          Text(err)
+            .font(.system(size: 11.5))
+            .foregroundStyle(.red)
+            .lineLimit(2)
+        } else {
+          Text("Connect your Z.AI account or add an API key to continue.")
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+        }
+      }
+
+      Spacer()
+
+      if viewModel.hasActiveCredentials {
+        Button {
+          viewModel.retryPendingAuthPromptIfNeeded()
+        } label: {
+          Label("Send Prompt", systemImage: "paperplane.fill")
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+      } else if viewModel.activeOAuthLoginProvider != nil {
+        Button("Cancel") {
+          viewModel.cancelOAuthLogin()
+        }
+        .controlSize(.small)
+      } else {
+        if viewModel.hasSharedZCodeCredentialsFile {
+          Button("Import Existing Login") {
+            viewModel.importCredentialsFromSharedZCode()
+          }
+          .controlSize(.small)
+        }
+
+        Button("Other Options…") {
+          viewModel.openInAppSettings(.general)
+        }
+        .controlSize(.small)
+
+        Button {
+          viewModel.startOAuthLogin(provider: .zai)
+        } label: {
+          Label("Sign In with Z.AI", systemImage: "person.badge.key.fill")
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+      }
+
+      Button {
+        viewModel.dismissPendingAuthPrompt()
+      } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 10.5, weight: .semibold))
+          .foregroundStyle(.secondary)
+      }
+      .buttonStyle(.plain)
+      .help("Dismiss")
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 10)
+    .background(
+      RoundedRectangle(cornerRadius: 10)
+        .fill(
+          (viewModel.hasActiveCredentials ? Color.green : Color.accentColor)
+            .opacity(colorScheme == .dark ? 0.12 : 0.08)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(
+              (viewModel.hasActiveCredentials ? Color.green : Color.accentColor).opacity(0.28),
+              lineWidth: 1
+            )
+        )
+    )
+  }
+
+  private var signedOutComposerBar: some View {
+    HStack(spacing: 10) {
+      Image(systemName: "person.badge.key")
+        .font(.system(size: 13))
+        .foregroundStyle(.secondary)
+
+      if let oauthProvider = viewModel.activeOAuthLoginProvider {
+        ProgressView().controlSize(.mini)
+        Text("Waiting for \(oauthProvider.displayName) sign-in in your browser…")
+          .font(.system(size: 12))
+          .foregroundStyle(.secondary)
+      } else if let err = viewModel.authErrorMessage {
+        Text(err)
+          .font(.system(size: 12))
+          .foregroundStyle(.red)
+          .lineLimit(1)
+      } else {
+        Text("You're signed out — sign in to chat.")
+          .font(.system(size: 12))
+          .foregroundStyle(.secondary)
+      }
+
+      Spacer()
+
+      if viewModel.activeOAuthLoginProvider != nil {
+        Button("Cancel") {
+          viewModel.cancelOAuthLogin()
+        }
+        .controlSize(.small)
+      } else {
+        if viewModel.hasSharedZCodeCredentialsFile {
+          Button("Import Login") {
+            viewModel.importCredentialsFromSharedZCode()
+          }
+          .controlSize(.small)
+        }
+
+        Button("API Key…") {
+          viewModel.openInAppSettings(.general)
+        }
+        .controlSize(.small)
+
+        Button("Sign In with Z.AI") {
+          viewModel.startOAuthLogin(provider: .zai)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.small)
+      }
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 7)
+    .background(
+      RoundedRectangle(cornerRadius: 10)
+        .fill(Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.04))
+        .overlay(
+          RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
         )
     )
   }

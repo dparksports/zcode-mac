@@ -134,6 +134,30 @@ public final class AppViewModel {
   public var maxAgentSteps: AgentStepLimit = .steps64
   /// Per-session toggle: forces strictly on-device PDF/Vision OCR with zero image bytes sent to cloud.
   public var localExtractionOnly: Bool = false
+  /// Prompt captured when the user tried to send while signed out, ready to auto-retry after sign-in.
+  public var pendingAuthPrompt: PendingAuthPrompt?
+
+  public struct PendingAuthPrompt: Sendable, Equatable {
+    public let id: UUID
+    public let prompt: String
+    public let attachments: [PromptAttachment]
+    public let maxTurnsOverride: Int?
+    public let assistantMessageID: String
+
+    public init(
+      id: UUID = UUID(),
+      prompt: String,
+      attachments: [PromptAttachment],
+      maxTurnsOverride: Int?,
+      assistantMessageID: String
+    ) {
+      self.id = id
+      self.prompt = prompt
+      self.attachments = attachments
+      self.maxTurnsOverride = maxTurnsOverride
+      self.assistantMessageID = assistantMessageID
+    }
+  }
   private let attachmentCache = AttachmentExtractionCache()
   public var pendingToolApproval: ToolApprovalRequest?
   public var turnLimitReachedTurns: Int?
@@ -598,6 +622,10 @@ public final class AppViewModel {
       }
       _ = await tlsWarm
     }
+  }
+
+  public var hasSharedZCodeCredentialsFile: Bool {
+    FileManager.default.fileExists(atPath: ZCodeStoragePaths.credentialsURL.path)
   }
 
   public var hasActiveCredentials: Bool {
@@ -1177,6 +1205,10 @@ public final class AppViewModel {
         authStatusMessage = "Signed in to \(provider.displayName) as \(completion.account.displayLabel). Probing Coding Plan quota…"
         authErrorMessage = nil
         refreshCodingPlanQuota(force: true)
+        activeOAuthLoginProvider = nil
+        activeOAuthTask = nil
+        retryPendingAuthPromptIfNeeded()
+        return
       } catch is CancellationError {
         authStatusMessage = "Sign-in cancelled."
       } catch {
@@ -1252,6 +1284,7 @@ public final class AppViewModel {
           } else {
             self.authStatusMessage = "Imported into encrypted local vault (~/.zcode/native/vault.enc): " + notes.joined(separator: ", ") + "."
             self.refreshCodingPlanQuota(force: true)
+            self.retryPendingAuthPromptIfNeeded()
           }
         }
       } catch {
@@ -1652,15 +1685,34 @@ public final class AppViewModel {
     streamingBuffer.reset()
   }
 
+  public func dismissPendingAuthPrompt() {
+    pendingAuthPrompt = nil
+  }
+
+  public func retryPendingAuthPromptIfNeeded() {
+    guard let pending = pendingAuthPrompt, hasActiveCredentials, !isGenerating else { return }
+    pendingAuthPrompt = nil
+    sendPrompt(
+      pending.prompt,
+      attachments: pending.attachments,
+      maxTurnsOverride: pending.maxTurnsOverride,
+      appendUserMessage: false
+    )
+  }
+
   public func sendPrompt(
     _ prompt: String,
     attachments explicitAttachments: [PromptAttachment]? = nil,
-    maxTurnsOverride: Int? = nil
+    maxTurnsOverride: Int? = nil,
+    appendUserMessage: Bool = true
   ) {
     activeSection = .chat
     statusBanner = nil
     turnLimitReachedTurns = nil
     loopDetectedNotice = nil
+    if appendUserMessage {
+      pendingAuthPrompt = nil
+    }
 
     // Consume pending attachments (text files injected as bounded context; images sent as base64 blocks)
     let attachments: [PromptAttachment]
@@ -1671,15 +1723,17 @@ public final class AppViewModel {
       composerDraft.pendingAttachments = []
     }
 
-    let displayPrompt: String
-    if attachments.isEmpty {
-      displayPrompt = prompt
-    } else {
-      let names = attachments.map { "`\($0.displayName)`" }.joined(separator: ", ")
-      displayPrompt = "\(prompt)\n\n_Attached: \(names)_"
-    }
+    if appendUserMessage {
+      let displayPrompt: String
+      if attachments.isEmpty {
+        displayPrompt = prompt
+      } else {
+        let names = attachments.map { "`\($0.displayName)`" }.joined(separator: ", ")
+        displayPrompt = "\(prompt)\n\n_Attached: \(names)_"
+      }
 
-    messages.append(ChatMessage(role: .user, text: displayPrompt))
+      messages.append(ChatMessage(role: .user, text: displayPrompt))
+    }
 
     // Built-in instant native commands (zero network latency)
     if prompt.hasPrefix("!") {
@@ -1835,15 +1889,11 @@ public final class AppViewModel {
           )
 
           guard let apiKey = resolvedKey, !apiKey.isEmpty else {
-            appendAssistantText(
-              id: assistantID,
-              delta: """
-              **Pure Swift Agent is ready (zero Node required)** — sign in or add an API key to start:
-
-              1. Open **Settings (`⌘,`) → Account & Engine**.
-              2. Click **Sign In with Z.AI** or **BigModel**, click **Import from `~/.zcode`** (if you already signed in to ZCode), or paste an Anthropic / OpenAI / Z.AI API key (stored in macOS Keychain).
-              3. Or try zero-latency local commands right now: `/snapshot`, `/outline <file>`, `/benchmark`, `/compact`, or `!<shell command>`.
-              """
+            pendingAuthPrompt = PendingAuthPrompt(
+              prompt: prompt,
+              attachments: attachments,
+              maxTurnsOverride: maxTurnsOverride,
+              assistantMessageID: assistantID
             )
             finishStreaming(id: assistantID, persist: false)
             return
