@@ -77,6 +77,7 @@ enum GeneratedFileAccess {
   }
 
   static func copyText(_ text: String) {
+    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
     NSPasteboard.general.clearContents()
     NSPasteboard.general.setString(text, forType: .string)
   }

@@ -29,6 +29,13 @@ struct ZCodeMacApp: App {
       }
 
       CommandMenu("Workspace") {
+        Button(viewModel.showSidebar ? "Hide Sidebar" : "Show Sidebar") {
+          withAnimation(.easeInOut(duration: 0.18)) {
+            viewModel.toggleSidebar()
+          }
+        }
+        .keyboardShortcut("b", modifiers: .command)
+
         Button(viewModel.showInspector ? "Hide Inspector" : "Show Inspector") {
           withAnimation(.easeInOut(duration: 0.18)) {
             viewModel.showInspector.toggle()
@@ -82,19 +89,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 }
 
-@MainActor
-@Observable
-final class SplitVisibilityState {
-  var visibility: NavigationSplitViewVisibility = .all
-}
-
 struct RootWorkspaceView: View {
   @Bindable var viewModel: AppViewModel
-  private let splitState = SplitVisibilityState()
 
   var body: some View {
-    @Bindable var splitBindable = splitState
-    NavigationSplitView(columnVisibility: $splitBindable.visibility) {
+    NavigationSplitView(columnVisibility: Binding(
+      get: { viewModel.showSidebar ? .all : .detailOnly },
+      set: { viewModel.showSidebar = ($0 != .detailOnly) }
+    )) {
       SidebarView(viewModel: viewModel)
         .navigationSplitViewColumnWidth(min: 230, ideal: 265, max: 320)
     } detail: {

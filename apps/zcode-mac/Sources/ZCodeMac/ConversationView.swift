@@ -935,52 +935,62 @@ private struct UserPromptBubbleView: View {
   private let copyState = UserPromptCopyState()
 
   var body: some View {
-    HStack(alignment: .center, spacing: 6) {
+    HStack {
       Spacer(minLength: 72)
 
-      if copyState.isHovered || copyState.copied {
+      VStack(alignment: .trailing, spacing: 3) {
+        Text(text)
+          .font(.system(size: 13.5))
+          .textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(.horizontal, 14)
+          .padding(.vertical, 10)
+          .background(
+            RoundedRectangle(cornerRadius: 14)
+              .fill(Color.primary.opacity(0.08))
+          )
+          .contextMenu {
+            Button {
+              GeneratedFileAccess.copyText(text)
+              triggerCopiedFeedback()
+            } label: {
+              Label("Copy Prompt", systemImage: "doc.on.doc")
+            }
+          }
+
         Button {
           GeneratedFileAccess.copyText(text)
-          copyState.copied = true
-          Task {
-            try? await Task.sleep(for: .seconds(1.2))
-            copyState.copied = false
-          }
+          triggerCopiedFeedback()
         } label: {
-          Image(systemName: copyState.copied ? "checkmark" : "doc.on.doc")
-            .font(.system(size: 11))
-            .foregroundStyle(copyState.copied ? Color.green : Color.secondary)
-            .padding(5)
-            .contentShape(Rectangle())
+          HStack(spacing: 3) {
+            Image(systemName: copyState.copied ? "checkmark" : "doc.on.doc")
+              .font(.system(size: 10))
+            Text(copyState.copied ? "Copied" : "Copy")
+              .font(.system(size: 10.5, weight: .medium))
+          }
+          .foregroundStyle(copyState.copied ? Color.green : Color.secondary)
+          .padding(.horizontal, 6)
+          .padding(.vertical, 2)
+          .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .opacity(copyState.isHovered || copyState.copied ? 1.0 : 0.45)
         .help(copyState.copied ? "Copied prompt" : "Copy prompt")
-        .transition(.opacity)
       }
-
-      Text(text)
-        .font(.system(size: 13.5))
-        .textSelection(.enabled)
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-          RoundedRectangle(cornerRadius: 14)
-            .fill(Color.primary.opacity(0.08))
-        )
-        .contextMenu {
-          Button {
-            GeneratedFileAccess.copyText(text)
-          } label: {
-            Label("Copy Prompt", systemImage: "doc.on.doc")
-          }
-        }
     }
     .padding(.top, 6)
     .onHover { hovering in
       withAnimation(.easeInOut(duration: 0.12)) {
         copyState.isHovered = hovering
       }
+    }
+  }
+
+  private func triggerCopiedFeedback() {
+    copyState.copied = true
+    Task {
+      try? await Task.sleep(for: .seconds(1.5))
+      copyState.copied = false
     }
   }
 }
@@ -1097,35 +1107,6 @@ private struct AssistantTurnView: View {
                 .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(.tertiary)
             }
-
-            if !isStreaming && !copyableResponseText.isEmpty {
-              Button {
-                GeneratedFileAccess.copyText(copyableResponseText)
-                state.copied = true
-                Task {
-                  try? await Task.sleep(for: .seconds(1.2))
-                  state.copied = false
-                }
-              } label: {
-                Image(systemName: state.copied ? "checkmark" : "doc.on.doc")
-                  .font(.system(size: 11))
-                  .foregroundStyle(state.copied ? Color.green : Color.secondary)
-              }
-              .buttonStyle(.plain)
-              .help(state.copied ? "Copied response" : "Copy response")
-            }
-
-            if !isStreaming && !rawSource.isEmpty {
-              Button {
-                state.showRawMarkdown.toggle()
-              } label: {
-                Image(systemName: state.showRawMarkdown ? "doc.richtext" : "doc.plaintext")
-                  .font(.system(size: 11))
-                  .foregroundStyle(.tertiary)
-              }
-              .buttonStyle(.plain)
-              .help(state.showRawMarkdown ? "Show Rendered Markdown" : "Show Raw Markdown")
-            }
           }
 
           Divider()
@@ -1210,6 +1191,52 @@ private struct AssistantTurnView: View {
         let deliverables = GeneratedFileAccess.extractDeliverables(from: turnTools, workspacePath: workspacePath)
         if !deliverables.isEmpty {
           GeneratedFilesChipStrip(deliverables: deliverables, workspacePath: workspacePath)
+        }
+
+        if !copyableResponseText.isEmpty || !rawSource.isEmpty {
+          HStack(spacing: 12) {
+            if !copyableResponseText.isEmpty {
+              Button {
+                GeneratedFileAccess.copyText(copyableResponseText)
+                state.copied = true
+                Task {
+                  try? await Task.sleep(for: .seconds(1.5))
+                  state.copied = false
+                }
+              } label: {
+                HStack(spacing: 4) {
+                  Image(systemName: state.copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 10.5))
+                  Text(state.copied ? "Copied" : "Copy")
+                    .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(state.copied ? Color.green : Color.secondary)
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .help(state.copied ? "Copied response" : "Copy response")
+            }
+
+            if !rawSource.isEmpty {
+              Button {
+                state.showRawMarkdown.toggle()
+              } label: {
+                HStack(spacing: 4) {
+                  Image(systemName: state.showRawMarkdown ? "doc.richtext" : "doc.plaintext")
+                    .font(.system(size: 10.5))
+                  Text(state.showRawMarkdown ? "Rendered" : "Raw")
+                    .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .help(state.showRawMarkdown ? "Show Rendered Markdown" : "Show Raw Markdown")
+            }
+
+            Spacer()
+          }
+          .padding(.top, 2)
         }
       }
     }

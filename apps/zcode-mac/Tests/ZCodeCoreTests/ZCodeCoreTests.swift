@@ -2059,6 +2059,76 @@ struct ZCodeCoreTests {
     pdfCtx.endPDFPage()
     pdfCtx.closePDF()
   }
+
+  @Test("Smart Token Saver spills old results with digest, exempts errors, and emits Grep paging metadata")
+  func smartTokenSaverSpillErrorAndPaging() throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("zcode_saver_spill_\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    // 1. Spill-to-file + error exemption in WireHistoryCompactor
+    let largeOK = "Product alpha price: $199\n" + String(repeating: "detail line for product research\n", count: 40)
+    let largeErr = "ERROR: parentheses not balanced at line 42\n" + String(repeating: "trace frame\n", count: 60)
+
+    var wire: [AgentWireMessage] = [
+      .toolResults([
+        ToolResultPayload(toolCallID: "call_ok_1", toolName: "Bash", content: largeOK, isError: false),
+        ToolResultPayload(toolCallID: "call_err_1", toolName: "Bash", content: largeErr, isError: true),
+      ]),
+      .toolResults([ToolResultPayload(toolCallID: "call_2", toolName: "Read", content: "recent 1", isError: false)]),
+      .toolResults([ToolResultPayload(toolCallID: "call_3", toolName: "Read", content: "recent 2", isError: false)]),
+    ]
+
+    let reclaimed = WireHistoryCompactor.compactOldToolResults(
+      in: &wire,
+      keepRecentToolWaves: 2,
+      minBytesToCompact: 200,
+      workspacePath: tmpDir.path
+    )
+    #expect(reclaimed > 0)
+
+    guard case .toolResults(let firstWave) = wire[0] else {
+      Issue.record("Expected toolResults at wave 0")
+      return
+    }
+    let stub = firstWave[0].content
+    #expect(stub.contains(".zcode/compact/call_ok_1-Bash.txt"))
+    #expect(stub.contains("Product alpha price: $199"))
+    let spillURL = tmpDir.appendingPathComponent(".zcode/compact/call_ok_1-Bash.txt")
+    let restored = try String(contentsOf: spillURL, encoding: .utf8)
+    #expect(restored == largeOK)
+    // Error output must stay verbatim (exempt from compaction)
+    #expect(firstWave[1].content == largeErr)
+
+    // 2. Truncation metadata + offset paging in Grep compaction
+    let sampleHits = (1...5).map { "src/app.swift:\($0): let item\($0) = \($0)" }
+    let (_, compactedGrep) = OutputCompactor.compactGrepOutput(
+      hits: sampleHits,
+      limit: 5,
+      pattern: "item",
+      mode: .saver,
+      offset: 10,
+      totalMatches: 25
+    )
+    #expect(compactedGrep.contains("returned=5"))
+    #expect(compactedGrep.contains("total=25"))
+    #expect(compactedGrep.contains("offset=10"))
+    #expect(compactedGrep.contains("capHit=true"))
+    #expect(compactedGrep.contains("nextOffset=15"))
+
+    // 3. Failing command output (>4 KB) stays intact under OutputCompactor.compact
+    let bigStderr = "SYNTAX ERROR: unmatched parenthesis\n" + String(repeating: "context line 12345\n", count: 280)
+    let compactedErr = OutputCompactor.compact(
+      stdout: "",
+      stderr: bigStderr,
+      exitCode: 2,
+      maxBytes: OutputCompactor.saverInlineBytes
+    )
+    #expect(compactedErr.compactedText.contains("SYNTAX ERROR: unmatched parenthesis"))
+    #expect(compactedErr.foldedPassLines == 0)
+    #expect(compactedErr.compactedBytes > OutputCompactor.saverInlineBytes)
+  }
 }
 
 private actor ActorCounter {

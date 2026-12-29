@@ -99,8 +99,13 @@ public final class StreamingTurnBuffer {
 public final class AppViewModel {
   // Navigation & layout
   public var activeSection: WorkspaceSection = .chat
+  public var showSidebar = true
   public var showInspector = true
   public var showTerminal = false
+
+  public func toggleSidebar() {
+    showSidebar.toggle()
+  }
   public var showContextPopover = false
   public var showQuotaPopover = false
   public var showModePopover = false

@@ -64,6 +64,30 @@ public enum OutputCompactor {
     let combinedRaw = [stdout, stderr].filter { !$0.isEmpty }.joined(separator: "\n")
     let rawBytes = combinedRaw.utf8.count
     let normalized = normalizeTerminalText(combinedRaw)
+    // Exempt failing command output from aggressive folding/clamping so diagnostics survive verbatim.
+    let errorPreservationCap = 16_384
+    if exitCode != 0 && rawBytes <= errorPreservationCap {
+      var body = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+      var hydratedSites = 0
+      if let workspacePath, !workspacePath.isEmpty {
+        let snippets = hydrateErrorSites(in: normalized, workspacePath: workspacePath)
+        if !snippets.isEmpty {
+          hydratedSites = snippets.count
+          let block = snippets.joined(separator: "\n\n")
+          body = body.isEmpty ? block : "\(body)\n\n--- Error Context (±2 lines) ---\n\(block)"
+        }
+      }
+      let finalText = clampToUTF8ByteBudget(body, maxBytes: max(maxBytes, errorPreservationCap))
+      return CompactedCommandOutput(
+        compactedText: finalText,
+        normalizedText: normalized,
+        rawBytes: rawBytes,
+        compactedBytes: finalText.utf8.count,
+        foldedPassLines: 0,
+        hydratedErrorSites: hydratedSites
+      )
+    }
+
     let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
 
     var kept: [String] = []
@@ -117,7 +141,8 @@ public enum OutputCompactor {
       }
     }
 
-    let finalText = clampToUTF8ByteBudget(body, maxBytes: maxBytes)
+    let effectiveMaxBytes = exitCode != 0 ? max(maxBytes, errorPreservationCap) : maxBytes
+    let finalText = clampToUTF8ByteBudget(body, maxBytes: effectiveMaxBytes)
     return CompactedCommandOutput(
       compactedText: finalText,
       normalizedText: normalized,
@@ -130,17 +155,30 @@ public enum OutputCompactor {
 
   /// Groups `Grep` `file:line: content` hits under shared file headers in Token Saver mode
   /// to eliminate repeated path prefixes and trim verbose line tails.
+  /// Emits explicit truncation/paging metadata whenever results hit `limit` or more matches exist.
   public static func compactGrepOutput(
     hits: [String],
     limit: Int,
     pattern: String,
-    mode: TokenOptimizationMode
+    mode: TokenOptimizationMode,
+    offset: Int = 0,
+    totalMatches: Int? = nil
   ) -> (raw: String, compacted: String) {
     guard !hits.isEmpty else {
-      let msg = "No matches for '\(pattern)'."
+      let msg = offset > 0
+        ? "No matches for '\(pattern)' at offset \(offset)." + (totalMatches.map { " (total=\($0))" } ?? "")
+        : "No matches for '\(pattern)'."
       return (msg, msg)
     }
-    let raw = hits.joined(separator: "\n") + (hits.count >= limit ? "\n… (truncated at \(limit) matches)" : "")
+
+    let capHit = totalMatches.map { offset + hits.count < $0 } ?? (hits.count >= limit)
+    let truncationFooter: String? = {
+      guard capHit else { return nil }
+      let totalLabel = totalMatches.map(String.init) ?? "\(offset + hits.count)+"
+      return "… (truncated: returned=\(hits.count), total=\(totalLabel), offset=\(offset), capHit=true, nextOffset=\(offset + hits.count))"
+    }()
+
+    let raw = hits.joined(separator: "\n") + (truncationFooter.map { "\n\($0)" } ?? "")
     guard mode == .saver else { return (raw, raw) }
 
     var out: [String] = []
@@ -159,8 +197,8 @@ public enum OutputCompactor {
         out.append(hit.count > 140 ? String(hit.prefix(140)) + "…" : hit)
       }
     }
-    if hits.count >= limit {
-      out.append("… (truncated at \(limit) matches)")
+    if let truncationFooter {
+      out.append(truncationFooter)
     }
     let compacted = out.joined(separator: "\n")
     return (raw, compacted.utf8.count < raw.utf8.count ? compacted : raw)

@@ -195,7 +195,7 @@ public enum NativeWorkspaceTools {
   private static let maxReadBytes = 24_000
   private static let maxSearchFileBytes = 1_000_000
   private static let skippedDirectories: Set<String> = [
-    ".git", "node_modules", ".build", ".swiftpm", "dist", "build", "out",
+    ".git", ".zcode", "node_modules", ".build", ".swiftpm", "dist", "build", "out",
     ".next", "target", "__pycache__", ".venv", ".e2e-cache", ".e2e-artifacts",
   ]
 
@@ -253,6 +253,7 @@ public enum NativeWorkspaceTools {
           "type": .string("object"),
           "properties": .object([
             "pattern": .object(["type": .string("string"), "description": .string("Regex or literal text pattern to search for.")]),
+            "offset": .object(["type": .string("integer"), "description": .string("Optional match offset for paging when results hit limit (default 0).")]),
             "path": .object(["type": .string("string"), "description": .string("Optional relative file or subdirectory to search.")]),
             "glob": .object(["type": .string("string"), "description": .string("Optional file glob filter (e.g. '*.swift', '*.md').")]),
             "case_insensitive": .object(["type": .string("boolean"), "description": .string("Case-insensitive match (default false).")]),
@@ -857,6 +858,7 @@ public enum NativeWorkspaceTools {
     let subPath = args["path"] as? String
     let globFilter = args["glob"] as? String
     let caseInsensitive = (args["case_insensitive"] as? Bool) ?? false
+    let offset = max(0, (args["offset"] as? Int) ?? 0)
     let limit = min(200, max(1, (args["limit"] as? Int) ?? 60))
 
     do {
@@ -868,20 +870,23 @@ public enum NativeWorkspaceTools {
       }
 
       // Fast path: native ripgrep (`rg`) or `git grep` for < 15 ms repository-wide search.
-      if let fastHits = runFastSubprocessGrep(
+      if let fastResult = runFastSubprocessGrep(
         pattern: pattern,
         workspacePath: workspacePath,
         searchTarget: searchTarget,
         subPath: subPath,
         globFilter: globFilter,
         caseInsensitive: caseInsensitive,
+        offset: offset,
         limit: limit
       ) {
         let (raw, compacted) = OutputCompactor.compactGrepOutput(
-          hits: fastHits,
+          hits: fastResult.hits,
           limit: limit,
           pattern: pattern,
-          mode: tokenMode
+          mode: tokenMode,
+          offset: offset,
+          totalMatches: fastResult.totalMatches
         )
         let duration = Int(Date().timeIntervalSince(started) * 1000)
         return NativeToolExecutionResult(
@@ -910,6 +915,7 @@ public enum NativeWorkspaceTools {
       let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
 
       var hits: [String] = []
+      var totalMatches = 0
       let fm = FileManager.default
       var isDir: ObjCBool = false
       guard fm.fileExists(atPath: searchTarget.path, isDirectory: &isDir) else {
@@ -917,7 +923,6 @@ public enum NativeWorkspaceTools {
       }
 
       func scanFile(_ fileURL: URL) {
-        guard hits.count < limit else { return }
         let attrs = try? fm.attributesOfItem(atPath: fileURL.path)
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         guard size > 0 && size <= maxSearchFileBytes else { return }
@@ -933,9 +938,11 @@ public enum NativeWorkspaceTools {
           let line = String(lineSub)
           let nsRange = NSRange(location: 0, length: line.utf16.count)
           if regex.firstMatch(in: line, options: [], range: nsRange) != nil {
-            let trimmedLine = line.count > 220 ? String(line.prefix(220)) + "…" : line
-            hits.append("\(rel):\(idx + 1): \(trimmedLine)")
-            if hits.count >= limit { break }
+            if totalMatches >= offset && hits.count < limit {
+              let trimmedLine = line.count > 220 ? String(line.prefix(220)) + "…" : line
+              hits.append("\(rel):\(idx + 1): \(trimmedLine)")
+            }
+            totalMatches += 1
           }
         }
       }
@@ -944,7 +951,6 @@ public enum NativeWorkspaceTools {
         scanFile(searchTarget)
       } else if let enumerator = fm.enumerator(at: searchTarget, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
         for case let url as URL in enumerator {
-          if hits.count >= limit { break }
           let name = url.lastPathComponent
           let entryIsDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
           if entryIsDir {
@@ -966,7 +972,9 @@ public enum NativeWorkspaceTools {
         hits: hits,
         limit: limit,
         pattern: pattern,
-        mode: tokenMode
+        mode: tokenMode,
+        offset: offset,
+        totalMatches: totalMatches
       )
       let duration = Int(Date().timeIntervalSince(started) * 1000)
       return NativeToolExecutionResult(
@@ -994,8 +1002,9 @@ public enum NativeWorkspaceTools {
     subPath: String?,
     globFilter: String?,
     caseInsensitive: Bool,
+    offset: Int,
     limit: Int
-  ) -> [String]? {
+  ) -> (hits: [String], totalMatches: Int)? {
     let fm = FileManager.default
     guard fm.fileExists(atPath: searchTarget.path) else { return nil }
 
@@ -1066,13 +1075,16 @@ public enum NativeWorkspaceTools {
       return nil
     }
     if process.terminationStatus == 1 || data.isEmpty {
-      return []
+      return (hits: [], totalMatches: 0)
     }
     guard let text = String(data: data, encoding: .utf8) else { return nil }
 
+    let allLines = text.split(separator: "\n", omittingEmptySubsequences: true)
+    let totalMatches = allLines.count
     var hits: [String] = []
     hits.reserveCapacity(min(limit, 64))
-    for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+    for rawLine in allLines.dropFirst(offset) {
+      if hits.count >= limit { break }
       var line = String(rawLine)
       if line.hasPrefix("./") {
         line = String(line.dropFirst(2))
@@ -1091,9 +1103,8 @@ public enum NativeWorkspaceTools {
       } else {
         hits.append(line.count > 240 ? String(line.prefix(240)) + "…" : line)
       }
-      if hits.count >= limit { break }
     }
-    return hits
+    return (hits: hits, totalMatches: totalMatches)
   }
 
   private static func runEdit(args: [String: Any], workspacePath: String, allowOutside: Bool, started: Date) -> NativeToolExecutionResult {

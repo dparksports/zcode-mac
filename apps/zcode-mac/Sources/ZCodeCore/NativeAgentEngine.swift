@@ -160,12 +160,24 @@ public enum NativePromptBuilder {
       )
     }
 
+    if let workspacePath, !workspacePath.isEmpty {
+      parts.append(
+        """
+        # workspaceContext
+        - Workspace root: `\(workspacePath)`
+        - Default shell cwd: `\(workspacePath)`
+        """
+      )
+    }
+
     if tokenMode == .saver {
       parts.append(
         """
         # Token & cache hygiene
         - Prefer `Outline` and targeted `Read(offset, limit)` slices over full-file reads.
         - Batch independent read-only inspections (`Read`, `Outline`, `Glob`, `Grep`) or disjoint-path `Edit`/`Write` calls in a single turn.
+        - For multi-source research or outputs you must cite later, write raw data to a scratch file first and `Grep`/`Read` structured excerpts before quoting.
+        - Earlier compacted tool outputs include a spill path under `.zcode/compact/`; use `Read(path, offset, limit)` to inspect full content instead of re-running commands.
         - Keep responses concise and cite exact workspace-relative file paths and line numbers.
         """
       )
@@ -573,12 +585,16 @@ public enum SubagentCoordinator {
 }
 
 /// Rolling in-loop compactor that prevents `O(T²)` input-token explosion during multi-turn tool loops
-/// by stubbing older `.toolResults` waves beyond the most recent `keepRecentToolWaves`.
+/// by spilling older non-error `.toolResults` waves beyond `keepRecentToolWaves` to `.zcode/compact/`
+/// and replacing them with a recoverable digest + path stub. Error outputs are exempt from compaction.
 public enum WireHistoryCompactor {
+  public static let spillRelativeDirectory = ".zcode/compact"
+
   public static func compactOldToolResults(
     in wireMessages: inout [AgentWireMessage],
     keepRecentToolWaves: Int = 2,
-    minBytesToCompact: Int = 600
+    minBytesToCompact: Int = 600,
+    workspacePath: String? = nil
   ) -> Int {
     var toolWaveIndices: [Int] = []
     for (idx, msg) in wireMessages.enumerated() {
@@ -594,11 +610,27 @@ public enum WireHistoryCompactor {
       guard case .toolResults(let results) = wireMessages[idx] else { continue }
       var changed = false
       let updated: [ToolResultPayload] = results.map { res in
+        // Error exemption: never drop or compact tool error output.
+        guard !res.isError else { return res }
         let rawBytes = res.content.utf8.count
         guard rawBytes >= minBytesToCompact, !res.content.hasPrefix("[Compacted earlier ") else {
           return res
         }
-        let stub = "[Compacted earlier \(res.toolName) output: \(ByteFormatter.format(rawBytes)) omitted; re-run if needed]"
+        let digest = firstMeaningfulDigest(in: res.content)
+        let spillRelPath = workspacePath.flatMap { ws in
+          persistSpillFile(
+            content: res.content,
+            toolName: res.toolName,
+            toolCallID: res.toolCallID,
+            workspacePath: ws
+          )
+        }
+        let stub: String
+        if let spillRelPath {
+          stub = "[Compacted earlier \(res.toolName) output: \(ByteFormatter.format(rawBytes)) saved to \(spillRelPath) | Digest: \"\(digest)\" | Use Read(path: \"\(spillRelPath)\", offset, limit) to inspect]"
+        } else {
+          stub = "[Compacted earlier \(res.toolName) output: \(ByteFormatter.format(rawBytes)) omitted | Digest: \"\(digest)\"; re-run if needed]"
+        }
         let saved = max(0, rawBytes - stub.utf8.count)
         if saved > 0 {
           reclaimed += saved
@@ -617,6 +649,42 @@ public enum WireHistoryCompactor {
       }
     }
     return reclaimed
+  }
+
+  private static func firstMeaningfulDigest(in content: String, maxChars: Int = 96) -> String {
+    let firstLine = content
+      .split(separator: "\n", omittingEmptySubsequences: true)
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .first { !$0.isEmpty } ?? ""
+    let singleLine = firstLine.replacingOccurrences(of: "\"", with: "'")
+    if singleLine.count <= maxChars {
+      return singleLine
+    }
+    return String(singleLine.prefix(maxChars)) + "…"
+  }
+
+  private static func persistSpillFile(
+    content: String,
+    toolName: String,
+    toolCallID: String,
+    workspacePath: String
+  ) -> String? {
+    guard !workspacePath.isEmpty else { return nil }
+    let fm = FileManager.default
+    let dirURL = URL(fileURLWithPath: workspacePath, isDirectory: true)
+      .appendingPathComponent(spillRelativeDirectory, isDirectory: true)
+    do {
+      try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+      let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+      let safeTool = toolName.unicodeScalars.filter { allowed.contains($0) }.map(String.init).joined()
+      let safeID = toolCallID.unicodeScalars.filter { allowed.contains($0) }.map(String.init).joined()
+      let fileName = "\(safeID.isEmpty ? UUID().uuidString : String(safeID.prefix(40)))-\(safeTool.isEmpty ? "tool" : safeTool).txt"
+      let fileURL = dirURL.appendingPathComponent(fileName)
+      try Data(content.utf8).write(to: fileURL, options: .atomic)
+      return "\(spillRelativeDirectory)/\(fileName)"
+    } catch {
+      return nil
+    }
   }
 }
 
@@ -953,7 +1021,10 @@ public enum NativeAgentEngine {
             wireMessages.append(.toolResults(toolResults))
 
             if tokenMode == .saver {
-              let reclaimed = WireHistoryCompactor.compactOldToolResults(in: &wireMessages)
+              let reclaimed = WireHistoryCompactor.compactOldToolResults(
+                in: &wireMessages,
+                workspacePath: workspacePath
+              )
               if reclaimed > 0 {
                 continuation.yield(.microcompacted(bytesReclaimed: reclaimed))
               }
