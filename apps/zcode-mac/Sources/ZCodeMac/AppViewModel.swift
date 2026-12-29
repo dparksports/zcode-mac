@@ -140,6 +140,10 @@ public final class AppViewModel {
   public var showEphemeralReaderSheet: Bool = false
   public var browserBridgeStatus: BrowserExtensionBridgeStatus = .closed
   public var lastSharedBrowserTab: SharedBrowserTab?
+  public var pendingBrowserAccessPrompt: PendingBrowserAccessPrompt?
+  public var browserJustLocked: Bool = false
+  public var showExtensionSetupSteps: Bool = false
+  private var browserLockedBadgeTask: Task<Void, Never>?
   let ephemeralReaderState = EphemeralWebReaderState(initialURL: "https://duckduckgo.com")
   private let browserExtensionBridge = BrowserExtensionBridge()
   private let attachmentCache = AttachmentExtractionCache()
@@ -1469,6 +1473,8 @@ public final class AppViewModel {
   public func openEphemeralReader(initialURL: String? = nil) {
     if let initialURL, !initialURL.isEmpty {
       ephemeralReaderState.urlText = initialURL
+    } else if let pendingURL = pendingBrowserAccessPrompt?.url, !pendingURL.isEmpty {
+      ephemeralReaderState.urlText = pendingURL
     }
     showBrowserAccessPopover = false
     showEphemeralReaderSheet = true
@@ -1476,6 +1482,22 @@ public final class AppViewModel {
 
   public func closeEphemeralReader() {
     showEphemeralReaderSheet = false
+    flashBrowserLockedCue()
+  }
+
+  public func dismissBrowserAccessPrompt() {
+    pendingBrowserAccessPrompt = nil
+  }
+
+  private func flashBrowserLockedCue() {
+    guard !isBrowserDoorOpen else { return }
+    browserJustLocked = true
+    browserLockedBadgeTask?.cancel()
+    browserLockedBadgeTask = Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 3_000_000_000)
+      guard !Task.isCancelled, let self else { return }
+      self.browserJustLocked = false
+    }
   }
 
   public func openBrowserExtensionBridge() {
@@ -1503,9 +1525,11 @@ public final class AppViewModel {
   }
 
   public func closeBrowserExtensionBridge() {
-    Task {
-      await browserExtensionBridge.close()
-      browserBridgeStatus = .closed
+    Task { [weak self] in
+      guard let self else { return }
+      await self.browserExtensionBridge.close()
+      self.browserBridgeStatus = .closed
+      self.flashBrowserLockedCue()
     }
   }
 
@@ -1523,20 +1547,28 @@ public final class AppViewModel {
     }
   }
 
-  public func handleSharedBrowserTab(url: String, title: String, text: String) {
-    handleSharedBrowserTab(SharedBrowserTab(url: url, title: title, text: text))
+  public func handleSharedBrowserTab(url: String, title: String, text: String, autoSendIfIdle: Bool = false) {
+    handleSharedBrowserTab(SharedBrowserTab(url: url, title: title, text: text), autoSendIfIdle: autoSendIfIdle)
   }
 
-  public func handleSharedBrowserTab(_ tab: SharedBrowserTab) {
+  public func handleSharedBrowserTab(_ tab: SharedBrowserTab, autoSendIfIdle: Bool = false) {
     lastSharedBrowserTab = tab
+    pendingBrowserAccessPrompt = nil
     let header = tab.title.isEmpty ? tab.url : "\(tab.title) (\(tab.url))"
     let snippet = "<shared_browser_tab title=\"\(tab.title)\" url=\"\(tab.url)\">\n\(String(tab.text.prefix(16_000)))\n</shared_browser_tab>"
+    let composed: String
     if composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      composerDraft.text = "Regarding \(header):\n\n\(snippet)"
+      composed = "Here is the page content from \(header):\n\n\(snippet)"
     } else {
-      composerDraft.text += "\n\n\(snippet)"
+      composed = "\(composerDraft.text)\n\n\(snippet)"
     }
-    statusBanner = "Shared tab text added to composer: \(header)"
+    if autoSendIfIdle && !isGenerating {
+      composerDraft.text = ""
+      sendPrompt(composed)
+    } else {
+      composerDraft.text = composed
+      statusBanner = "Shared tab text added to composer: \(header)"
+    }
   }
 
   /// One-click resume when a turn reaches its configured step limit.
@@ -2069,6 +2101,9 @@ public final class AppViewModel {
           if let idx = streamingBuffer.activeTools.firstIndex(where: { $0.name == tool.toolName }) {
             streamingBuffer.activeTools.remove(at: idx)
           }
+        }
+        if let accessPrompt = NativeWebTools.detectBrowserAccessPrompt(toolName: tool.toolName, output: tool.compactedOutput) {
+          pendingBrowserAccessPrompt = accessPrompt
         }
         appendAssistantTool(id: assistantID, tool: tool)
       case .subagentUpdated(let record):

@@ -1,14 +1,19 @@
 const statusBadge = document.getElementById("statusBadge");
-const portInput = document.getElementById("portInput");
-const tokenInput = document.getElementById("tokenInput");
+const pairingInput = document.getElementById("pairingInput");
 const shareBtn = document.getElementById("shareBtn");
 const msg = document.getElementById("msg");
 
 shareBtn.addEventListener("click", async () => {
-  const port = portInput.value.trim();
-  const token = tokenInput.value.trim();
+  const raw = pairingInput.value.trim();
+  const sep = raw.indexOf(":");
+  if (sep <= 0) {
+    msg.textContent = "Paste the Pairing Code (port:token) shown in ZCode Native's Browser Door popover.";
+    return;
+  }
+  const port = raw.slice(0, sep).trim();
+  const token = raw.slice(sep + 1).trim();
   if (!port || !token) {
-    msg.textContent = "Paste the port and session token shown in ZCode Native's Browser Door popover.";
+    msg.textContent = "Invalid pairing code. Copy a fresh one from ZCode Native.";
     return;
   }
 

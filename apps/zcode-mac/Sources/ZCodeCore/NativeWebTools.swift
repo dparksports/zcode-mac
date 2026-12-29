@@ -121,6 +121,21 @@ public struct BrowserTabSnapshot: Sendable, Equatable {
   }
 }
 
+/// Surfaces a plain-language inline prompt above the composer when a web fetch/tab read needs browser access.
+public struct PendingBrowserAccessPrompt: Identifiable, Sendable, Equatable {
+  public let id: String
+  public let url: String
+  public let host: String
+  public let reason: String
+
+  public init(id: String = UUID().uuidString, url: String, host: String, reason: String) {
+    self.id = id
+    self.url = url
+    self.host = host
+    self.reason = reason
+  }
+}
+
 public enum NativeWebError: Error, LocalizedError, Sendable {
   case invalidURL(String)
   case emptyQuery
@@ -513,6 +528,45 @@ public enum NativeWebTools {
       return "CAPTCHA / verification gate"
     }
     return nil
+  }
+
+  /// Inspects a `WebSearch` or `WebFetch` tool output and returns a plain-language inline prompt
+  /// if the page couldn't be read automatically (JS-locked tab, anti-bot gate, or blocked search).
+  public static func detectBrowserAccessPrompt(toolName: String, output: String) -> PendingBrowserAccessPrompt? {
+    guard toolName == "WebFetch" || toolName == "WebSearch" else { return nil }
+    let lower = output.lowercased()
+    let needsBrowser =
+      lower.contains("tab js door is closed")
+      || lower.contains("challenge/anti-bot gate")
+      || lower.contains("bot check/challenge")
+      || lower.contains("javascript from apple events turned off")
+      || lower.contains("no search results parsed")
+    guard needsBrowser else { return nil }
+
+    let extractedURL = extractFirstHTTPURL(from: output) ?? "https://duckduckgo.com"
+    let host = URL(string: extractedURL)?.host ?? extractedURL
+    let reason: String
+    if lower.contains("tab js door is closed") || lower.contains("apple events turned off") {
+      reason = "Your browser keeps tab reading locked to protect your privacy."
+    } else if lower.contains("challenge") || lower.contains("bot check") {
+      reason = "This site asked for a quick browser verification before showing its content."
+    } else {
+      reason = "This page couldn't be read automatically and needs a private browser view."
+    }
+    return PendingBrowserAccessPrompt(url: extractedURL, host: host, reason: reason)
+  }
+
+  public static func extractFirstHTTPURL(from text: String) -> String? {
+    guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s\)"'>\]`]+"#) else { return nil }
+    let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+    guard let match = regex.firstMatch(in: text, options: [], range: nsRange),
+      let range = Range(match.range, in: text)
+    else { return nil }
+    var candidate = String(text[range])
+    while let last = candidate.last, ".,;:".contains(last) {
+      candidate.removeLast()
+    }
+    return candidate
   }
 
   public static func htmlToText(_ html: String, maxBytes: Int = defaultMaxFetchBytes) -> String {

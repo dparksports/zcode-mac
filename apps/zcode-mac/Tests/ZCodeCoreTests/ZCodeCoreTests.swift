@@ -1934,6 +1934,26 @@ struct ZCodeCoreTests {
     #expect(closed.sessionToken == nil)
   }
 
+  @Test("NativeWebTools detects JS-locked tabs and anti-bot gates to surface the inline Browser Door prompt")
+  func nativeWebToolsDetectsBrowserAccessPrompt() {
+    let jsLocked = """
+    Browser Tab (Brave Browser — tab JS door is closed)
+    Title: Dashboard
+    URL: https://app.example.com/invoices
+    """
+    let p1 = NativeWebTools.detectBrowserAccessPrompt(toolName: "WebFetch", output: jsLocked)
+    #expect(p1?.url == "https://app.example.com/invoices")
+    #expect(p1?.host == "app.example.com")
+
+    let challenge = "WebFetch for https://docs.example.org/guide hit a challenge/anti-bot gate (HTTP 403 anti-bot challenge)."
+    let p2 = NativeWebTools.detectBrowserAccessPrompt(toolName: "WebFetch", output: challenge)
+    #expect(p2?.url == "https://docs.example.org/guide")
+    #expect(p2?.host == "docs.example.org")
+
+    let normal = "URL: https://example.com\nHTTP: 200\n\nHello world"
+    #expect(NativeWebTools.detectBrowserAccessPrompt(toolName: "WebFetch", output: normal) == nil)
+  }
+
   @Test("NativeImageOCR extracts text from PNG, supports Read tool, and transcodes TIFF to JPEG for Vision Supervisor")
   func nativeImageOCRExtractionAndVisionTranscode() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-img-ocr-\(UUID().uuidString)")
