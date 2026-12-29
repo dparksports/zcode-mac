@@ -31,6 +31,35 @@ struct EphemeralWebReaderSheet: View {
           .font(.system(size: 13, weight: .semibold))
           .foregroundStyle(.green)
 
+        HStack(spacing: 2) {
+          Button {
+            state.webView?.goBack()
+          } label: {
+            Image(systemName: "chevron.left")
+          }
+          .buttonStyle(.borderless)
+          .controlSize(.small)
+          .help("Back")
+
+          Button {
+            state.webView?.goForward()
+          } label: {
+            Image(systemName: "chevron.right")
+          }
+          .buttonStyle(.borderless)
+          .controlSize(.small)
+          .help("Forward")
+
+          Button {
+            state.webView?.reload()
+          } label: {
+            Image(systemName: "arrow.clockwise")
+          }
+          .buttonStyle(.borderless)
+          .controlSize(.small)
+          .help("Reload")
+        }
+
         TextField("https://example.com", text: $state.urlText)
           .textFieldStyle(.roundedBorder)
           .onSubmit { loadCurrentURL() }
@@ -75,9 +104,16 @@ struct EphemeralWebReaderSheet: View {
         .controlSize(.small)
 
         Button {
-          extractAndShare()
+          extractAndShare(closeAfter: false)
         } label: {
-          Label("Share Page Text to Chat", systemImage: "square.and.arrow.down")
+          Label("Share Page Text", systemImage: "square.and.arrow.down")
+        }
+        .controlSize(.small)
+
+        Button {
+          extractAndShare(closeAfter: true)
+        } label: {
+          Label("Share & Close", systemImage: "checkmark.shield")
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
@@ -105,7 +141,7 @@ struct EphemeralWebReaderSheet: View {
     state.webView?.load(URLRequest(url: url))
   }
 
-  private func extractAndShare() {
+  private func extractAndShare(closeAfter: Bool = false) {
     guard let webView = state.webView else { return }
     let currentURL = webView.url?.absoluteString ?? state.urlText
     let currentTitle = webView.title ?? state.currentTitle
@@ -117,7 +153,13 @@ struct EphemeralWebReaderSheet: View {
         }
         let text = String(((value as? String) ?? "").prefix(32_000))
         onShareText(currentURL, currentTitle, text)
-        state.statusNote = "Shared to chat ✓"
+        if closeAfter {
+          state.webView?.stopLoading()
+          state.webView = nil
+          onClose()
+        } else {
+          state.statusNote = "Shared to chat ✓"
+        }
       }
     }
   }

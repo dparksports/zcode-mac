@@ -1695,6 +1695,35 @@ private struct BrowserAccessPopoverView: View {
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
 
+      if viewModel.isBrowserAccessTaskGranted {
+        HStack(spacing: 8) {
+          VStack(alignment: .leading, spacing: 2) {
+            Text("Task Browser Access is Unlocked")
+              .font(.system(size: 11.5, weight: .semibold))
+              .foregroundStyle(.orange)
+            Text("Agent can open or read browser tabs until this task ends.")
+              .font(.system(size: 10.5))
+              .foregroundStyle(.secondary)
+          }
+          Spacer()
+          Button("Lock Door Now") {
+            viewModel.lockBrowserAccessNow()
+          }
+          .buttonStyle(.borderedProminent)
+          .tint(.orange)
+          .controlSize(.small)
+        }
+        .padding(8)
+        .background(
+          RoundedRectangle(cornerRadius: 8)
+            .fill(Color.orange.opacity(0.10))
+            .overlay(
+              RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
+            )
+        )
+      }
+
       Divider()
 
       VStack(alignment: .leading, spacing: 6) {

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Installed macOS web browsers supported for search handoff and optional active-tab reading.
@@ -136,6 +137,86 @@ public struct PendingBrowserAccessPrompt: Identifiable, Sendable, Equatable {
   }
 }
 
+/// Session-scoped consent gate for user-browser access ("unlock the door").
+/// Shows a native confirmation dialog *before* any tool touches the user's
+/// active browser tab; a grant persists only for the current task session.
+public enum BrowserAccessGate: @unchecked Sendable {
+  private static let lock = NSLock()
+  nonisolated(unsafe) private static var grantedForSession = false
+  @TaskLocal private static var promptHandlerOverride: (@Sendable (String) async -> Bool)?
+
+  /// Runs `operation` with a custom async consent prompt handler (used by tests to avoid showing `NSAlert`).
+  public static func withPromptHandler<T>(
+    _ handler: @escaping @Sendable (String) async -> Bool,
+    operation: () async throws -> T
+  ) async rethrows -> T {
+    try await $promptHandlerOverride.withValue(handler, operation: operation)
+  }
+
+  /// Returns true when access is granted (freshly, or already unlocked for this session).
+  @discardableResult
+  public static func requestAccess(url: String) async -> Bool {
+    let target: String
+    if let parsed = URL(string: url), let parsedHost = parsed.host, !parsedHost.isEmpty {
+      target = parsedHost
+    } else {
+      target = url
+    }
+    if checkGrant() { return true }
+
+    let granted: Bool
+    if let override = promptHandlerOverride {
+      granted = await override(target)
+    } else {
+      granted = await MainActor.run {
+        let alert = NSAlert()
+        alert.messageText = "Unlock browser access for this task?"
+        alert.informativeText = """
+          ZCode wants to open or read pages in your browser (starting with \(target)).
+
+          Unlocking allows browser actions for the rest of this task — the door \
+          locks again when you start a new task, switch tasks, stop generation, \
+          or close the Browser Door. Nothing is opened or read until you unlock it.
+          """
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Unlock for this task")
+        alert.addButton(withTitle: "Deny")
+        return alert.runModal() == .alertFirstButtonReturn
+      }
+    }
+    setGrant(granted)
+    return granted
+  }
+
+  /// Drops the session grant (call when a task/session ends).
+  public static func revoke() {
+    setGrant(false)
+  }
+
+  /// Drops the session grant and returns `true` only if access had been unlocked.
+  @discardableResult
+  public static func revokeIfGranted() -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    let wasGranted = grantedForSession
+    grantedForSession = false
+    return wasGranted
+  }
+
+  public static func isGranted() -> Bool {
+    return checkGrant()
+  }
+
+  private static func checkGrant() -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    return grantedForSession
+  }
+
+  private static func setGrant(_ value: Bool) {
+    lock.lock(); defer { lock.unlock() }
+    grantedForSession = value
+  }
+}
+
 public enum NativeWebError: Error, LocalizedError, Sendable {
   case invalidURL(String)
   case emptyQuery
@@ -143,6 +224,7 @@ public enum NativeWebError: Error, LocalizedError, Sendable {
   case browserNotInstalled(String)
   case appleScriptUnsupported(InstalledBrowser)
   case appleScriptFailed(String)
+  case browserAccessDenied
 
   public var errorDescription: String? {
     switch self {
@@ -158,6 +240,8 @@ public enum NativeWebError: Error, LocalizedError, Sendable {
       return "\(browser.displayName) does not support AppleScript tab reading. Choose Safari, Chrome, Arc, Brave, or Edge."
     case .appleScriptFailed(let message):
       return "Unable to read browser tab via AppleScript: \(message)"
+    case .browserAccessDenied:
+      return "Browser access was not granted by the user for this task."
     }
   }
 }
@@ -192,7 +276,7 @@ public enum NativeWebTools {
 
     if openInBrowser, let webURL = searchURL(for: trimmed) {
       let browser = InstalledBrowser.preferred(savedRawValue: preferredBrowserRaw)
-      _ = try? Self.openInBrowser(urlString: webURL.absoluteString, browser: browser)
+      _ = try await Self.openInBrowser(urlString: webURL.absoluteString, browser: browser)
       return "Opened web search for \"\(trimmed)\" in \(browser?.displayName ?? "default browser"): \(webURL.absoluteString)\nYou can review the results in your browser and call WebFetch(use_browser_tab: true) to read the active page."
     }
 
@@ -248,7 +332,7 @@ public enum NativeWebTools {
       guard let browser = InstalledBrowser.preferred(savedRawValue: preferredBrowserRaw) else {
         throw NativeWebError.browserNotInstalled("any supported browser")
       }
-      let snap = try readActiveBrowserTab(browser: browser, maxBytes: maxBytes)
+      let snap = try await readActiveBrowserTab(browser: browser, maxBytes: maxBytes)
       if snap.jsAccessEnabled {
         return "Browser Tab (\(browser.displayName))\nTitle: \(snap.title)\nURL: \(snap.url)\n\n\(snap.text)"
       }
@@ -283,7 +367,7 @@ public enum NativeWebTools {
 
     if openInBrowser {
       let browser = InstalledBrowser.preferred(savedRawValue: preferredBrowserRaw)
-      _ = try Self.openInBrowser(urlString: url.absoluteString, browser: browser)
+      _ = try await Self.openInBrowser(urlString: url.absoluteString, browser: browser)
       return "Opened \(url.absoluteString) in \(browser?.displayName ?? "default browser"). Once the page finishes loading, call WebFetch(use_browser_tab: true) to read the rendered text."
     }
 
@@ -322,12 +406,17 @@ public enum NativeWebTools {
   // MARK: - Installed Browser Control
 
   @discardableResult
-  public static func openInBrowser(urlString: String, browser: InstalledBrowser?) throws -> String {
+  public static func openInBrowser(urlString: String, browser: InstalledBrowser?) async throws -> String {
     guard let url = URL(string: urlString),
       let scheme = url.scheme?.lowercased(),
       scheme == "http" || scheme == "https"
     else {
       throw NativeWebError.invalidURL(urlString)
+    }
+    // Proactive unlock-the-door gate: confirm with the user before opening
+    // anything in their browser. Grant lasts for the current task session.
+    guard await BrowserAccessGate.requestAccess(url: urlString) else {
+      throw NativeWebError.browserAccessDenied
     }
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
@@ -349,12 +438,15 @@ public enum NativeWebTools {
   public static func readActiveBrowserTab(
     browser: InstalledBrowser,
     maxBytes: Int = defaultMaxFetchBytes
-  ) throws -> BrowserTabSnapshot {
+  ) async throws -> BrowserTabSnapshot {
     guard browser.isInstalled else {
       throw NativeWebError.browserNotInstalled(browser.displayName)
     }
     guard browser.supportsAppleScriptRead else {
       throw NativeWebError.appleScriptUnsupported(browser)
+    }
+    guard await BrowserAccessGate.requestAccess(url: "active tab of \(browser.displayName)") else {
+      throw NativeWebError.browserAccessDenied
     }
 
     let script: String
@@ -536,7 +628,8 @@ public enum NativeWebTools {
     guard toolName == "WebFetch" || toolName == "WebSearch" else { return nil }
     let lower = output.lowercased()
     let needsBrowser =
-      lower.contains("tab js door is closed")
+      lower.contains("browser access was not granted")
+      || lower.contains("tab js door is closed")
       || lower.contains("challenge/anti-bot gate")
       || lower.contains("bot check/challenge")
       || lower.contains("javascript from apple events turned off")
@@ -546,7 +639,9 @@ public enum NativeWebTools {
     let extractedURL = extractFirstHTTPURL(from: output) ?? "https://duckduckgo.com"
     let host = URL(string: extractedURL)?.host ?? extractedURL
     let reason: String
-    if lower.contains("tab js door is closed") || lower.contains("apple events turned off") {
+    if lower.contains("browser access was not granted") {
+      reason = "Browser access was denied for this task. Use the options below when you're ready to open or share a page."
+    } else if lower.contains("tab js door is closed") || lower.contains("apple events turned off") {
       reason = "Your browser keeps tab reading locked to protect your privacy."
     } else if lower.contains("challenge") || lower.contains("bot check") {
       reason = "This site asked for a quick browser verification before showing its content."

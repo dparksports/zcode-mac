@@ -141,6 +141,7 @@ public final class AppViewModel {
   public var browserBridgeStatus: BrowserExtensionBridgeStatus = .closed
   public var lastSharedBrowserTab: SharedBrowserTab?
   public var pendingBrowserAccessPrompt: PendingBrowserAccessPrompt?
+  public var isBrowserAccessTaskGranted: Bool = false
   public var browserJustLocked: Bool = false
   public var showExtensionSetupSteps: Bool = false
   private var browserLockedBadgeTask: Task<Void, Never>?
@@ -1392,10 +1393,13 @@ public final class AppViewModel {
     contextUsage = ContextUsageState()
     statusBanner = nil
     activeSection = .chat
+    // New task = door locks again. Browser access must be re-granted per task.
+    revokeBrowserAccessGateAndCue()
   }
 
   public func selectTask(_ task: TaskRecord) {
     cancelGeneration()
+    revokeBrowserAccessGateAndCue()
     selectedTaskID = task.id
     if task.workspacePath != selectedWorkspacePath && FileManager.default.fileExists(atPath: task.workspacePath) {
       selectedWorkspacePath = task.workspacePath
@@ -1467,7 +1471,28 @@ public final class AppViewModel {
   // MARK: - Browser Door (Ephemeral Reader & Default-Closed Extension Bridge)
 
   public var isBrowserDoorOpen: Bool {
-    browserBridgeStatus.isOpen || showEphemeralReaderSheet
+    browserBridgeStatus.isOpen || showEphemeralReaderSheet || isBrowserAccessTaskGranted
+  }
+
+  public func refreshBrowserAccessGrantState() {
+    isBrowserAccessTaskGranted = BrowserAccessGate.isGranted()
+  }
+
+  public func lockBrowserAccessNow() {
+    let wasOpen = isBrowserDoorOpen
+    BrowserAccessGate.revoke()
+    isBrowserAccessTaskGranted = false
+    showEphemeralReaderSheet = false
+    if browserBridgeStatus.isOpen {
+      Task { [weak self] in
+        guard let self else { return }
+        await self.browserExtensionBridge.close()
+        self.browserBridgeStatus = .closed
+        self.flashBrowserLockedCue()
+      }
+    } else if wasOpen {
+      flashBrowserLockedCue()
+    }
   }
 
   public func openEphemeralReader(initialURL: String? = nil) {
@@ -1482,11 +1507,21 @@ public final class AppViewModel {
 
   public func closeEphemeralReader() {
     showEphemeralReaderSheet = false
+    BrowserAccessGate.revoke()
+    isBrowserAccessTaskGranted = false
     flashBrowserLockedCue()
   }
 
   public func dismissBrowserAccessPrompt() {
     pendingBrowserAccessPrompt = nil
+  }
+
+  private func revokeBrowserAccessGateAndCue() {
+    let cleared = BrowserAccessGate.revokeIfGranted()
+    isBrowserAccessTaskGranted = false
+    if cleared {
+      flashBrowserLockedCue()
+    }
   }
 
   private func flashBrowserLockedCue() {
@@ -1529,6 +1564,8 @@ public final class AppViewModel {
       guard let self else { return }
       await self.browserExtensionBridge.close()
       self.browserBridgeStatus = .closed
+      BrowserAccessGate.revoke()
+      self.isBrowserAccessTaskGranted = false
       self.flashBrowserLockedCue()
     }
   }
@@ -1691,6 +1728,7 @@ public final class AppViewModel {
     activeSteeringInbox = nil
     isGenerating = false
     statusBanner = nil
+    revokeBrowserAccessGateAndCue()
   }
 
   /// Enter key behavior: sends immediately when idle, or queues when the agent is busy.
@@ -2104,6 +2142,9 @@ public final class AppViewModel {
         }
         if let accessPrompt = NativeWebTools.detectBrowserAccessPrompt(toolName: tool.toolName, output: tool.compactedOutput) {
           pendingBrowserAccessPrompt = accessPrompt
+        }
+        if tool.toolName == "WebFetch" || tool.toolName == "WebSearch" {
+          refreshBrowserAccessGrantState()
         }
         appendAssistantTool(id: assistantID, tool: tool)
       case .subagentUpdated(let record):

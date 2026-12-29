@@ -2141,6 +2141,91 @@ struct ZCodeCoreTests {
   }
 }
 
+@Suite("BrowserAccessGate", .serialized)
+struct BrowserAccessGateTests {
+  @Test func grantShortCircuitsSecondRequestAndRevokeReprompts() async {
+    BrowserAccessGate.revoke()
+    let counter = ActorCounter()
+
+    await BrowserAccessGate.withPromptHandler({ _ in
+      _ = await counter.next()
+      return true
+    }) {
+      let first = await BrowserAccessGate.requestAccess(url: "https://example.com/a")
+      let second = await BrowserAccessGate.requestAccess(url: "https://other.example/b")
+      #expect(first)
+      #expect(second)
+      #expect(BrowserAccessGate.isGranted())
+    }
+
+    #expect(await counter.next() == 2) // 1 prompt call + this check
+
+    let cleared = BrowserAccessGate.revokeIfGranted()
+    #expect(cleared)
+    #expect(!BrowserAccessGate.revokeIfGranted())
+    #expect(!BrowserAccessGate.isGranted())
+
+    let repromptCounter = ActorCounter()
+    await BrowserAccessGate.withPromptHandler({ _ in
+      _ = await repromptCounter.next()
+      return false
+    }) {
+      let third = await BrowserAccessGate.requestAccess(url: "https://example.com/c")
+      #expect(!third)
+      #expect(!BrowserAccessGate.isGranted())
+    }
+    #expect(await repromptCounter.next() == 2)
+  }
+
+  @Test func deniedOpenAndSearchThrowBrowserAccessDenied() async {
+    BrowserAccessGate.revoke()
+
+    await BrowserAccessGate.withPromptHandler({ _ in false }) {
+      do {
+        _ = try await NativeWebTools.openInBrowser(urlString: "https://example.com", browser: nil)
+        Issue.record("Expected openInBrowser to throw browserAccessDenied")
+      } catch NativeWebError.browserAccessDenied {
+        // expected
+      } catch {
+        Issue.record("Unexpected error from openInBrowser: \(error)")
+      }
+
+      do {
+        _ = try await NativeWebTools.search(query: "swift testing", openInBrowser: true)
+        Issue.record("Expected search(openInBrowser: true) to throw browserAccessDenied")
+      } catch NativeWebError.browserAccessDenied {
+        // expected
+      } catch {
+        Issue.record("Unexpected error from search: \(error)")
+      }
+    }
+  }
+
+  @Test func detectBrowserAccessPromptMatchesDenialAndJSLock() {
+    let denial = NativeWebError.browserAccessDenied.localizedDescription
+    let denialPrompt = NativeWebTools.detectBrowserAccessPrompt(
+      toolName: "WebFetch",
+      output: "Error: \(denial) https://example.com/doc"
+    )
+    #expect(denialPrompt != nil)
+    #expect(denialPrompt?.host == "example.com")
+    #expect(denialPrompt?.reason.contains("denied") == true)
+
+    let searchDenial = NativeWebTools.detectBrowserAccessPrompt(
+      toolName: "WebSearch",
+      output: denial
+    )
+    #expect(searchDenial != nil)
+
+    let jsLockPrompt = NativeWebTools.detectBrowserAccessPrompt(
+      toolName: "WebFetch",
+      output: "Browser Tab (Brave Browser — tab JS door is closed)\nURL: https://news.ycombinator.com"
+    )
+    #expect(jsLockPrompt?.host == "news.ycombinator.com")
+    #expect(jsLockPrompt?.reason.contains("locked") == true)
+  }
+}
+
 private actor ActorCounter {
   private var count = 0
   func next() -> Int {
