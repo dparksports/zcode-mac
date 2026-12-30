@@ -240,6 +240,7 @@ public enum NativeWorkspaceTools {
           "properties": .object([
             "pattern": .object(["type": .string("string"), "description": .string("Glob pattern to match workspace-relative file paths.")]),
             "path": .object(["type": .string("string"), "description": .string("Optional relative subdirectory to search inside.")]),
+            "offset": .object(["type": .string("integer"), "description": .string("Optional match offset for paging when results hit limit (default 0).")]),
             "limit": .object(["type": .string("integer"), "description": .string("Max results to return (default 100).")]),
           ]),
           "required": .array([.string("pattern")]),
@@ -260,6 +261,19 @@ public enum NativeWorkspaceTools {
             "limit": .object(["type": .string("integer"), "description": .string("Maximum matches to return (default 60).")]),
           ]),
           "required": .array([.string("pattern")]),
+        ],
+        isReadOnly: true
+      ),
+      NativeToolDefinition(
+        name: "WebFetch",
+        description: "Fetch an HTTP(S) URL natively (zero curl/Node), strip HTML scripts/styles to Markdown, return explicit HTTP status / Content-Type / byte count, detect Cloudflare/403/429 challenges, and spill oversized bodies to .zcode/compact/.",
+        parametersSchema: [
+          "type": .string("object"),
+          "properties": .object([
+            "url": .object(["type": .string("string"), "description": .string("Target http:// or https:// URL to fetch.")]),
+            "timeout_seconds": .object(["type": .string("integer"), "description": .string("Optional timeout in seconds (default 25, max 60).")]),
+          ]),
+          "required": .array([.string("url")]),
         ],
         isReadOnly: true
       ),
@@ -482,7 +496,7 @@ public enum NativeWorkspaceTools {
   ) -> ScheduledToolCall {
     let args = request.parsedArguments
     switch request.name {
-    case "Read", "Outline", "Glob", "Grep":
+    case "Read", "Outline", "Glob", "Grep", "WebFetch":
       return ScheduledToolCall(id: request.id, toolName: request.name, isReadOnly: true)
     case "Agent":
       let profile = NativeCapabilitiesStore.resolveSubagentProfile(named: args["subagent_type"] as? String)
@@ -526,6 +540,16 @@ public enum NativeWorkspaceTools {
       return runGlob(args: args, workspacePath: workspacePath, tokenMode: tokenMode, allowOutside: allowOutside, started: started)
     case "Grep":
       return runGrep(args: args, workspacePath: workspacePath, tokenMode: tokenMode, allowOutside: allowOutside, started: started)
+    case "WebFetch":
+      let urlStr = (args["url"] as? String) ?? ""
+      let timeout = min(60, max(5, (args["timeout_seconds"] as? Int) ?? 25))
+      return await NativeWebFetch.fetch(
+        urlString: urlStr,
+        workspacePath: workspacePath,
+        tokenMode: tokenMode,
+        timeoutSeconds: TimeInterval(timeout),
+        started: started
+      )
     case "Edit":
       guard interactionMode.allowsFileMutations else {
         return errorResult(tool: "Edit", summary: (args["path"] as? String) ?? "", message: "Edit is disabled in \(interactionMode.displayName). Switch to Autonomous, Ask before changes, or Full access to modify files.", started: started)
@@ -758,6 +782,7 @@ public enum NativeWorkspaceTools {
   ) -> NativeToolExecutionResult {
     let pattern = ((args["pattern"] as? String) ?? "*").trimmingCharacters(in: .whitespacesAndNewlines)
     let subPath = args["path"] as? String
+    let offset = max(0, (args["offset"] as? Int) ?? 0)
     let limit = min(500, max(1, (args["limit"] as? Int) ?? 100))
 
     do {
@@ -815,17 +840,20 @@ public enum NativeWorkspaceTools {
             || (!effectivePattern.contains("/") && regex.firstMatch(in: name, options: [], range: NSRange(location: 0, length: name.utf16.count)) != nil)
           {
             matches.append(rel)
-            if matches.count >= limit { break }
           }
         }
       }
 
       matches.sort()
+      let totalMatches = matches.count
+      let page = Array(matches.dropFirst(offset).prefix(limit))
       let (raw, compacted) = OutputCompactor.compactGlobOutput(
-        matches: matches,
+        matches: page,
         limit: limit,
         pattern: pattern,
-        mode: tokenMode
+        mode: tokenMode,
+        offset: offset,
+        totalMatches: totalMatches
       )
       let duration = Int(Date().timeIntervalSince(started) * 1000)
       return NativeToolExecutionResult(

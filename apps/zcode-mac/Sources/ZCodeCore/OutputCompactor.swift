@@ -64,9 +64,10 @@ public enum OutputCompactor {
     let combinedRaw = [stdout, stderr].filter { !$0.isEmpty }.joined(separator: "\n")
     let rawBytes = combinedRaw.utf8.count
     let normalized = normalizeTerminalText(combinedRaw)
-    // Exempt failing command output from aggressive folding/clamping so diagnostics survive verbatim.
+    // Exempt failing command output and HTTP 403/429/challenge interstitials (e.g. curl exiting 0)
+    // from aggressive folding/clamping so diagnostics survive verbatim.
     let errorPreservationCap = 16_384
-    if exitCode != 0 && rawBytes <= errorPreservationCap {
+    if (exitCode != 0 || looksLikeHTTPInterstitial(normalized)) && rawBytes <= errorPreservationCap {
       var body = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
       var hydratedSites = 0
       if let workspacePath, !workspacePath.isEmpty {
@@ -205,17 +206,30 @@ public enum OutputCompactor {
   }
 
   /// Groups `Glob` paths by parent directory in Token Saver mode to avoid repeating long directory prefixes.
+  /// Emits explicit truncation/paging metadata whenever results hit `limit` or more files exist.
   public static func compactGlobOutput(
     matches: [String],
     limit: Int,
     pattern: String,
-    mode: TokenOptimizationMode
+    mode: TokenOptimizationMode,
+    offset: Int = 0,
+    totalMatches: Int? = nil
   ) -> (raw: String, compacted: String) {
     guard !matches.isEmpty else {
-      let msg = "No files matched '\(pattern)'."
+      let msg = offset > 0
+        ? "No files matched '\(pattern)' at offset \(offset)." + (totalMatches.map { " (total=\($0))" } ?? "")
+        : "No files matched '\(pattern)'."
       return (msg, msg)
     }
-    let raw = matches.joined(separator: "\n") + (matches.count >= limit ? "\n… (truncated at \(limit) files)" : "")
+
+    let capHit = totalMatches.map { offset + matches.count < $0 } ?? (matches.count >= limit)
+    let truncationFooter: String? = {
+      guard capHit else { return nil }
+      let totalLabel = totalMatches.map(String.init) ?? "\(offset + matches.count)+"
+      return "… (truncated: returned=\(matches.count), total=\(totalLabel), offset=\(offset), capHit=true, nextOffset=\(offset + matches.count))"
+    }()
+
+    let raw = matches.joined(separator: "\n") + (truncationFooter.map { "\n\($0)" } ?? "")
     guard mode == .saver, matches.count >= 4 else { return (raw, raw) }
 
     var grouped: [(dir: String, files: [String])] = []
@@ -235,8 +249,8 @@ public enum OutputCompactor {
     var out: [String] = grouped.map { entry in
       "\(entry.dir)/: \(entry.files.joined(separator: ", "))"
     }
-    if matches.count >= limit {
-      out.append("… (truncated at \(limit) files)")
+    if let truncationFooter {
+      out.append(truncationFooter)
     }
     let compacted = out.joined(separator: "\n")
     return (raw, compacted.utf8.count < raw.utf8.count ? compacted : raw)
@@ -355,6 +369,19 @@ public enum OutputCompactor {
     return false
   }
 
+  public static func looksLikeHTTPInterstitial(_ text: String) -> Bool {
+    let lower = text.prefix(8_192).lowercased()
+    return lower.contains("cf-ray:")
+      || lower.contains("just a moment...")
+      || lower.contains("attention required!")
+      || lower.contains("cf-browser-verification")
+      || lower.contains("verify you are human")
+      || lower.contains("http/2 403")
+      || lower.contains("http/1.1 403")
+      || lower.contains("http/2 429")
+      || lower.contains("http/1.1 429")
+  }
+
   private static func looksLikeFailureLine(_ trimmed: String) -> Bool {
     let lower = trimmed.lowercased()
     return lower.contains("error")
@@ -362,6 +389,12 @@ public enum OutputCompactor {
       || lower.contains("panic")
       || lower.contains("exception")
       || lower.contains("assert")
+      || lower.contains("403")
+      || lower.contains("429")
+      || lower.contains("forbidden")
+      || lower.contains("rate limit")
+      || lower.contains("cloudflare")
+      || lower.contains("cf-ray")
   }
 
   /// Extracts up to 3 in-workspace `path:line` error sites and reads `±2` surrounding lines.

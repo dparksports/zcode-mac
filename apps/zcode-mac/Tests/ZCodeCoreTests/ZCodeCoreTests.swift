@@ -2151,6 +2151,50 @@ struct ZCodeCoreTests {
     #expect(!spoken.contains("##"))
     #expect(spoken.contains("Done!"))
   }
+
+  @Test("NativeWebFetch strips HTML, detects Cloudflare/403/429 interstitials, and Glob emits paging metadata")
+  func nativeWebFetchAndGlobPaging() {
+    let html = """
+    <html><head><style>body{color:red}</style><script>alert(1)</script></head>
+    <body><!-- hidden --><h1>Spec Sheet</h1><p>Read <a href="https://example.com/spec.pdf">PDF</a></p></body></html>
+    """
+    let md = NativeWebFetch.htmlToMarkdown(html)
+    #expect(md.contains("# Spec Sheet"))
+    #expect(md.contains("[PDF](https://example.com/spec.pdf)"))
+    #expect(!md.contains("alert(1)"))
+    #expect(!md.contains("color:red"))
+    #expect(!md.contains("hidden"))
+
+    let cfReason = NativeWebFetch.detectInterstitial(
+      statusCode: 403,
+      headers: ["cf-ray": "abc123", "server": "cloudflare"],
+      body: "<title>Just a moment...</title>"
+    )
+    #expect(cfReason != nil)
+
+    let rateReason = NativeWebFetch.detectInterstitial(statusCode: 429, headers: [:], body: "Too Many Requests")
+    #expect(rateReason == "HTTP 429 rate-limited")
+
+    let curlCF = "HTTP/2 403\ncf-ray: 12345\n" + String(repeating: "<script>challenge</script>\n", count: 220)
+    let compactedCF = OutputCompactor.compact(stdout: curlCF, stderr: "", exitCode: 0, maxBytes: OutputCompactor.saverInlineBytes)
+    #expect(compactedCF.foldedPassLines == 0)
+    #expect(compactedCF.compactedText.contains("cf-ray: 12345"))
+
+    let files = (1...5).map { "src/file\($0).swift" }
+    let (_, globCompacted) = OutputCompactor.compactGlobOutput(
+      matches: files,
+      limit: 5,
+      pattern: "**/*.swift",
+      mode: .saver,
+      offset: 5,
+      totalMatches: 20
+    )
+    #expect(globCompacted.contains("returned=5"))
+    #expect(globCompacted.contains("total=20"))
+    #expect(globCompacted.contains("offset=5"))
+    #expect(globCompacted.contains("capHit=true"))
+    #expect(globCompacted.contains("nextOffset=10"))
+  }
 }
 
 private actor ActorCounter {
