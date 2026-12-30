@@ -299,6 +299,12 @@ public final class AppViewModel {
   public let subagentCancellationRegistry = SubagentCancellationRegistry()
   private var activeResumedSubagentTasks: [String: Task<Void, Never>] = [:]
   private var activeNativeSessionID: String = "native_\(UUID().uuidString)"
+  /// Pinned workspace path for the active conversation so browsing/switching folders never redirects relative tool writes.
+  public private(set) var activeSessionWorkspacePath: String = ""
+
+  public var effectiveConversationWorkspacePath: String {
+    activeSessionWorkspacePath.isEmpty ? selectedWorkspacePath : activeSessionWorkspacePath
+  }
 
   // Mobile Remote Control (default: Official ZCode Cloud Relay, disabled by default)
   public var remoteControlMode: RemoteControlMode = .cloudRelay
@@ -1679,6 +1685,7 @@ private final class SessionRuntime {
     selectedTaskID = nil
     subagentRuns = []
     activeNativeSessionID = "native_\(UUID().uuidString)"
+    activeSessionWorkspacePath = selectedWorkspacePath
     messages = []
     contextUsage = ContextUsageState()
     statusBanner = nil
@@ -1695,6 +1702,7 @@ private final class SessionRuntime {
     }
     detachActiveSessionIfRunning()
     selectedTaskID = task.id
+    activeSessionWorkspacePath = task.workspacePath
     if task.workspacePath != selectedWorkspacePath && FileManager.default.fileExists(atPath: task.workspacePath) {
       selectedWorkspacePath = task.workspacePath
       refreshWorkspaceSnapshot()
@@ -1762,7 +1770,7 @@ private final class SessionRuntime {
     flushStreamingDeltasNow()
     let runtime = SessionRuntime(
       sessionID: activeNativeSessionID,
-      workspacePath: selectedWorkspacePath,
+      workspacePath: effectiveConversationWorkspacePath,
       model: directModel,
       provider: directProvider.rawValue,
       interactionMode: interactionMode.rawValue,
@@ -1800,6 +1808,7 @@ private final class SessionRuntime {
     guard let runtime = sessionRuntimes.removeValue(forKey: sessionID) else { return false }
     runtime.deltaFlushTask?.cancel()
     runtime.deltaFlushTask = nil
+    activeSessionWorkspacePath = runtime.workspacePath
     messages = runtime.messages
     subagentRuns = runtime.subagentRuns
     streamingBuffer.copy(from: runtime.streamingBuffer)
@@ -2430,6 +2439,8 @@ private final class SessionRuntime {
 
     let assistantID = UUID().uuidString
     let targetSessionID = activeNativeSessionID
+    let workspace = effectiveConversationWorkspacePath
+    activeSessionWorkspacePath = workspace
     currentThoughtStartedAt = nil
     streamingBuffer.reset()
     streamingBuffer.messageID = assistantID
@@ -2442,7 +2453,6 @@ private final class SessionRuntime {
     persistActiveNativeSession()
     let effectiveMaxTurns = maxTurnsOverride ?? maxAgentSteps.maxTurnsValue
 
-    let workspace = selectedWorkspacePath
     let tokenMode = preferences.tokenOptimizationMode
     let toolSearch = preferences.toolSearchMode
     let currentEngine = engineMode
@@ -3346,13 +3356,13 @@ private final class SessionRuntime {
   }
 
   private func persistActiveNativeSession() {
-    guard !selectedWorkspacePath.isEmpty,
+    let workspace = effectiveConversationWorkspacePath
+    guard !workspace.isEmpty,
       let firstUser = messages.first(where: { $0.role == .user })
     else { return }
     let title = String(firstUser.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
     let snapshotMessages = messages
     let sessionID = activeNativeSessionID
-    let workspace = selectedWorkspacePath
     let mode = interactionMode.rawValue
     let model = directModel
     let provider = directProvider.rawValue

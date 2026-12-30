@@ -42,7 +42,7 @@ private struct MessageTimelineView: View {
             ForEach(viewModel.messages) { msg in
               MessageRowView(
                 message: msg,
-                workspacePath: viewModel.selectedWorkspacePath,
+                workspacePath: viewModel.effectiveConversationWorkspacePath,
                 speechOutput: viewModel.speechOutput,
                 onFork: { viewModel.forkConversation(throughMessageID: msg.id) },
                 onUndo: (msg.id == lastAssistantID && viewModel.canUndoTurn) ? { viewModel.undoLastTurn() } : nil
@@ -52,7 +52,7 @@ private struct MessageTimelineView: View {
             if streamingBuffer.isActive {
               StreamingMessageRowView(
                 buffer: streamingBuffer,
-                workspacePath: viewModel.selectedWorkspacePath
+                workspacePath: viewModel.effectiveConversationWorkspacePath
               )
               .id("streaming-active-turn")
             }
