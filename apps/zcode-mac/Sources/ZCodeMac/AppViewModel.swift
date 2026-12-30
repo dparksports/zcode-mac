@@ -100,11 +100,20 @@ public final class AppViewModel {
   // Navigation & layout
   public var activeSection: WorkspaceSection = .chat
   public var showSidebar = true
-  public var showInspector = true
+  public var showInspector = false
   public var showTerminal = false
 
   public func toggleSidebar() {
     showSidebar.toggle()
+  }
+
+  public func toggleInspector() {
+    setInspectorVisible(!showInspector)
+  }
+
+  public func setInspectorVisible(_ visible: Bool) {
+    showInspector = visible
+    defaults.set(visible, forKey: "zcode.mac.showInspector")
   }
   public var showContextPopover = false
   public var showQuotaPopover = false
@@ -381,6 +390,12 @@ public final class AppViewModel {
       self.isTasksSectionExpanded = defaults.bool(forKey: "zcode.mac.tasksSectionExpanded")
     } else {
       self.isTasksSectionExpanded = true
+    }
+
+    if defaults.object(forKey: "zcode.mac.showInspector") != nil {
+      self.showInspector = defaults.bool(forKey: "zcode.mac.showInspector")
+    } else {
+      self.showInspector = false
     }
 
     self.zaiAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .zai)
@@ -1742,7 +1757,7 @@ public final class AppViewModel {
       scratchPadPrompts.insert(ScratchPadPrompt(text: removedPrompt), at: 0)
       saveScratchPad()
     }
-    showInspector = true
+    setInspectorVisible(true)
 
     if messages.contains(where: { $0.role == .user }) {
       persistActiveNativeSession()

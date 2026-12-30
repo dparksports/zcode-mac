@@ -28,7 +28,7 @@ struct WorkspaceInspectorView: View {
       VStack(spacing: 0) {
         ScrollView {
           VStack(alignment: .leading, spacing: 14) {
-            HStack {
+            HStack(spacing: 8) {
               Text("Workspace Inspector")
                 .font(.system(size: 13, weight: .semibold))
               Spacer()
@@ -40,6 +40,18 @@ struct WorkspaceInspectorView: View {
               }
               .buttonStyle(.plain)
               .help("Refresh workspace snapshot")
+
+              Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                  viewModel.setInspectorVisible(false)
+                }
+              } label: {
+                Image(systemName: "xmark")
+                  .font(.system(size: 11, weight: .semibold))
+                  .foregroundStyle(.secondary)
+              }
+              .buttonStyle(.plain)
+              .help("Close Workspace Inspector (⌘I)")
             }
 
             GroupBox("Token Saver") {
