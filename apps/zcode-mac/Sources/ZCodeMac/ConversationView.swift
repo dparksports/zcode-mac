@@ -38,12 +38,14 @@ private struct MessageTimelineView: View {
       ScrollViewReader { proxy in
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 22) {
+            let lastAssistantID = viewModel.messages.last(where: { $0.role == .assistant })?.id
             ForEach(viewModel.messages) { msg in
               MessageRowView(
                 message: msg,
                 workspacePath: viewModel.selectedWorkspacePath,
                 speechOutput: viewModel.speechOutput,
-                onFork: { viewModel.forkConversation(throughMessageID: msg.id) }
+                onFork: { viewModel.forkConversation(throughMessageID: msg.id) },
+                onUndo: (msg.id == lastAssistantID && viewModel.canUndoTurn) ? { viewModel.undoLastTurn() } : nil
               )
               .id(msg.id)
             }
@@ -215,7 +217,13 @@ private struct ComposerBarView: View {
     VStack(spacing: 8) {
       if let banner = viewModel.statusBanner {
         HStack(spacing: 6) {
-          ProgressView().controlSize(.mini)
+          if viewModel.statusBannerIsSuccess {
+            Image(systemName: "checkmark.circle.fill")
+              .font(.system(size: 12))
+              .foregroundStyle(.green)
+          } else {
+            ProgressView().controlSize(.mini)
+          }
           Text(banner)
             .font(.system(size: 11.5))
             .foregroundStyle(.secondary)
@@ -1348,6 +1356,7 @@ private struct MessageRowView: View {
   let workspacePath: String
   var speechOutput: NativeSpeechOutputService? = nil
   var onFork: (() -> Void)? = nil
+  var onUndo: (() -> Void)? = nil
 
   var body: some View {
     switch message.role {
@@ -1385,7 +1394,8 @@ private struct MessageRowView: View {
         activeTools: [],
         workspacePath: workspacePath,
         speechOutput: speechOutput,
-        onFork: onFork
+        onFork: onFork,
+        onUndo: onUndo
       )
     }
   }
@@ -1408,6 +1418,7 @@ private struct AssistantTurnView: View {
   let workspacePath: String
   var speechOutput: NativeSpeechOutputService? = nil
   var onFork: (() -> Void)? = nil
+  var onUndo: (() -> Void)? = nil
 
   private let renderState = MessageRenderState()
 
@@ -1623,6 +1634,23 @@ private struct AssistantTurnView: View {
               }
               .buttonStyle(.plain)
               .help("Fork conversation from this response")
+            }
+
+            if let onUndo {
+              Button {
+                onUndo()
+              } label: {
+                HStack(spacing: 4) {
+                  Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 10.5))
+                  Text("Undo")
+                    .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .help("Undo this turn & save prompt to Scratch Pad (⌥⌘Z)")
             }
 
             Text(RelativeAgeFormatter.ago(startedAt))

@@ -488,15 +488,23 @@ struct SidebarView: View {
           .foregroundStyle(.orange)
       }
 
-      Button {
-        viewModel.startNewTask(inWorkspace: project.rootPath)
-      } label: {
-        Image(systemName: "square.and.pencil")
-          .font(.system(size: 11))
-          .foregroundStyle(.secondary)
+      if isExpanded {
+        Button {
+          viewModel.startNewTask(inWorkspace: project.rootPath)
+        } label: {
+          Image(systemName: "square.and.pencil")
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .help("New Task in \(project.name)")
+      } else if let latestDate = projectTasks.map(\.updatedAt).max() {
+        Text(RelativeAgeFormatter.compact(latestDate))
+          .font(.system(size: 10.5 * fontScale))
+          .foregroundStyle(isSelected ? Color.secondary : Color.primary.opacity(0.38))
+          .monospacedDigit()
+          .help("Last updated \(RelativeAgeFormatter.ago(latestDate))")
       }
-      .buttonStyle(.plain)
-      .help("New Task in \(project.name)")
     }
     .listRowBackground(
       isSelected

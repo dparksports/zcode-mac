@@ -23,211 +23,26 @@ struct WorkspaceInspectorView: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
-      ScrollView {
-        VStack(alignment: .leading, spacing: 14) {
-          HStack {
-            Text("Workspace Inspector")
-              .font(.system(size: 13, weight: .semibold))
-            Spacer()
-            Button {
-              viewModel.refreshWorkspaceSnapshot()
-            } label: {
-              Image(systemName: "arrow.clockwise")
-                .font(.system(size: 11.5))
+    VSplitView {
+      // Top Half: Workspace Inspector Cards
+      VStack(spacing: 0) {
+        ScrollView {
+          VStack(alignment: .leading, spacing: 14) {
+            HStack {
+              Text("Workspace Inspector")
+                .font(.system(size: 13, weight: .semibold))
+              Spacer()
+              Button {
+                viewModel.refreshWorkspaceSnapshot()
+              } label: {
+                Image(systemName: "arrow.clockwise")
+                  .font(.system(size: 11.5))
+              }
+              .buttonStyle(.plain)
+              .help("Refresh workspace snapshot")
             }
-            .buttonStyle(.plain)
-            .help("Refresh workspace snapshot")
-          }
 
-          GroupBox {
-            @Bindable var pad = dropState
-            VStack(alignment: .leading, spacing: 10) {
-              VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                  Text("Files (\(viewModel.scratchPadFiles.count))")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                  Spacer()
-                  Button {
-                    viewModel.addScratchPadFilesPanel()
-                  } label: {
-                    Label("Add File", systemImage: "plus")
-                      .font(.system(size: 10.5, weight: .medium))
-                  }
-                  .controlSize(.mini)
-                }
-
-                if viewModel.scratchPadFiles.isEmpty {
-                  HStack(spacing: 6) {
-                    Image(systemName: "tray.and.arrow.down")
-                      .font(.system(size: 12))
-                      .foregroundStyle(.secondary)
-                    Text("Drop photos, text, PDF, or Word files here")
-                      .font(.system(size: 11))
-                      .foregroundStyle(.secondary)
-                  }
-                  .frame(maxWidth: .infinity, alignment: .center)
-                  .padding(.vertical, 10)
-                  .background(
-                    RoundedRectangle(cornerRadius: 7)
-                      .strokeBorder(
-                        pad.isDropTargeted ? Color.accentColor : Color.primary.opacity(0.14),
-                        style: StrokeStyle(lineWidth: 1, dash: [4, 3])
-                      )
-                      .background(
-                        RoundedRectangle(cornerRadius: 7)
-                          .fill(pad.isDropTargeted ? Color.accentColor.opacity(0.08) : Color.clear)
-                      )
-                  )
-                } else {
-                  VStack(alignment: .leading, spacing: 4) {
-                    ForEach(viewModel.scratchPadFiles) { file in
-                      let exists = FileManager.default.fileExists(atPath: file.path)
-                      HStack(spacing: 6) {
-                        Image(systemName: scratchPadFileSymbol(file.url))
-                          .font(.system(size: 11))
-                          .foregroundStyle(exists ? Color.accentColor : Color.secondary)
-                        Text(file.displayName)
-                          .font(.system(size: 11.5))
-                          .foregroundStyle(exists ? Color.primary : Color.secondary)
-                          .lineLimit(1)
-                          .truncationMode(.middle)
-                        Spacer()
-                        if exists {
-                          Button {
-                            viewModel.attachScratchPadFileToComposer(file)
-                          } label: {
-                            Image(systemName: "plus.circle")
-                              .font(.system(size: 11.5))
-                          }
-                          .buttonStyle(.plain)
-                          .foregroundStyle(.secondary)
-                          .help("Attach to composer")
-
-                          Button {
-                            GeneratedFileAccess.revealInFinder(file.url)
-                          } label: {
-                            Image(systemName: "folder")
-                              .font(.system(size: 10.5))
-                          }
-                          .buttonStyle(.plain)
-                          .foregroundStyle(.secondary)
-                          .help("Show in Finder")
-                        }
-                        Button {
-                          viewModel.removeScratchPadFile(id: file.id)
-                        } label: {
-                          Image(systemName: "xmark")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.tertiary)
-                        .help("Remove from Scratch Pad")
-                      }
-                      .padding(.horizontal, 7)
-                      .padding(.vertical, 4)
-                      .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.04)))
-                      .help(file.path)
-                    }
-                  }
-                  .padding(4)
-                  .background(
-                    RoundedRectangle(cornerRadius: 7)
-                      .strokeBorder(pad.isDropTargeted ? Color.accentColor : Color.clear, lineWidth: 1)
-                  )
-                }
-              }
-              .onDrop(of: [.fileURL], isTargeted: $pad.isDropTargeted) { providers in
-                handleDroppedFiles(providers)
-              }
-
-              Divider().opacity(0.5)
-
-              HStack {
-                Text("Prompts (\(viewModel.scratchPadPrompts.count))")
-                  .font(.system(size: 11, weight: .semibold))
-                  .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                  viewModel.addNewScratchPadPrompt("")
-                } label: {
-                  Label("New Note", systemImage: "square.and.pencil")
-                    .font(.system(size: 10.5, weight: .medium))
-                }
-                .controlSize(.mini)
-              }
-
-              if viewModel.scratchPadPrompts.isEmpty {
-                Text("Undone prompts appear here so you can edit and replay them anytime.")
-                  .font(.system(size: 11))
-                  .foregroundStyle(.tertiary)
-                  .fixedSize(horizontal: false, vertical: true)
-              } else {
-                VStack(alignment: .leading, spacing: 8) {
-                  ForEach(viewModel.scratchPadPrompts) { item in
-                    VStack(alignment: .leading, spacing: 6) {
-                      TextEditor(
-                        text: Binding(
-                          get: { item.text },
-                          set: { viewModel.updateScratchPadPrompt(id: item.id, text: $0) }
-                        )
-                      )
-                      .font(.system(size: 11.5))
-                      .scrollContentBackground(.hidden)
-                      .frame(minHeight: 48, maxHeight: 110)
-                      .padding(5)
-                      .background(
-                        RoundedRectangle(cornerRadius: 6)
-                          .fill(Color(nsColor: .textBackgroundColor))
-                      )
-
-                      HStack(spacing: 6) {
-                        Text(RelativeAgeFormatter.ago(item.createdAt))
-                          .font(.system(size: 10))
-                          .foregroundStyle(.tertiary)
-                        Spacer()
-                        Button("Load") {
-                          viewModel.loadScratchPadPrompt(item)
-                        }
-                        .controlSize(.mini)
-                        .help("Load prompt and Scratch Pad files into composer")
-
-                        Button("Replay") {
-                          viewModel.replayScratchPadPrompt(item)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.mini)
-                        .disabled(viewModel.isGenerating || item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .help("Send this prompt now")
-
-                        Button {
-                          viewModel.removeScratchPadPrompt(id: item.id)
-                        } label: {
-                          Image(systemName: "trash")
-                            .font(.system(size: 10))
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
-                        .help("Delete prompt from Scratch Pad")
-                      }
-                    }
-                    .padding(7)
-                    .background(
-                      RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.primary.opacity(0.04))
-                    )
-                  }
-                }
-              }
-            }
-            .padding(4)
-          } label: {
-            Label("Scratch Pad", systemImage: "note.text")
-              .font(.system(size: 12, weight: .semibold))
-          }
-
-          GroupBox("Token Saver") {
+            GroupBox("Token Saver") {
             VStack(alignment: .leading, spacing: 8) {
               Picker("Mode", selection: Binding(
                 get: { viewModel.preferences.tokenOptimizationMode },
@@ -340,8 +155,230 @@ struct WorkspaceInspectorView: View {
       }
       .padding(.horizontal, 14)
       .padding(.vertical, 8)
+      }
+      .frame(minHeight: 180, maxHeight: .infinity)
+      .background(ZCodeTheme.sidebarBackground(colorScheme))
+
+      // Bottom Half: Dedicated Grey Scratch Pad with Drag-and-Drop Graphics
+      scratchPadPanel
+        .frame(minHeight: 220, idealHeight: 340, maxHeight: .infinity)
     }
-    .background(ZCodeTheme.sidebarBackground(colorScheme))
+  }
+
+  private var scratchPadPanel: some View {
+    @Bindable var pad = dropState
+    return VStack(spacing: 0) {
+      HStack(spacing: 8) {
+        Label("Scratch Pad", systemImage: "note.text")
+          .font(.system(size: 12.5, weight: .semibold))
+        Spacer()
+        Button {
+          viewModel.addScratchPadFilesPanel()
+        } label: {
+          Label("File", systemImage: "plus")
+            .font(.system(size: 10.5, weight: .medium))
+        }
+        .controlSize(.mini)
+        .help("Add photos, text, PDF, or Word files")
+
+        Button {
+          viewModel.addNewScratchPadPrompt("")
+        } label: {
+          Label("Note", systemImage: "square.and.pencil")
+            .font(.system(size: 10.5, weight: .medium))
+        }
+        .controlSize(.mini)
+        .help("Create a new editable prompt note")
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 10)
+
+      Divider().opacity(0.45)
+
+      ScrollView {
+        VStack(alignment: .leading, spacing: 12) {
+          // Inviting Drag-and-Drop Zone + File Tray
+          if viewModel.scratchPadFiles.isEmpty {
+            VStack(spacing: 8) {
+              ZStack {
+                Circle()
+                  .fill(pad.isDropTargeted ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.08))
+                  .frame(width: 44, height: 44)
+                Image(systemName: pad.isDropTargeted ? "arrow.down.doc.fill" : "tray.and.arrow.down.fill")
+                  .font(.system(size: 19, weight: .medium))
+                  .foregroundStyle(pad.isDropTargeted ? Color.accentColor : Color.secondary)
+              }
+              VStack(spacing: 2) {
+                Text(pad.isDropTargeted ? "Release to add files" : "Drop files here")
+                  .font(.system(size: 12, weight: .semibold))
+                  .foregroundStyle(pad.isDropTargeted ? Color.accentColor : Color.primary.opacity(0.85))
+                Text("Photos, text, PDF, or Word (.docx/.doc)")
+                  .font(.system(size: 10.5))
+                  .foregroundStyle(.secondary)
+              }
+              Button("Choose Files…") {
+                viewModel.addScratchPadFilesPanel()
+              }
+              .controlSize(.mini)
+              .padding(.top, 2)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 18)
+            .padding(.horizontal, 10)
+            .background(
+              RoundedRectangle(cornerRadius: 10)
+                .fill(pad.isDropTargeted ? Color.accentColor.opacity(0.08) : Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.03))
+                .overlay(
+                  RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(
+                      pad.isDropTargeted ? Color.accentColor : Color.primary.opacity(0.18),
+                      style: StrokeStyle(lineWidth: pad.isDropTargeted ? 1.5 : 1, dash: [5, 4])
+                    )
+                )
+            )
+          } else {
+            VStack(alignment: .leading, spacing: 5) {
+              Text("Files (\(viewModel.scratchPadFiles.count))")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+              ForEach(viewModel.scratchPadFiles) { file in
+                let exists = FileManager.default.fileExists(atPath: file.path)
+                HStack(spacing: 6) {
+                  Image(systemName: scratchPadFileSymbol(file.url))
+                    .font(.system(size: 11))
+                    .foregroundStyle(exists ? Color.accentColor : Color.secondary)
+                  Text(file.displayName)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(exists ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                  Spacer()
+                  if exists {
+                    Button {
+                      viewModel.attachScratchPadFileToComposer(file)
+                    } label: {
+                      Image(systemName: "plus.circle")
+                        .font(.system(size: 11.5))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Attach to composer")
+
+                    Button {
+                      GeneratedFileAccess.revealInFinder(file.url)
+                    } label: {
+                      Image(systemName: "folder")
+                        .font(.system(size: 10.5))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Show in Finder")
+                  }
+                  Button {
+                    viewModel.removeScratchPadFile(id: file.id)
+                  } label: {
+                    Image(systemName: "xmark")
+                      .font(.system(size: 9.5, weight: .semibold))
+                  }
+                  .buttonStyle(.plain)
+                  .foregroundStyle(.tertiary)
+                  .help("Remove from Scratch Pad")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.65 : 0.9)))
+                .help(file.path)
+              }
+            }
+          }
+
+          // Saved / Undone Prompt Cards
+          VStack(alignment: .leading, spacing: 6) {
+            HStack {
+              Text("Saved Prompts (\(viewModel.scratchPadPrompts.count))")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+              Spacer()
+            }
+
+            if viewModel.scratchPadPrompts.isEmpty {
+              Text("Use Undo (⌥⌘Z) on any turn to save its prompt here for editing and replay.")
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+            } else {
+              ForEach(viewModel.scratchPadPrompts) { item in
+                VStack(alignment: .leading, spacing: 6) {
+                  TextEditor(
+                    text: Binding(
+                      get: { item.text },
+                      set: { viewModel.updateScratchPadPrompt(id: item.id, text: $0) }
+                    )
+                  )
+                  .font(.system(size: 11.5))
+                  .scrollContentBackground(.hidden)
+                  .frame(minHeight: 48, maxHeight: 110)
+                  .padding(5)
+                  .background(
+                    RoundedRectangle(cornerRadius: 6)
+                      .fill(Color(nsColor: .textBackgroundColor))
+                  )
+
+                  HStack(spacing: 6) {
+                    Text(RelativeAgeFormatter.ago(item.createdAt))
+                      .font(.system(size: 10))
+                      .foregroundStyle(.tertiary)
+                    Spacer()
+                    Button("Load") {
+                      viewModel.loadScratchPadPrompt(item)
+                    }
+                    .controlSize(.mini)
+                    .help("Load prompt and Scratch Pad files into composer")
+
+                    Button("Replay") {
+                      viewModel.replayScratchPadPrompt(item)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .disabled(viewModel.isGenerating || item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help("Send this prompt now")
+
+                    Button {
+                      viewModel.removeScratchPadPrompt(id: item.id)
+                    } label: {
+                      Image(systemName: "trash")
+                        .font(.system(size: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Delete prompt from Scratch Pad")
+                  }
+                }
+                .padding(8)
+                .background(
+                  RoundedRectangle(cornerRadius: 8)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.65 : 0.9))
+                )
+              }
+            }
+          }
+        }
+        .padding(14)
+      }
+    }
+    .background(
+      colorScheme == .dark
+        ? Color(red: 30.0 / 255.0, green: 32.0 / 255.0, blue: 37.0 / 255.0)
+        : Color(nsColor: .underPageBackgroundColor)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 0)
+        .strokeBorder(pad.isDropTargeted ? Color.accentColor : Color.clear, lineWidth: 2)
+    )
+    .onDrop(of: [.fileURL], isTargeted: $pad.isDropTargeted) { providers in
+      handleDroppedFiles(providers)
+    }
   }
 
   private func infoRow(label: String, value: String) -> some View {

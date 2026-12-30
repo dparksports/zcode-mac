@@ -252,6 +252,8 @@ public final class AppViewModel {
   public var messages: [ChatMessage] = []
   public var isGenerating = false
   public var statusBanner: String?
+  public var statusBannerIsSuccess = false
+  private var statusBannerTask: Task<Void, Never>?
   public var contextUsage = ContextUsageState()
   public var workspaceSnapshot: WorkspaceSnapshot?
   public var discoveredCLI: CLIBridgeEndpoint?
@@ -538,8 +540,24 @@ public final class AppViewModel {
     subagentRuns = []
     messages = sliced
     activeSection = .chat
-    statusBanner = "Forked conversation into a new native session."
+    expandedProjectPaths.insert(workspace)
     reloadFromDisk()
+    reloadTasksForWorkspace(workspace)
+    showTransientBanner("Forked conversation into a new session.")
+  }
+
+  public func showTransientBanner(_ text: String, isSuccess: Bool = true, durationSeconds: Double = 2.5) {
+    statusBannerTask?.cancel()
+    statusBannerIsSuccess = isSuccess
+    statusBanner = text
+    statusBannerTask = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(durationSeconds))
+      guard let self, !Task.isCancelled else { return }
+      if self.statusBanner == text {
+        self.statusBanner = nil
+        self.statusBannerIsSuccess = false
+      }
+    }
   }
 
   public func copyActiveUserID() {
