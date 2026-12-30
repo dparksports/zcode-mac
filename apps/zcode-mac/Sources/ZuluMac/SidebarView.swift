@@ -1,5 +1,5 @@
 import SwiftUI
-import ZCodeCore
+import ZuluCore
 
 struct SidebarView: View {
   @Environment(\.colorScheme) private var colorScheme

@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 import Observation
-import ZCodeCore
+import ZuluCore
 
 public enum WorkspaceSection: String, CaseIterable, Identifiable, Sendable {
   case chat
@@ -100,11 +100,20 @@ public final class AppViewModel {
   // Navigation & layout
   public var activeSection: WorkspaceSection = .chat
   public var showSidebar = true
-  public var showInspector = true
+  public var showInspector = false
   public var showTerminal = false
 
   public func toggleSidebar() {
     showSidebar.toggle()
+  }
+
+  public func toggleInspector() {
+    setInspectorVisible(!showInspector)
+  }
+
+  public func setInspectorVisible(_ visible: Bool) {
+    showInspector = visible
+    defaults.set(visible, forKey: "zcode.mac.showInspector")
   }
   public var showContextPopover = false
   public var showQuotaPopover = false
@@ -335,6 +344,7 @@ public final class AppViewModel {
   private let defaults = UserDefaults.standard
 
   public init() {
+    Self.migrateLegacyDefaultsIfNeeded(into: defaults)
     let loadedPrefs = settingsStore.load()
     self.preferences = loadedPrefs
 
@@ -381,6 +391,12 @@ public final class AppViewModel {
       self.isTasksSectionExpanded = defaults.bool(forKey: "zcode.mac.tasksSectionExpanded")
     } else {
       self.isTasksSectionExpanded = true
+    }
+
+    if defaults.object(forKey: "zcode.mac.showInspector") != nil {
+      self.showInspector = defaults.bool(forKey: "zcode.mac.showInspector")
+    } else {
+      self.showInspector = false
     }
 
     self.zaiAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .zai)
@@ -1182,7 +1198,7 @@ public final class AppViewModel {
     panel.canChooseFiles = false
     panel.allowsMultipleSelection = false
     panel.prompt = "Open Project"
-    panel.message = "Choose an existing local project folder to add to ZCode Native"
+    panel.message = "Choose an existing local project folder to add to zLudicrous"
     if panel.runModal() == .OK, let url = panel.url {
       let path = url.standardizedFileURL.path
       let name = url.lastPathComponent
@@ -1742,7 +1758,7 @@ public final class AppViewModel {
       scratchPadPrompts.insert(ScratchPadPrompt(text: removedPrompt), at: 0)
       saveScratchPad()
     }
-    showInspector = true
+    setInspectorVisible(true)
 
     if messages.contains(where: { $0.role == .user }) {
       persistActiveNativeSession()
@@ -2469,6 +2485,19 @@ public final class AppViewModel {
         break
       }
     }
+  }
+
+  private static func migrateLegacyDefaultsIfNeeded(into defaults: UserDefaults) {
+    let migratedKey = "zulu.mac.migratedFromZCodeDefaults"
+    guard !defaults.bool(forKey: migratedKey) else { return }
+    if let legacy = UserDefaults(suiteName: "com.dparksports.zcode.mac") {
+      for (key, value) in legacy.dictionaryRepresentation() where key.hasPrefix("zcode.mac.") {
+        if defaults.object(forKey: key) == nil {
+          defaults.set(value, forKey: key)
+        }
+      }
+    }
+    defaults.set(true, forKey: migratedKey)
   }
 
   public func upsertSubagentRun(_ record: SubagentRunRecord) {

@@ -1,6 +1,6 @@
 import AppKit
 import SwiftUI
-import ZCodeCore
+import ZuluCore
 
 @MainActor
 @Observable

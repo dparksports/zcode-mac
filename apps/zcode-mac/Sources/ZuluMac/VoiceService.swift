@@ -3,7 +3,7 @@ import AVFoundation
 import Foundation
 import Observation
 import Speech
-import ZCodeCore
+import ZuluCore
 
 @MainActor
 @Observable

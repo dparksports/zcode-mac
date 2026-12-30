@@ -6,7 +6,7 @@ public final class PtyTerminalSession: @unchecked Sendable {
   private var masterFD: Int32 = -1
   private var childPID: pid_t = -1
   private var readSource: DispatchSourceRead?
-  private let queue = DispatchQueue(label: "com.dparksports.zcode.mac.pty", qos: .userInitiated)
+  private let queue = DispatchQueue(label: "com.magicpoint.zulu.mac.pty", qos: .userInitiated)
 
   public var isRunning: Bool { masterFD >= 0 && childPID > 0 }
 

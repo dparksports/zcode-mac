@@ -1,10 +1,10 @@
 import AppKit
 import Observation
 import SwiftUI
-import ZCodeCore
+import ZuluCore
 
 @main
-struct ZCodeMacApp: App {
+struct ZuluMacApp: App {
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
   private let viewModel = AppViewModel()
 
@@ -38,7 +38,7 @@ struct ZCodeMacApp: App {
 
         Button(viewModel.showInspector ? "Hide Inspector" : "Show Inspector") {
           withAnimation(.easeInOut(duration: 0.18)) {
-            viewModel.showInspector.toggle()
+            viewModel.toggleInspector()
           }
         }
         .keyboardShortcut("i", modifiers: .command)
@@ -190,12 +190,13 @@ struct RootWorkspaceView: View {
 
         Button {
           withAnimation(.easeInOut(duration: 0.16)) {
-            viewModel.showInspector.toggle()
+            viewModel.toggleInspector()
           }
         } label: {
-          Image(systemName: "sidebar.right")
+          Image(systemName: viewModel.showInspector ? "sidebar.right" : "sidebar.trailing")
+            .foregroundStyle(viewModel.showInspector ? Color.accentColor : Color.secondary)
         }
-        .help("Toggle Workspace Inspector (⌘I)")
+        .help(viewModel.showInspector ? "Hide Workspace Inspector (⌘I)" : "Show Workspace Inspector (⌘I)")
       }
     }
     .preferredColorScheme(preferredScheme)

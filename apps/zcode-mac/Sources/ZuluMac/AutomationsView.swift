@@ -1,6 +1,6 @@
 import Observation
 import SwiftUI
-import ZCodeCore
+import ZuluCore
 
 @MainActor
 @Observable

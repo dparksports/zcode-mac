@@ -2,7 +2,7 @@ import AppKit
 import CryptoKit
 import Observation
 import SwiftUI
-import ZCodeCore
+import ZuluCore
 
 @MainActor
 @Observable
@@ -378,7 +378,7 @@ private final class PluginIconMemoryCache {
     }
     let siblingBundleURL = Bundle.main.bundleURL
       .deletingLastPathComponent()
-      .appendingPathComponent("ZCodeMac_ZCodeMac.bundle")
+      .appendingPathComponent("zLudicrous_ZuluMac.bundle")
     if let siblingBundle = Bundle(url: siblingBundleURL),
       let url = siblingBundle.url(forResource: slug, withExtension: "png", subdirectory: "PluginIcons")
     {

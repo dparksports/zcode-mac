@@ -2,18 +2,18 @@
 import PackageDescription
 
 let package = Package(
-  name: "ZCodeMac",
+  name: "zLudicrous",
   platforms: [
     .macOS(.v14),
   ],
   products: [
-    .library(name: "ZCodeCore", targets: ["ZCodeCore"]),
-    .executable(name: "ZCodeMac", targets: ["ZCodeMac"]),
-    .executable(name: "zcode-swift", targets: ["ZCodeCLI"]),
+    .library(name: "ZuluCore", targets: ["ZuluCore"]),
+    .executable(name: "ZuluMac", targets: ["ZuluMac"]),
+    .executable(name: "zludicrous", targets: ["ZuluCLI"]),
   ],
   targets: [
     .target(
-      name: "ZCodeCore",
+      name: "ZuluCore",
       linkerSettings: [
         .linkedLibrary("sqlite3"),
         .linkedFramework("Security"),
@@ -25,12 +25,12 @@ let package = Package(
       ]
     ),
     .executableTarget(
-      name: "ZCodeCLI",
-      dependencies: ["ZCodeCore"]
+      name: "ZuluCLI",
+      dependencies: ["ZuluCore"]
     ),
     .executableTarget(
-      name: "ZCodeMac",
-      dependencies: ["ZCodeCore"],
+      name: "ZuluMac",
+      dependencies: ["ZuluCore"],
       resources: [
         .copy("Resources/PluginIcons"),
       ],
@@ -40,8 +40,8 @@ let package = Package(
       ]
     ),
     .testTarget(
-      name: "ZCodeCoreTests",
-      dependencies: ["ZCodeCore"]
+      name: "ZuluCoreTests",
+      dependencies: ["ZuluCore"]
     ),
   ]
 )

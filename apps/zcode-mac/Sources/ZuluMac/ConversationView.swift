@@ -1,6 +1,6 @@
 import Observation
 import SwiftUI
-import ZCodeCore
+import ZuluCore
 
 struct ConversationView: View {
   @Environment(\.colorScheme) private var colorScheme
@@ -92,9 +92,9 @@ private struct MessageTimelineView: View {
         .background(Circle().fill(Color.accentColor.opacity(0.1)))
 
       VStack(spacing: 6) {
-        Text("ZCode Native")
+        Text("zLudicrous")
           .font(.system(size: 24, weight: .semibold))
-        Text("Ludicrously fast, token-optimized ZCode — native for Apple Macs.")
+        Text("Ludicrously fast, token-optimized AI coding workspace — pure Swift for Apple Macs.")
           .font(.system(size: 14, weight: .medium))
           .foregroundStyle(.primary.opacity(0.85))
         Text("Zero Electron · Zero Node · Pure Swift 6 · Native Tools & Token Saver")
@@ -347,7 +347,7 @@ private struct ComposerBarView: View {
         TextField(
           viewModel.isGenerating
             ? "Type next prompt… (↩ to queue, ⌘↩ to send now)"
-            : "Ask ZCode… or type /model, /snapshot, /outline <file>, /compact, or !<cmd>",
+            : "Ask zLudicrous… or type /model, /snapshot, /outline <file>, /compact, or !<cmd>",
           text: $draft.text,
           axis: .vertical
         )

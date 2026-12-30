@@ -5,7 +5,7 @@ import ImageIO
 import SQLite3
 import Testing
 import UniformTypeIdentifiers
-@testable import ZCodeCore
+@testable import ZuluCore
 
 @Suite("ZCodeCore Native Token Saver & Pure Swift Agent Tests")
 struct ZCodeCoreTests {

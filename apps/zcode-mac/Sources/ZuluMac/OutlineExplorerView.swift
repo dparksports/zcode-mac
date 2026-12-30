@@ -1,5 +1,5 @@
 import SwiftUI
-import ZCodeCore
+import ZuluCore
 
 struct OutlineExplorerView: View {
   @Environment(\.colorScheme) private var colorScheme
