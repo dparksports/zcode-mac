@@ -92,6 +92,24 @@ public final class StreamingTurnBuffer {
     activeTools = []
     timestamp = Date()
   }
+
+  public func snapshot() -> StreamingTurnBuffer {
+    let copy = StreamingTurnBuffer()
+    copy.copy(from: self)
+    return copy
+  }
+
+  public func copy(from other: StreamingTurnBuffer) {
+    isActive = other.isActive
+    messageID = other.messageID
+    model = other.model
+    text = other.text
+    reasoning = other.reasoning
+    toolCalls = other.toolCalls
+    segments = other.segments
+    activeTools = other.activeTools
+    timestamp = other.timestamp
+  }
 }
 
 @MainActor
@@ -317,6 +335,71 @@ public final class AppViewModel {
   public var isTerminalRunning = false
   private let ptySession = PtyTerminalSession()
 
+@MainActor
+private final class SessionRuntime {
+  let sessionID: String
+  var workspacePath: String
+  var model: String
+  var provider: String
+  var interactionMode: String
+  var messages: [ChatMessage]
+  var subagentRuns: [SubagentRunRecord]
+  var streamingBuffer: StreamingTurnBuffer
+  var isGenerating: Bool
+  var statusBanner: String?
+  var streamTask: Task<Void, Never>?
+  var steeringInbox: SteeringInbox?
+  var pendingTextDelta: String
+  var pendingReasoningDelta: String
+  var currentThoughtStartedAt: Date?
+  var deltaFlushTask: Task<Void, Never>?
+  var contextUsage: ContextUsageState
+  var turnLimitReachedTurns: Int?
+  var loopDetectedNotice: String?
+
+  init(
+    sessionID: String,
+    workspacePath: String,
+    model: String,
+    provider: String,
+    interactionMode: String,
+    messages: [ChatMessage],
+    subagentRuns: [SubagentRunRecord],
+    streamingBuffer: StreamingTurnBuffer,
+    isGenerating: Bool,
+    statusBanner: String?,
+    streamTask: Task<Void, Never>?,
+    steeringInbox: SteeringInbox?,
+    pendingTextDelta: String,
+    pendingReasoningDelta: String,
+    currentThoughtStartedAt: Date?,
+    deltaFlushTask: Task<Void, Never>?,
+    contextUsage: ContextUsageState,
+    turnLimitReachedTurns: Int?,
+    loopDetectedNotice: String?
+  ) {
+    self.sessionID = sessionID
+    self.workspacePath = workspacePath
+    self.model = model
+    self.provider = provider
+    self.interactionMode = interactionMode
+    self.messages = messages
+    self.subagentRuns = subagentRuns
+    self.streamingBuffer = streamingBuffer
+    self.isGenerating = isGenerating
+    self.statusBanner = statusBanner
+    self.streamTask = streamTask
+    self.steeringInbox = steeringInbox
+    self.pendingTextDelta = pendingTextDelta
+    self.pendingReasoningDelta = pendingReasoningDelta
+    self.currentThoughtStartedAt = currentThoughtStartedAt
+    self.deltaFlushTask = deltaFlushTask
+    self.contextUsage = contextUsage
+    self.turnLimitReachedTurns = turnLimitReachedTurns
+    self.loopDetectedNotice = loopDetectedNotice
+  }
+}
+
   // Stores & async streaming tasks
   private let settingsStore = ZCodeSettingsStore()
   private let taskStore = ZCodeTaskIndexStore()
@@ -327,6 +410,9 @@ public final class AppViewModel {
   private var activeOAuthTask: Task<Void, Never>?
   private var activeSteeringInbox: SteeringInbox?
   private var automationSchedulerTask: Task<Void, Never>?
+  /// Sessions currently running in the background (excluding or including the active visible session).
+  public private(set) var runningSessionIDs: Set<String> = []
+  @ObservationIgnored private var sessionRuntimes: [String: SessionRuntime] = [:]
 
   // 30 Hz (~33 ms) streaming delta coalescing buffers (not @Observable — zero SwiftUI work per token)
   @ObservationIgnored private var pendingTextDelta = ""
@@ -1589,18 +1675,25 @@ public final class AppViewModel {
   }
 
   public func startNewConversation() {
-    cancelGeneration()
+    detachActiveSessionIfRunning()
     selectedTaskID = nil
     subagentRuns = []
     activeNativeSessionID = "native_\(UUID().uuidString)"
     messages = []
     contextUsage = ContextUsageState()
     statusBanner = nil
+    turnLimitReachedTurns = nil
+    loopDetectedNotice = nil
     activeSection = .chat
+    syncRunningSessionIDs()
   }
 
   public func selectTask(_ task: TaskRecord) {
-    cancelGeneration()
+    if task.id == activeNativeSessionID && selectedTaskID == task.id {
+      activeSection = .chat
+      return
+    }
+    detachActiveSessionIfRunning()
     selectedTaskID = task.id
     if task.workspacePath != selectedWorkspacePath && FileManager.default.fileExists(atPath: task.workspacePath) {
       selectedWorkspacePath = task.workspacePath
@@ -1611,11 +1704,17 @@ public final class AppViewModel {
 
     if task.source == .native {
       activeNativeSessionID = task.id
-      let restored = nativeSessionStore.loadMessages(sessionID: task.id)
-      messages = restored.isEmpty
-        ? [ChatMessage(role: .system, text: "Loaded native session **\(task.title)**.")]
-        : restored
-      subagentRuns = nativeSessionStore.loadSubagents(parentSessionID: task.id)
+      if !attachSessionRuntimeIfPresent(for: task.id) {
+        let restored = nativeSessionStore.loadMessages(sessionID: task.id)
+        messages = restored.isEmpty
+          ? [ChatMessage(role: .system, text: "Loaded native session **\(task.title)**.")]
+          : restored
+        subagentRuns = nativeSessionStore.loadSubagents(parentSessionID: task.id)
+        contextUsage = ContextUsageState()
+        contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: directModel)
+        turnLimitReachedTurns = nil
+        loopDetectedNotice = nil
+      }
     } else {
       // Fork into a fresh native session ID if the user sends follow-ups, keeping CLI DB read-only.
       activeNativeSessionID = "native_\(UUID().uuidString)"
@@ -1631,7 +1730,94 @@ public final class AppViewModel {
       } else {
         messages = historical
       }
+      contextUsage = ContextUsageState()
+      contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: directModel)
+      turnLimitReachedTurns = nil
+      loopDetectedNotice = nil
     }
+    syncRunningSessionIDs()
+  }
+
+  private func syncRunningSessionIDs() {
+    var running = Set(sessionRuntimes.values.filter(\.isGenerating).map(\.sessionID))
+    if isGenerating {
+      running.insert(activeNativeSessionID)
+    }
+    runningSessionIDs = running
+  }
+
+  private func detachActiveSessionIfRunning() {
+    guard isGenerating else {
+      activeStreamTask = nil
+      activeSteeringInbox = nil
+      streamingBuffer.reset()
+      pendingTextDelta = ""
+      pendingReasoningDelta = ""
+      currentThoughtStartedAt = nil
+      deltaFlushTask?.cancel()
+      deltaFlushTask = nil
+      return
+    }
+    // Keep the active turn running in the background inside `sessionRuntimes` instead of cancelling it.
+    flushStreamingDeltasNow()
+    let runtime = SessionRuntime(
+      sessionID: activeNativeSessionID,
+      workspacePath: selectedWorkspacePath,
+      model: directModel,
+      provider: directProvider.rawValue,
+      interactionMode: interactionMode.rawValue,
+      messages: messages,
+      subagentRuns: subagentRuns,
+      streamingBuffer: streamingBuffer.snapshot(),
+      isGenerating: isGenerating,
+      statusBanner: statusBanner,
+      streamTask: activeStreamTask,
+      steeringInbox: activeSteeringInbox,
+      pendingTextDelta: pendingTextDelta,
+      pendingReasoningDelta: pendingReasoningDelta,
+      currentThoughtStartedAt: currentThoughtStartedAt,
+      deltaFlushTask: nil,
+      contextUsage: contextUsage,
+      turnLimitReachedTurns: turnLimitReachedTurns,
+      loopDetectedNotice: loopDetectedNotice
+    )
+    sessionRuntimes[activeNativeSessionID] = runtime
+    // Clear visible active slots without cancelling `runtime.streamTask`.
+    activeStreamTask = nil
+    activeSteeringInbox = nil
+    isGenerating = false
+    statusBanner = nil
+    streamingBuffer.reset()
+    pendingTextDelta = ""
+    pendingReasoningDelta = ""
+    currentThoughtStartedAt = nil
+    deltaFlushTask?.cancel()
+    deltaFlushTask = nil
+    syncRunningSessionIDs()
+  }
+
+  private func attachSessionRuntimeIfPresent(for sessionID: String) -> Bool {
+    guard let runtime = sessionRuntimes.removeValue(forKey: sessionID) else { return false }
+    runtime.deltaFlushTask?.cancel()
+    runtime.deltaFlushTask = nil
+    messages = runtime.messages
+    subagentRuns = runtime.subagentRuns
+    streamingBuffer.copy(from: runtime.streamingBuffer)
+    isGenerating = runtime.isGenerating
+    statusBanner = runtime.statusBanner
+    activeStreamTask = runtime.streamTask
+    activeSteeringInbox = runtime.steeringInbox
+    pendingTextDelta = runtime.pendingTextDelta
+    pendingReasoningDelta = runtime.pendingReasoningDelta
+    currentThoughtStartedAt = runtime.currentThoughtStartedAt
+    contextUsage = runtime.contextUsage
+    turnLimitReachedTurns = runtime.turnLimitReachedTurns
+    loopDetectedNotice = runtime.loopDetectedNotice
+    if !pendingTextDelta.isEmpty || !pendingReasoningDelta.isEmpty {
+      flushStreamingDeltasNow()
+    }
+    syncRunningSessionIDs()
+    return true
   }
 
   public func runMicrocompactNow() {
@@ -2004,6 +2190,8 @@ public final class AppViewModel {
     activeSteeringInbox = nil
     isGenerating = false
     statusBanner = nil
+    persistActiveNativeSession()
+    syncRunningSessionIDs()
   }
 
   /// Enter key behavior: sends immediately when idle, or queues when the agent is busy.
@@ -2235,6 +2423,7 @@ public final class AppViewModel {
     }
 
     let assistantID = UUID().uuidString
+    let targetSessionID = activeNativeSessionID
     currentThoughtStartedAt = nil
     streamingBuffer.reset()
     streamingBuffer.messageID = assistantID
@@ -2242,6 +2431,9 @@ public final class AppViewModel {
     streamingBuffer.timestamp = Date()
     streamingBuffer.isActive = true
     isGenerating = true
+    syncRunningSessionIDs()
+    // Persist user prompt immediately so switching tasks (or restarting) never loses the in-progress turn.
+    persistActiveNativeSession()
     let effectiveMaxTurns = maxTurnsOverride ?? maxAgentSteps.maxTurnsValue
 
     let workspace = selectedWorkspacePath
@@ -2264,26 +2456,26 @@ public final class AppViewModel {
       do {
         var attachedImages: [AttachedImagePayload] = []
         if !attachments.isEmpty {
-          statusBanner = "Preparing \(attachments.count) attachment\(attachments.count == 1 ? "" : "s")…"
+          setStatusBanner("Preparing \(attachments.count) attachment\(attachments.count == 1 ? "" : "s")…", for: targetSessionID)
           let batch = await NativeAttachmentProcessor.process(
             attachments: attachments,
             localExtractionOnly: localOnlySnapshot,
             cache: cache,
             onProgress: { progress in
               Task { @MainActor in
-                self.statusBanner = progress.message
+                self.setStatusBanner(progress.message, for: targetSessionID)
               }
             }
           )
           guard !Task.isCancelled else {
-            finishStreaming(id: assistantID, persist: false)
+            finishStreaming(id: assistantID, sessionID: targetSessionID, persist: false)
             return
           }
           attachedImages = batch.images
           if !batch.textBlocks.isEmpty, let lastIdx = historySnapshot.indices.last, historySnapshot[lastIdx].role == .user {
             historySnapshot[lastIdx].text = "\(prompt)\n\n" + batch.textBlocks.joined(separator: "\n\n")
           }
-          statusBanner = nil
+          setStatusBanner(nil, for: targetSessionID)
         }
 
         if currentEngine == .zcodeCLI, let endpoint = cliEndpoint {
@@ -2297,11 +2489,11 @@ public final class AppViewModel {
           for try await event in stream {
             switch event {
             case .textDelta(let delta):
-              appendAssistantText(id: assistantID, delta: delta)
+              appendAssistantText(id: assistantID, delta: delta, sessionID: targetSessionID)
             case .toolResult(let tool):
-              appendAssistantTool(id: assistantID, tool: tool)
+              appendAssistantTool(id: assistantID, tool: tool, sessionID: targetSessionID)
             case .status(let status):
-              statusBanner = status
+              setStatusBanner(status, for: targetSessionID)
             case .finished:
               break
             }
@@ -2311,23 +2503,27 @@ public final class AppViewModel {
           let (resolvedKey, usedOAuth) = try await resolveRuntimeKey(
             provider: provider,
             manualAPIKey: manualAPIKey,
-            forceRefreshPAT: false
+            forceRefreshPAT: false,
+            sessionID: targetSessionID
           )
 
           guard let apiKey = resolvedKey, !apiKey.isEmpty else {
-            pendingAuthPrompt = PendingAuthPrompt(
-              prompt: prompt,
-              attachments: attachments,
-              maxTurnsOverride: maxTurnsOverride,
-              assistantMessageID: assistantID
-            )
-            finishStreaming(id: assistantID, persist: false)
+            if activeNativeSessionID == targetSessionID {
+              pendingAuthPrompt = PendingAuthPrompt(
+                prompt: prompt,
+                attachments: attachments,
+                maxTurnsOverride: maxTurnsOverride,
+                assistantMessageID: assistantID
+              )
+            }
+            finishStreaming(id: assistantID, sessionID: targetSessionID, persist: false)
             return
           }
 
           do {
             try await executePureSwiftAgent(
               assistantID: assistantID,
+              sessionID: targetSessionID,
               config: DirectLLMConfig(provider: provider, endpointURL: endpointURL, model: model, apiKey: apiKey, reasoningEffort: effort),
               workspace: workspace,
               snapshot: snapshot,
@@ -2339,17 +2535,19 @@ public final class AppViewModel {
             )
           } catch DirectLLMError.httpStatus(let code, _) where usedOAuth && (code == 401 || code == 403) {
             // Refresh expired Coding Plan PAT once transparently and retry
-            statusBanner = "Refreshing Coding Plan access token…"
+            setStatusBanner("Refreshing Coding Plan access token…", for: targetSessionID)
             let (refreshedKey, _) = try await resolveRuntimeKey(
               provider: provider,
               manualAPIKey: "",
-              forceRefreshPAT: true
+              forceRefreshPAT: true,
+              sessionID: targetSessionID
             )
             guard let refreshedKey, !refreshedKey.isEmpty else {
               throw CodingPlanPATError.httpError(code)
             }
             try await executePureSwiftAgent(
               assistantID: assistantID,
+              sessionID: targetSessionID,
               config: DirectLLMConfig(provider: provider, endpointURL: endpointURL, model: model, apiKey: refreshedKey, reasoningEffort: effort),
               workspace: workspace,
               snapshot: snapshot,
@@ -2367,28 +2565,36 @@ public final class AppViewModel {
       } catch DirectLLMError.httpStatus(let code, let body) where code == 429 {
         appendAssistantText(
           id: assistantID,
-          delta: "\n\n**Error:** HTTP 429 (quota or rate limit reached). \(body)"
+          delta: "\n\n**Error:** HTTP 429 (quota or rate limit reached). \(body)",
+          sessionID: targetSessionID
         )
         refreshCodingPlanQuota(force: true)
         let resetAt = quotaSnapshot?.fiveHours?.nextResetTime ?? Date().addingTimeInterval(5 * 3600)
-        quotaAutoResume = QuotaAutoResumeState(
-          sessionID: activeNativeSessionID,
-          resetAt: resetAt,
-          prompt: "Continue where you left off.",
-          isArmed: false
-        )
+        if activeNativeSessionID == targetSessionID {
+          quotaAutoResume = QuotaAutoResumeState(
+            sessionID: targetSessionID,
+            resetAt: resetAt,
+            prompt: "Continue where you left off.",
+            isArmed: false
+          )
+        }
       } catch {
-        appendAssistantText(id: assistantID, delta: "\n\n**Error:** \(error.localizedDescription)")
+        appendAssistantText(
+          id: assistantID,
+          delta: "\n\n**Error:** \(error.localizedDescription)",
+          sessionID: targetSessionID
+        )
       }
 
-      finishStreaming(id: assistantID, persist: true)
+      finishStreaming(id: assistantID, sessionID: targetSessionID, persist: true)
     }
   }
 
   private func resolveRuntimeKey(
     provider: DirectProviderKind,
     manualAPIKey: String,
-    forceRefreshPAT: Bool
+    forceRefreshPAT: Bool,
+    sessionID: String? = nil
   ) async throws -> (key: String?, usedOAuth: Bool) {
     if !manualAPIKey.isEmpty {
       return (manualAPIKey, false)
@@ -2396,7 +2602,7 @@ public final class AppViewModel {
     if let oauth = provider.oauthProvider,
       let loginToken = ZCodeNativeAuthStore.loadOAuthAccessToken(provider: oauth)
     {
-      statusBanner = "Authenticating with \(oauth.displayName)…"
+      setStatusBanner("Authenticating with \(oauth.displayName)…", for: sessionID ?? activeNativeSessionID)
       let pat = try await patResolver.resolvePAT(
         provider: oauth,
         loginToken: loginToken,
@@ -2412,6 +2618,7 @@ public final class AppViewModel {
 
   private func executePureSwiftAgent(
     assistantID: String,
+    sessionID: String,
     config: DirectLLMConfig,
     workspace: String,
     snapshot: WorkspaceSnapshot,
@@ -2422,7 +2629,11 @@ public final class AppViewModel {
     maxTurns: Int?
   ) async throws {
     let steeringInbox = SteeringInbox()
-    activeSteeringInbox = steeringInbox
+    if activeNativeSessionID == sessionID {
+      activeSteeringInbox = steeringInbox
+    } else {
+      sessionRuntimes[sessionID]?.steeringInbox = steeringInbox
+    }
     let activePluginInstructions = plugins
       .filter(\.isEnabled)
       .map { "[\($0.name)] \($0.instructions)" }
@@ -2443,7 +2654,7 @@ public final class AppViewModel {
       tokenMode: tokenMode,
       interactionMode: interactionMode,
       maxTurns: maxTurns,
-      parentSessionID: activeNativeSessionID,
+      parentSessionID: sessionID,
       allowSubagentSpawn: true,
       sessionStore: nativeSessionStore,
       cancellationRegistry: subagentCancellationRegistry
@@ -2451,48 +2662,85 @@ public final class AppViewModel {
     for try await event in stream {
       switch event {
       case .status(let status):
-        statusBanner = status
+        setStatusBanner(status, for: sessionID)
       case .textDelta(let delta):
-        appendAssistantText(id: assistantID, delta: delta)
+        appendAssistantText(id: assistantID, delta: delta, sessionID: sessionID)
       case .reasoningDelta(let delta):
-        appendAssistantReasoning(id: assistantID, delta: delta)
+        appendAssistantReasoning(id: assistantID, delta: delta, sessionID: sessionID)
       case .toolCallStarted(let id, let name):
-        if !streamingBuffer.activeTools.contains(where: { $0.id == id }) {
-          streamingBuffer.activeTools.append(StreamingToolStatus(id: id, name: name))
+        if activeNativeSessionID == sessionID {
+          if !streamingBuffer.activeTools.contains(where: { $0.id == id }) {
+            streamingBuffer.activeTools.append(StreamingToolStatus(id: id, name: name))
+          }
+        } else if let rt = sessionRuntimes[sessionID], !rt.streamingBuffer.activeTools.contains(where: { $0.id == id }) {
+          rt.streamingBuffer.activeTools.append(StreamingToolStatus(id: id, name: name))
         }
       case .toolResult(let tool):
-        if !streamingBuffer.activeTools.isEmpty {
+        if activeNativeSessionID == sessionID {
           if let idx = streamingBuffer.activeTools.firstIndex(where: { $0.name == tool.toolName }) {
             streamingBuffer.activeTools.remove(at: idx)
           }
+        } else if let rt = sessionRuntimes[sessionID],
+          let idx = rt.streamingBuffer.activeTools.firstIndex(where: { $0.name == tool.toolName })
+        {
+          rt.streamingBuffer.activeTools.remove(at: idx)
         }
-        appendAssistantTool(id: assistantID, tool: tool)
+        appendAssistantTool(id: assistantID, tool: tool, sessionID: sessionID)
       case .subagentUpdated(let record):
-        upsertSubagentRun(record)
+        upsertSubagentRun(record, sessionID: sessionID)
       case .usage(let input, let output, let cacheRead, let cacheWrite):
-        contextUsage.inputTokens += input
-        contextUsage.outputTokens += output
-        contextUsage.cacheReadTokens += cacheRead
-        contextUsage.cacheWriteTokens += cacheWrite
+        if activeNativeSessionID == sessionID {
+          contextUsage.inputTokens += input
+          contextUsage.outputTokens += output
+          contextUsage.cacheReadTokens += cacheRead
+          contextUsage.cacheWriteTokens += cacheWrite
+        } else if let rt = sessionRuntimes[sessionID] {
+          rt.contextUsage.inputTokens += input
+          rt.contextUsage.outputTokens += output
+          rt.contextUsage.cacheReadTokens += cacheRead
+          rt.contextUsage.cacheWriteTokens += cacheWrite
+        }
       case .microcompacted(let bytesReclaimed):
-        contextUsage.microcompactedBytesSaved += bytesReclaimed
+        if activeNativeSessionID == sessionID {
+          contextUsage.microcompactedBytesSaved += bytesReclaimed
+        } else if let rt = sessionRuntimes[sessionID] {
+          rt.contextUsage.microcompactedBytesSaved += bytesReclaimed
+        }
       case .turnLimitReached(let turns):
-        turnLimitReachedTurns = turns
+        if activeNativeSessionID == sessionID {
+          turnLimitReachedTurns = turns
+        } else {
+          sessionRuntimes[sessionID]?.turnLimitReachedTurns = turns
+        }
       case .loopDetected(let toolName, let repeats):
-        loopDetectedNotice = "Paused after repeating \(toolName) \(repeats) times with identical arguments."
+        let notice = "Paused after repeating \(toolName) \(repeats) times with identical arguments."
+        if activeNativeSessionID == sessionID {
+          loopDetectedNotice = notice
+        } else {
+          sessionRuntimes[sessionID]?.loopDetectedNotice = notice
+        }
       case .finished:
         break
       }
     }
   }
 
-  public func upsertSubagentRun(_ record: SubagentRunRecord) {
-    if let idx = subagentRuns.firstIndex(where: { $0.id == record.id }) {
-      subagentRuns[idx] = record
-    } else {
-      subagentRuns.append(record)
+  public func upsertSubagentRun(_ record: SubagentRunRecord, sessionID: String? = nil) {
+    let targetID = sessionID ?? activeNativeSessionID
+    if targetID == activeNativeSessionID {
+      if let idx = subagentRuns.firstIndex(where: { $0.id == record.id }) {
+        subagentRuns[idx] = record
+      } else {
+        subagentRuns.append(record)
+      }
+      cloudRelayClient?.sendSnapshot()
+    } else if let rt = sessionRuntimes[targetID] {
+      if let idx = rt.subagentRuns.firstIndex(where: { $0.id == record.id }) {
+        rt.subagentRuns[idx] = record
+      } else {
+        rt.subagentRuns.append(record)
+      }
     }
-    cloudRelayClient?.sendSnapshot()
   }
 
   // MARK: - Dual-Mode Mobile Remote Control (Official Cloud Relay + Local LAN)
@@ -2890,19 +3138,53 @@ public final class AppViewModel {
     }
   }
 
-  private func appendAssistantText(id: String, delta: String) {
-    guard streamingBuffer.isActive, streamingBuffer.messageID == id else { return }
-    pendingTextDelta += delta
-    scheduleStreamingFlush()
+  private func setStatusBanner(_ status: String?, for sessionID: String) {
+    if sessionID == activeNativeSessionID {
+      statusBanner = status
+    } else {
+      sessionRuntimes[sessionID]?.statusBanner = status
+    }
   }
 
-  private func appendAssistantReasoning(id: String, delta: String) {
-    guard streamingBuffer.isActive, streamingBuffer.messageID == id else { return }
-    if currentThoughtStartedAt == nil {
-      currentThoughtStartedAt = Date()
+  private func appendAssistantText(id: String, delta: String, sessionID: String? = nil) {
+    let targetID = sessionID ?? activeNativeSessionID
+    if targetID == activeNativeSessionID {
+      guard streamingBuffer.isActive, streamingBuffer.messageID == id else { return }
+      pendingTextDelta += delta
+      scheduleStreamingFlush()
+    } else if let rt = sessionRuntimes[targetID], rt.streamingBuffer.isActive, rt.streamingBuffer.messageID == id {
+      rt.pendingTextDelta += delta
+      if case .text = rt.streamingBuffer.segments.last {
+        // continue existing text segment
+      } else {
+        rt.currentThoughtStartedAt = nil
+        if !rt.streamingBuffer.text.isEmpty && !rt.streamingBuffer.text.hasSuffix("\n\n") {
+          rt.streamingBuffer.text += "\n\n"
+        }
+      }
+      rt.streamingBuffer.text += rt.pendingTextDelta
+      AssistantTurnSegment.appendText(rt.pendingTextDelta, to: &rt.streamingBuffer.segments)
+      rt.pendingTextDelta = ""
     }
-    pendingReasoningDelta += delta
-    scheduleStreamingFlush()
+  }
+
+  private func appendAssistantReasoning(id: String, delta: String, sessionID: String? = nil) {
+    let targetID = sessionID ?? activeNativeSessionID
+    if targetID == activeNativeSessionID {
+      guard streamingBuffer.isActive, streamingBuffer.messageID == id else { return }
+      if currentThoughtStartedAt == nil {
+        currentThoughtStartedAt = Date()
+      }
+      pendingReasoningDelta += delta
+      scheduleStreamingFlush()
+    } else if let rt = sessionRuntimes[targetID], rt.streamingBuffer.isActive, rt.streamingBuffer.messageID == id {
+      if rt.currentThoughtStartedAt == nil {
+        rt.currentThoughtStartedAt = Date()
+      }
+      let elapsed = Date().timeIntervalSince(rt.currentThoughtStartedAt ?? Date())
+      rt.streamingBuffer.reasoning += delta
+      AssistantTurnSegment.appendThought(delta, elapsedSeconds: elapsed, to: &rt.streamingBuffer.segments)
+    }
   }
 
   private func scheduleStreamingFlush() {
@@ -2942,23 +3224,80 @@ public final class AppViewModel {
     }
   }
 
-  private func appendAssistantTool(id: String, tool: ToolCallRecord) {
-    guard streamingBuffer.isActive, streamingBuffer.messageID == id else { return }
-    flushStreamingDeltasNow()
-    currentThoughtStartedAt = nil
-    streamingBuffer.toolCalls.append(tool)
-    AssistantTurnSegment.appendTool(tool, to: &streamingBuffer.segments)
-    contextUsage.totalRawToolBytes += tool.rawBytes
-    contextUsage.totalCompactedToolBytes += tool.compactedBytes
+  private func appendAssistantTool(id: String, tool: ToolCallRecord, sessionID: String? = nil) {
+    let targetID = sessionID ?? activeNativeSessionID
+    if targetID == activeNativeSessionID {
+      guard streamingBuffer.isActive, streamingBuffer.messageID == id else { return }
+      flushStreamingDeltasNow()
+      currentThoughtStartedAt = nil
+      streamingBuffer.toolCalls.append(tool)
+      AssistantTurnSegment.appendTool(tool, to: &streamingBuffer.segments)
+      contextUsage.totalRawToolBytes += tool.rawBytes
+      contextUsage.totalCompactedToolBytes += tool.compactedBytes
+    } else if let rt = sessionRuntimes[targetID], rt.streamingBuffer.isActive, rt.streamingBuffer.messageID == id {
+      rt.currentThoughtStartedAt = nil
+      rt.streamingBuffer.toolCalls.append(tool)
+      AssistantTurnSegment.appendTool(tool, to: &rt.streamingBuffer.segments)
+      rt.contextUsage.totalRawToolBytes += tool.rawBytes
+      rt.contextUsage.totalCompactedToolBytes += tool.compactedBytes
+    }
   }
 
-  private func finishStreaming(id: String, persist: Bool) {
+  private func finishStreaming(id: String, sessionID: String? = nil, persist: Bool) {
+    let targetID = sessionID ?? activeNativeSessionID
+    if targetID != activeNativeSessionID {
+      guard let rt = sessionRuntimes.removeValue(forKey: targetID) else {
+        syncRunningSessionIDs()
+        return
+      }
+      rt.deltaFlushTask?.cancel()
+      if rt.streamingBuffer.isActive, rt.streamingBuffer.messageID == id {
+        let elapsedMs = max(0, Int(Date().timeIntervalSince(rt.streamingBuffer.timestamp) * 1000))
+        let finalized = ChatMessage(
+          id: rt.streamingBuffer.messageID,
+          role: .assistant,
+          text: rt.streamingBuffer.text,
+          reasoning: rt.streamingBuffer.reasoning.isEmpty ? nil : rt.streamingBuffer.reasoning,
+          model: rt.streamingBuffer.model,
+          toolCalls: rt.streamingBuffer.toolCalls,
+          segments: rt.streamingBuffer.segments,
+          durationMs: elapsedMs,
+          wasInterrupted: false,
+          timestamp: rt.streamingBuffer.timestamp,
+          isStreaming: false
+        )
+        rt.messages.append(finalized)
+      }
+      rt.isGenerating = false
+      rt.statusBanner = nil
+      rt.streamTask = nil
+      rt.steeringInbox = nil
+      if persist, let firstUser = rt.messages.first(where: { $0.role == .user }), !rt.workspacePath.isEmpty {
+        let title = String(firstUser.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+        try? nativeSessionStore.saveSession(
+          id: rt.sessionID,
+          workspacePath: rt.workspacePath,
+          title: title.isEmpty ? "Untitled Session" : title,
+          mode: rt.interactionMode,
+          model: rt.model,
+          provider: rt.provider,
+          messages: rt.messages
+        )
+        if !selectedWorkspacePath.isEmpty {
+          reloadTasksForWorkspace(selectedWorkspacePath)
+        }
+      }
+      syncRunningSessionIDs()
+      return
+    }
+
     guard streamingBuffer.isActive, streamingBuffer.messageID == id else {
       isGenerating = false
       statusBanner = nil
       activeStreamTask = nil
       activeSteeringInbox = nil
       currentThoughtStartedAt = nil
+      syncRunningSessionIDs()
       return
     }
     flushStreamingDeltasNow()
@@ -2984,6 +3323,7 @@ public final class AppViewModel {
     statusBanner = nil
     activeStreamTask = nil
     activeSteeringInbox = nil
+    syncRunningSessionIDs()
     if persist {
       persistActiveNativeSession()
       if directProvider.oauthProvider != nil && hasActiveCredentials {

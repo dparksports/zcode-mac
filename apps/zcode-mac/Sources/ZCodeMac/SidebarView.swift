@@ -586,6 +586,12 @@ struct SidebarView: View {
           .lineLimit(1)
           .truncationMode(.tail)
         Spacer(minLength: 8)
+        if viewModel.runningSessionIDs.contains(task.id) {
+          ProgressView()
+            .controlSize(.mini)
+            .scaleEffect(0.72)
+            .frame(width: 12, height: 12)
+        }
         Text(RelativeAgeFormatter.compact(task.updatedAt))
           .font(.system(size: 10.5 * fontScale))
           .foregroundStyle(isSelected ? Color.secondary : Color.primary.opacity(0.38))
