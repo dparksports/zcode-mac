@@ -1,73 +1,99 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-label="ZCode Token Optimization Pipeline: Standard vs Token Saver">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900">
   <defs>
-    <style>
-      .title { font: 700 26px -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif; fill: #1D1D1F; letter-spacing: -0.4px; }
-      .subtitle { font: 400 14px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; fill: #6E6E73; }
-      .col-hdr { font: 600 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; letter-spacing: 0.6px; text-transform: uppercase; }
-      .row-title { font: 600 15px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #1D1D1F; }
-      .row-text { font: 400 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #424245; }
-      .metric { font: 700 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; fill: #1B7F37; font-variant-numeric: tabular-nums; }
-    </style>
-    <filter id="shadow" x="-2%" y="-4%" width="104%" height="110%">
-      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000000" flood-opacity="0.05" />
+    <radialGradient id="bgGrad" cx="50%" cy="28%" r="78%">
+      <stop offset="0%" stop-color="#4B505B"/>
+      <stop offset="55%" stop-color="#2B2F37"/>
+      <stop offset="100%" stop-color="#1B1E24"/>
+    </radialGradient>
+    <filter id="cardShadow" x="-8%" y="-8%" width="116%" height="122%">
+      <feDropShadow dx="0" dy="16" stdDeviation="22" flood-color="#0D0F13" flood-opacity="0.42"/>
     </filter>
+    <filter id="ribbonShadow" x="-15%" y="-10%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#000000" flood-opacity="0.22"/>
+    </filter>
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", sans-serif; }
+      .title { font-size: 52px; font-weight: 700; fill: #FCFBF2; letter-spacing: -0.8px; }
+      .subtitle { font-size: 23px; font-weight: 400; fill: #C8C5BC; }
+      .step-num { font-size: 20px; font-weight: 700; fill: #FF5442; letter-spacing: 1px; }
+      .card-title { font-size: 30px; font-weight: 700; fill: #2E2E33; }
+      .card-sub { font-size: 20px; font-weight: 400; fill: #6E6C66; }
+      .hero-stat { font-size: 54px; font-weight: 800; fill: #FF453A; letter-spacing: -1px; }
+      .badge-text { font-size: 16px; font-weight: 700; fill: #FCFBF2; }
+      .footer-pill { font-size: 20px; font-weight: 600; fill: #FCFBF2; }
+    </style>
   </defs>
 
-  <rect width="1200" height="560" rx="20" fill="#F5F5F7" />
+  <!-- Titanium Gradient Backdrop -->
+  <rect width="1600" height="900" rx="28" fill="url(#bgGrad)"/>
 
-  <text x="48" y="54" class="title">Token Optimization Pipeline: Standard vs. Token Saver</text>
-  <text x="48" y="78" class="subtitle">How Token Saver cuts redundant input/output tokens and round-trips while keeping prompt-cache prefixes warm</text>
+  <!-- Header -->
+  <text x="800" y="102" text-anchor="middle" class="font-sans title">Optimized Memory &amp; Token Pipeline</text>
+  <text x="800" y="144" text-anchor="middle" class="font-sans subtitle">Trim noise locally so replies stay fast, focused, and affordable</text>
 
-  <!-- Column headers -->
-  <text x="68" y="120" class="col-hdr" fill="#6E6E73">Dimension</text>
-  <text x="320" y="120" class="col-hdr" fill="#8E8E93">Standard Mode</text>
-  <text x="720" y="120" class="col-hdr" fill="#007AFF">Token Saver Mode</text>
+  <!-- Step 1 Card -->
+  <g filter="url(#cardShadow)">
+    <rect x="96" y="216" width="420" height="500" rx="28" fill="#FCFBF2"/>
+  </g>
+  <text x="144" y="280" class="font-sans step-num">STEP 01</text>
+  <text x="144" y="330" class="font-sans card-title">Trim Noise</text>
+  <rect x="144" y="354" width="324" height="2" fill="#E5E1D8"/>
 
-  <!-- Row 1: File Inspection -->
-  <rect x="48" y="134" width="1104" height="88" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#shadow)" />
-  <text x="68" y="170" class="row-title">1. Code Exploration</text>
-  <text x="68" y="192" class="row-text">Main agent &amp; Explore</text>
-  <rect x="316" y="148" width="356" height="60" rx="10" fill="#F9F9FB" stroke="#E5E5EA" />
-  <text x="334" y="173" class="row-text">Full-file Read calls or repeated directory</text>
-  <text x="334" y="193" class="row-text">listing &amp; discovery turns</text>
-  <text x="692" y="184" font-size="18" fill="#007AFF">→</text>
-  <rect x="720" y="148" width="412" height="60" rx="10" fill="#F0F7FF" stroke="#B8D8FF" />
-  <text x="738" y="173" class="row-text">≤1 KB workspace snapshot + native Outline tool</text>
-  <text x="738" y="193" class="metric">Inspect symbol line ranges before targeted reads</text>
+  <!-- Visual: noisy bars -> clean bar -->
+  <rect x="144" y="394" width="324" height="12" rx="6" fill="#DCD8CE"/>
+  <rect x="144" y="420" width="280" height="12" rx="6" fill="#DCD8CE"/>
+  <rect x="144" y="446" width="300" height="12" rx="6" fill="#DCD8CE"/>
+  <rect x="144" y="484" width="240" height="18" rx="9" fill="#FF5442"/>
 
-  <!-- Row 2: Command Output -->
-  <rect x="48" y="236" width="1104" height="88" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#shadow)" />
-  <text x="68" y="272" class="row-title">2. Bash Tool Output</text>
-  <text x="68" y="294" class="row-text">Builds, tests, linters</text>
-  <rect x="316" y="250" width="356" height="60" rx="10" fill="#F9F9FB" stroke="#E5E5EA" />
-  <text x="334" y="275" class="row-text">Raw stdout/stderr with ANSI escapes, spinners,</text>
-  <text x="334" y="295" class="row-text">and hundreds of passing test lines</text>
-  <text x="692" y="286" font-size="18" fill="#007AFF">→</text>
-  <rect x="720" y="250" width="412" height="60" rx="10" fill="#F0F7FF" stroke="#B8D8FF" />
-  <text x="738" y="275" class="row-text">ANSI stripped + passing lines folded + ±2-line</text>
-  <text x="738" y="295" class="metric">error source hydration (UI keeps raw logs)</text>
+  <text x="144" y="566" class="font-sans card-sub">Fold repetitive build logs</text>
+  <text x="144" y="604" class="font-sans card-sub">Keep exact error lines intact</text>
+  <text x="144" y="642" class="font-sans card-sub">Spill huge results to disk</text>
 
-  <!-- Row 3: Scheduling -->
-  <rect x="48" y="338" width="1104" height="88" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#shadow)" />
-  <text x="68" y="374" class="row-title">3. Tool Scheduling</text>
-  <text x="68" y="396" class="row-text">Multi-file edits &amp; checks</text>
-  <rect x="316" y="352" width="356" height="60" rx="10" fill="#F9F9FB" stroke="#E5E5EA" />
-  <text x="334" y="377" class="row-text">Sequential Edit/Write &amp; Bash calls</text>
-  <text x="334" y="397" class="row-text">across multiple turns</text>
-  <text x="692" y="388" font-size="18" fill="#007AFF">→</text>
-  <rect x="720" y="352" width="412" height="60" rx="10" fill="#E8F5E9" stroke="#B7E1C1" />
-  <text x="738" y="377" class="row-text">Disjoint-path Edit/Write + read-only Bash batching</text>
-  <text x="738" y="397" class="metric">Same-file mutations remain strictly serialized</text>
+  <!-- Arrow 1 -> 2 -->
+  <path d="M 534 466 L 574 466 M 560 452 L 574 466 L 560 480" fill="none" stroke="#FCFBF2" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" opacity="0.75"/>
 
-  <!-- Row 4: Prompt Cache -->
-  <rect x="48" y="440" width="1104" height="88" rx="14" fill="#FFFFFF" stroke="#D2D2D7" filter="url(#shadow)" />
-  <text x="68" y="476" class="row-title">4. Context &amp; Cache</text>
-  <text x="68" y="498" class="row-text">Long-running sessions</text>
-  <rect x="316" y="454" width="356" height="60" rx="10" fill="#F9F9FB" stroke="#E5E5EA" />
-  <text x="334" y="479" class="row-text">Microcompact disabled or 60-min threshold</text>
-  <text x="334" y="499" class="row-text">with no cache-TTL alignment</text>
-  <text x="692" y="490" font-size="18" fill="#007AFF">→</text>
-  <rect x="720" y="454" width="412" height="60" rx="10" fill="#E8F5E9" stroke="#B7E1C1" />
-  <text x="738" y="479" class="row-text">5-min idle microcompact + &gt;150K /compact cue</text>
-  <text x="738" y="499" class="metric">Clears expired cache blocks; zero warm busts</text>
+  <!-- Step 2 Card -->
+  <g filter="url(#cardShadow)">
+    <rect x="590" y="216" width="420" height="500" rx="28" fill="#FCFBF2"/>
+  </g>
+  <text x="638" y="280" class="font-sans step-num">STEP 02</text>
+  <text x="638" y="330" class="font-sans card-title">Outline &amp; Cache</text>
+  <rect x="638" y="354" width="324" height="2" fill="#E5E1D8"/>
+
+  <!-- Visual: symbol outline blocks -->
+  <rect x="638" y="394" width="180" height="16" rx="8" fill="#2E2E33"/>
+  <rect x="664" y="426" width="220" height="12" rx="6" fill="#B8B4A9"/>
+  <rect x="664" y="452" width="190" height="12" rx="6" fill="#B8B4A9"/>
+  <rect x="638" y="484" width="210" height="16" rx="8" fill="#2E2E33"/>
+
+  <text x="638" y="566" class="font-sans card-sub">Read symbol outlines first</text>
+  <text x="638" y="604" class="font-sans card-sub">Batch independent tool calls</text>
+  <text x="638" y="642" class="font-sans card-sub">5-minute warm prefix cache</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <path d="M 1028 466 L 1068 466 M 1054 452 L 1068 466 L 1054 480" fill="none" stroke="#FCFBF2" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" opacity="0.75"/>
+
+  <!-- Step 3 Card (with Bookmark Ribbon) -->
+  <g filter="url(#cardShadow)">
+    <rect x="1084" y="216" width="420" height="500" rx="28" fill="#FCFBF2"/>
+  </g>
+  <g filter="url(#ribbonShadow)">
+    <path d="M 1368 216 L 1456 216 L 1456 340 L 1412 308 L 1368 340 Z" fill="#FF5442"/>
+  </g>
+  <text x="1412" y="272" text-anchor="middle" class="font-sans badge-text">SAVED</text>
+
+  <text x="1132" y="280" class="font-sans step-num">STEP 03</text>
+  <text x="1132" y="330" class="font-sans card-title">Faster Replies</text>
+  <rect x="1132" y="354" width="216" height="2" fill="#E5E1D8"/>
+
+  <text x="1132" y="454" class="font-sans hero-stat">50%+ Less</text>
+  <text x="1132" y="494" class="font-sans card-sub">Context bytes per turn</text>
+
+  <text x="1132" y="566" class="font-sans card-sub">Lower API token spend</text>
+  <text x="1132" y="604" class="font-sans card-sub">Leaner app memory footprint</text>
+  <text x="1132" y="642" class="font-sans card-sub">One-click Standard / Saver</text>
+
+  <!-- Bottom Pill -->
+  <rect x="480" y="772" width="640" height="56" rx="28" fill="#353942" stroke="#525763" stroke-width="1.5"/>
+  <text x="800" y="807" text-anchor="middle" class="font-sans footer-pill">Automatic in Token Saver Mode — Switch Anytime</text>
 </svg>
