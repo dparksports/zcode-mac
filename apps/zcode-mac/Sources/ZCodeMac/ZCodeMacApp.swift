@@ -199,6 +199,7 @@ struct RootWorkspaceView: View {
         .help(viewModel.showInspector ? "Hide Scratch Pad (⌘I)" : "Show Scratch Pad (⌘I)")
       }
     }
+    .tint(ZCodeTheme.accent)
     .preferredColorScheme(preferredScheme)
     .environment(\.zcodeFontScale, CGFloat(viewModel.interfaceZoom.scaleFactor))
   }

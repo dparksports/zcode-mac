@@ -10,6 +10,7 @@ private final class MarkdownLinkPreviewState {
 
 struct MarkdownContentView: View {
   @Environment(\.zcodeFontScale) private var fontScale
+  @Environment(\.colorScheme) private var colorScheme
   let text: String
   let workspacePath: String
   private let previewState = MarkdownLinkPreviewState()
@@ -62,17 +63,17 @@ struct MarkdownContentView: View {
     case .blockquote(_, let quote):
       HStack(alignment: .top, spacing: 10) {
         RoundedRectangle(cornerRadius: 2)
-          .fill(Color.accentColor.opacity(0.65))
+          .fill(ZCodeTheme.accent.opacity(0.75))
           .frame(width: 3)
         inlineText(quote)
           .font(.system(size: 13 * fontScale))
           .lineSpacing(3.5 * fontScale)
-          .foregroundStyle(.secondary)
+          .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
           .textSelection(.enabled)
       }
-      .padding(.vertical, 4)
-      .padding(.horizontal, 8)
-      .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.035)))
+      .padding(.vertical, 5)
+      .padding(.horizontal, 10)
+      .background(RoundedRectangle(cornerRadius: 6).fill(ZCodeTheme.elevatedSurface(colorScheme).opacity(0.6)))
 
     case .list(_, let items):
       VStack(alignment: .leading, spacing: 6) {
@@ -195,6 +196,7 @@ private struct CodeBlockCardView: View {
 }
 
 private struct MarkdownTableView: View {
+  @Environment(\.colorScheme) private var colorScheme
   let headers: [String]
   let rows: [[String]]
 
@@ -205,7 +207,7 @@ private struct MarkdownTableView: View {
           ForEach(Array(headers.enumerated()), id: \.offset) { _, header in
             Text(header)
               .font(.system(size: 12, weight: .semibold))
-              .foregroundStyle(.primary)
+              .foregroundStyle(ZCodeTheme.textPrimary(colorScheme))
           }
         }
         Divider()
@@ -215,7 +217,7 @@ private struct MarkdownTableView: View {
               let cell = col < row.count ? row[col] : ""
               Text(cell)
                 .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
                 .textSelection(.enabled)
             }
           }
@@ -223,10 +225,10 @@ private struct MarkdownTableView: View {
       }
       .padding(10)
     }
-    .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
+    .background(RoundedRectangle(cornerRadius: 8).fill(ZCodeTheme.elevatedSurface(colorScheme)))
     .overlay(
       RoundedRectangle(cornerRadius: 8)
-        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        .strokeBorder(ZCodeTheme.hairlineBorder(colorScheme), lineWidth: 1)
     )
   }
 }

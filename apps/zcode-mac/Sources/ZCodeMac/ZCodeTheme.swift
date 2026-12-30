@@ -1,31 +1,58 @@
 import AppKit
 import SwiftUI
 
-/// High-contrast semantic palette matching the near-black `#0C0D10` center canvas
-/// and `#141519` deep-slate sidebar in Dark mode while preserving crisp native macOS Light mode.
+/// Titanium, Warm Ivory & Coral-Vermilion semantic palette adopted from `fastmark`
+/// with Apple HIG contrast and automatic Light/Dark adaptation.
 public enum ZCodeTheme {
+  /// Signature Coral-Vermilion accent (`#FF453A`).
+  public static let accent = Color(red: 1.0, green: 0.271, blue: 0.227)
+
   public static func canvasBackground(_ scheme: ColorScheme) -> Color {
     scheme == .dark
-      ? Color(red: 12.0 / 255.0, green: 13.0 / 255.0, blue: 16.0 / 255.0) // #0C0D10
-      : Color(nsColor: .textBackgroundColor)
+      ? Color(red: 0.122, green: 0.129, blue: 0.149) // #1F2126 Titanium Slate
+      : Color(red: 0.988, green: 0.984, blue: 0.949) // #FCFBF2 Warm Ivory
   }
 
   public static func sidebarBackground(_ scheme: ColorScheme) -> Color {
     scheme == .dark
-      ? Color(red: 20.0 / 255.0, green: 21.0 / 255.0, blue: 25.0 / 255.0) // #141519
-      : Color(nsColor: .windowBackgroundColor)
+      ? Color(red: 0.094, green: 0.102, blue: 0.122) // #181A1F Deep Titanium
+      : Color(red: 0.949, green: 0.937, blue: 0.902) // #F2EFE6 Warm Paper
   }
 
   public static func elevatedSurface(_ scheme: ColorScheme) -> Color {
     scheme == .dark
-      ? Color(red: 23.0 / 255.0, green: 24.0 / 255.0, blue: 30.0 / 255.0) // #17181E
-      : Color(nsColor: .controlBackgroundColor)
+      ? Color(red: 0.169, green: 0.176, blue: 0.204) // #2B2D34 Elevated Titanium
+      : Color(red: 0.949, green: 0.937, blue: 0.902) // #F2EFE6 Elevated Ivory
+  }
+
+  public static func inlineCodeBackground(_ scheme: ColorScheme) -> Color {
+    scheme == .dark
+      ? Color(red: 0.208, green: 0.220, blue: 0.259) // #353842
+      : Color(red: 0.925, green: 0.910, blue: 0.867) // #ECE8DD
   }
 
   public static func hairlineBorder(_ scheme: ColorScheme) -> Color {
     scheme == .dark
-      ? Color.white.opacity(0.08)
-      : Color.primary.opacity(0.10)
+      ? Color(red: 0.220, green: 0.231, blue: 0.267) // #383B44
+      : Color(red: 0.898, green: 0.882, blue: 0.847) // #E5E1D8
+  }
+
+  public static func textPrimary(_ scheme: ColorScheme) -> Color {
+    scheme == .dark
+      ? Color(red: 0.961, green: 0.953, blue: 0.918) // #F5F3EA Warm Off-White
+      : Color(red: 0.180, green: 0.180, blue: 0.200) // #2E2E33 Soft Charcoal
+  }
+
+  public static func textSecondary(_ scheme: ColorScheme) -> Color {
+    scheme == .dark
+      ? Color(red: 0.639, green: 0.627, blue: 0.588) // #A3A096
+      : Color(red: 0.431, green: 0.424, blue: 0.400) // #6E6C66
+  }
+
+  public static func textTertiary(_ scheme: ColorScheme) -> Color {
+    scheme == .dark
+      ? Color(red: 0.486, green: 0.478, blue: 0.451) // #7C7A73
+      : Color(red: 0.549, green: 0.537, blue: 0.502) // #8C8980
   }
 }
 

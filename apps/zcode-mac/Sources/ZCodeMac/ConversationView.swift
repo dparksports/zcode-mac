@@ -36,45 +36,63 @@ private struct MessageTimelineView: View {
       emptyWelcomeView
     } else {
       ScrollViewReader { proxy in
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: 22) {
-            let lastAssistantID = viewModel.messages.last(where: { $0.role == .assistant })?.id
-            ForEach(viewModel.messages) { msg in
-              MessageRowView(
-                message: msg,
-                workspacePath: viewModel.effectiveConversationWorkspacePath,
-                speechOutput: viewModel.speechOutput,
-                onFork: { viewModel.forkConversation(throughMessageID: msg.id) },
-                onUndo: (msg.id == lastAssistantID && viewModel.canUndoTurn) ? { viewModel.undoLastTurn() } : nil
-              )
-              .id(msg.id)
+        HStack(spacing: 0) {
+          if viewModel.messages.count >= 2 {
+            ConversationMinimapView(
+              messages: viewModel.messages,
+              isStreamingActive: streamingBuffer.isActive,
+              streamingTextLength: streamingBuffer.text.count,
+              onSelectTarget: { targetID in
+                withAnimation(.easeOut(duration: 0.16)) {
+                  proxy.scrollTo(targetID, anchor: .top)
+                }
+              }
+            )
+
+            Divider()
+              .opacity(0.45)
+          }
+
+          ScrollView {
+            LazyVStack(alignment: .leading, spacing: 22) {
+              let lastAssistantID = viewModel.messages.last(where: { $0.role == .assistant })?.id
+              ForEach(viewModel.messages) { msg in
+                MessageRowView(
+                  message: msg,
+                  workspacePath: viewModel.effectiveConversationWorkspacePath,
+                  speechOutput: viewModel.speechOutput,
+                  onFork: { viewModel.forkConversation(throughMessageID: msg.id) },
+                  onUndo: (msg.id == lastAssistantID && viewModel.canUndoTurn) ? { viewModel.undoLastTurn() } : nil
+                )
+                .id(msg.id)
+              }
+              if streamingBuffer.isActive {
+                StreamingMessageRowView(
+                  buffer: streamingBuffer,
+                  workspacePath: viewModel.effectiveConversationWorkspacePath
+                )
+                .id("streaming-active-turn")
+              }
             }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
+          }
+          .onChange(of: viewModel.messages.count) { _, _ in
             if streamingBuffer.isActive {
-              StreamingMessageRowView(
-                buffer: streamingBuffer,
-                workspacePath: viewModel.effectiveConversationWorkspacePath
-              )
-              .id("streaming-active-turn")
+              withAnimation(.easeOut(duration: 0.14)) {
+                proxy.scrollTo("streaming-active-turn", anchor: .bottom)
+              }
+            } else if let lastID = viewModel.messages.last?.id {
+              withAnimation(.easeOut(duration: 0.16)) {
+                proxy.scrollTo(lastID, anchor: .bottom)
+              }
             }
           }
-          .padding(.horizontal, 24)
-          .padding(.vertical, 20)
-        }
-        .onChange(of: viewModel.messages.count) { _, _ in
-          if streamingBuffer.isActive {
-            withAnimation(.easeOut(duration: 0.14)) {
-              proxy.scrollTo("streaming-active-turn", anchor: .bottom)
-            }
-          } else if let lastID = viewModel.messages.last?.id {
-            withAnimation(.easeOut(duration: 0.16)) {
-              proxy.scrollTo(lastID, anchor: .bottom)
-            }
-          }
-        }
-        .onChange(of: streamingBuffer.isActive) { _, active in
-          if active {
-            withAnimation(.easeOut(duration: 0.14)) {
-              proxy.scrollTo("streaming-active-turn", anchor: .bottom)
+          .onChange(of: streamingBuffer.isActive) { _, active in
+            if active {
+              withAnimation(.easeOut(duration: 0.14)) {
+                proxy.scrollTo("streaming-active-turn", anchor: .bottom)
+              }
             }
           }
         }
