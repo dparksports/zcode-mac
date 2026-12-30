@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import PDFKit
 import SwiftUI
 import ZCodeCore
 
@@ -199,83 +200,13 @@ struct GeneratedFilesChipStrip: View {
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 6) {
           ForEach(visible) { item in
-            let exists = FileManager.default.fileExists(atPath: item.url.path)
-            Button {
-              guard exists else { return }
-              if GeneratedFileAccess.isTextPreviewable(item.url) {
-                strip.previewTarget = FilePreviewTarget(url: item.url, workspacePath: workspacePath)
-              } else {
-                GeneratedFileAccess.openInDefaultApp(item.url)
+            GeneratedFileChipButton(
+              item: item,
+              workspacePath: workspacePath,
+              onOpenPreview: { url in
+                strip.previewTarget = FilePreviewTarget(url: url, workspacePath: workspacePath)
               }
-            } label: {
-              HStack(spacing: 5) {
-                Image(systemName: GeneratedFileAccess.symbolName(for: item.url))
-                  .font(.system(size: 11))
-                  .foregroundStyle(exists ? Color.accentColor : Color.secondary)
-                Text(item.url.lastPathComponent)
-                  .font(.system(size: 11.5, weight: .medium))
-                  .foregroundStyle(exists ? Color.primary : Color.secondary)
-                  .lineLimit(1)
-                if item.isExternal && exists {
-                  Text("External")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(Capsule().fill(Color.primary.opacity(0.08)))
-                } else if !exists {
-                  Text("Missing")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.tertiary)
-                }
-              }
-              .padding(.horizontal, 9)
-              .padding(.vertical, 5)
-              .background(
-                Capsule()
-                  .fill(Color.primary.opacity(0.045))
-                  .overlay(
-                    Capsule()
-                      .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.75)
-                  )
-              )
-            }
-            .buttonStyle(.plain)
-            .help(exists ? "\(item.url.path)\nClick to preview, right-click for more options." : "File was moved or deleted: \(item.url.path)")
-            .contextMenu {
-              if exists {
-                if GeneratedFileAccess.isTextPreviewable(item.url) {
-                  Button {
-                    strip.previewTarget = FilePreviewTarget(url: item.url, workspacePath: workspacePath)
-                  } label: {
-                    Label("Preview in ZCode Mac", systemImage: "eye")
-                  }
-                }
-                Button {
-                  GeneratedFileAccess.revealInFinder(item.url)
-                } label: {
-                  Label("Show in Finder", systemImage: "folder")
-                }
-                Button {
-                  GeneratedFileAccess.openInDefaultApp(item.url)
-                } label: {
-                  Label("Open in Default App", systemImage: "arrow.up.forward.app")
-                }
-                if GeneratedFileAccess.prefersBrowserOption(item.url) {
-                  Button {
-                    GeneratedFileAccess.openInBrowser(item.url)
-                  } label: {
-                    Label("Open in Browser", systemImage: "safari")
-                  }
-                }
-                Divider()
-              }
-              Button {
-                GeneratedFileAccess.copyPath(item.url)
-              } label: {
-                Label("Copy Path", systemImage: "doc.on.doc")
-              }
-            }
+            )
           }
 
           if hiddenCount > 0 {
@@ -312,6 +243,387 @@ struct FilePreviewTarget: Identifiable, Hashable {
     self.id = url.standardizedFileURL.path
     self.url = url.standardizedFileURL
     self.workspacePath = workspacePath
+  }
+}
+
+// MARK: - Glass Lens Hover Preview
+
+private enum FileHoverPreviewPayload {
+  case markdown(String, wasTruncated: Bool)
+  case text(String, wasTruncated: Bool)
+  case image(NSImage)
+  case unavailable
+}
+
+@MainActor
+private final class FileHoverPreviewCache {
+  static let shared = FileHoverPreviewCache()
+  private struct Entry {
+    let mtime: Date?
+    let payload: FileHoverPreviewPayload
+    let sizeBytes: Int?
+  }
+  private var entries: [String: Entry] = [:]
+  private var order: [String] = []
+  private let capacity = 24
+
+  func load(url: URL, workspacePath: String) async -> (payload: FileHoverPreviewPayload, sizeBytes: Int?) {
+    guard !GeneratedFileAccess.isProtectedVault(url, workspacePath: workspacePath) else {
+      return (.unavailable, nil)
+    }
+    let key = url.path
+    let attrs = try? FileManager.default.attributesOfItem(atPath: key)
+    let mtime = attrs?[.modificationDate] as? Date
+    let sizeBytes = (attrs?[.size] as? NSNumber)?.intValue
+
+    if let cached = entries[key], cached.mtime == mtime {
+      return (cached.payload, cached.sizeBytes)
+    }
+
+    let payload = await Task.detached(priority: .userInitiated) { () -> FileHoverPreviewPayload in
+      let ext = url.pathExtension.lowercased()
+      if GeneratedFileAccess.isMarkdown(url) {
+        if let loaded = GeneratedFileAccess.loadPreviewText(url, maxBytes: 16_384) {
+          return .markdown(loaded.text, wasTruncated: loaded.wasTruncated)
+        }
+        return .unavailable
+      }
+      if GeneratedFileAccess.isTextPreviewable(url) {
+        if let loaded = GeneratedFileAccess.loadPreviewText(url, maxBytes: 16_384) {
+          return .text(loaded.text, wasTruncated: loaded.wasTruncated)
+        }
+        return .unavailable
+      }
+      if ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tiff", "tif"].contains(ext) {
+        if let image = NSImage(contentsOf: url) {
+          return .image(image)
+        }
+        return .unavailable
+      }
+      if ext == "pdf", let doc = PDFDocument(url: url), let page = doc.page(at: 0) {
+        let thumb = page.thumbnail(of: CGSize(width: 680, height: 460), for: .cropBox)
+        return .image(thumb)
+      }
+      return .unavailable
+    }.value
+
+    entries[key] = Entry(mtime: mtime, payload: payload, sizeBytes: sizeBytes)
+    order.removeAll { $0 == key }
+    order.append(key)
+    while order.count > capacity {
+      let oldest = order.removeFirst()
+      entries.removeValue(forKey: oldest)
+    }
+    return (payload, sizeBytes)
+  }
+}
+
+@MainActor
+@Observable
+private final class FileHoverLensState {
+  var isHoveringChip = false
+  var isHoveringLens = false
+  var isPresented = false
+  var isLoading = false
+  var payload: FileHoverPreviewPayload?
+  var sizeBytes: Int?
+
+  @ObservationIgnored private var showTask: Task<Void, Never>?
+  @ObservationIgnored private var hideTask: Task<Void, Never>?
+
+  func chipHoverChanged(_ hovering: Bool, url: URL, workspacePath: String) {
+    isHoveringChip = hovering
+    if hovering {
+      hideTask?.cancel()
+      hideTask = nil
+      guard !isPresented, showTask == nil else { return }
+      showTask = Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .milliseconds(220))
+        guard let self, !Task.isCancelled, self.isHoveringChip else { return }
+        self.showTask = nil
+        self.isPresented = true
+        self.isLoading = true
+        let result = await FileHoverPreviewCache.shared.load(url: url, workspacePath: workspacePath)
+        guard !Task.isCancelled else { return }
+        self.payload = result.payload
+        self.sizeBytes = result.sizeBytes
+        self.isLoading = false
+      }
+    } else {
+      showTask?.cancel()
+      showTask = nil
+      scheduleHide()
+    }
+  }
+
+  func lensHoverChanged(_ hovering: Bool) {
+    isHoveringLens = hovering
+    if hovering {
+      hideTask?.cancel()
+      hideTask = nil
+    } else {
+      scheduleHide()
+    }
+  }
+
+  func dismissImmediately() {
+    showTask?.cancel()
+    showTask = nil
+    hideTask?.cancel()
+    hideTask = nil
+    isHoveringChip = false
+    isHoveringLens = false
+    isPresented = false
+  }
+
+  private func scheduleHide() {
+    hideTask?.cancel()
+    hideTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(150))
+      guard let self, !Task.isCancelled, !self.isHoveringChip, !self.isHoveringLens else { return }
+      self.isPresented = false
+    }
+  }
+}
+
+private struct GeneratedFileChipButton: View {
+  let item: GeneratedDeliverable
+  let workspacePath: String
+  let onOpenPreview: (URL) -> Void
+
+  private let lensState = FileHoverLensState()
+
+  var body: some View {
+    @Bindable var lens = lensState
+    let exists = FileManager.default.fileExists(atPath: item.url.path)
+    let isProtected = GeneratedFileAccess.isProtectedVault(item.url, workspacePath: workspacePath)
+
+    Button {
+      lens.dismissImmediately()
+      guard exists else { return }
+      if GeneratedFileAccess.isTextPreviewable(item.url) {
+        onOpenPreview(item.url)
+      } else {
+        GeneratedFileAccess.openInDefaultApp(item.url)
+      }
+    } label: {
+      HStack(spacing: 5) {
+        Image(systemName: GeneratedFileAccess.symbolName(for: item.url))
+          .font(.system(size: 11))
+          .foregroundStyle(exists ? Color.accentColor : Color.secondary)
+        Text(item.url.lastPathComponent)
+          .font(.system(size: 11.5, weight: .medium))
+          .foregroundStyle(exists ? Color.primary : Color.secondary)
+          .lineLimit(1)
+        if item.isExternal && exists {
+          Text("External")
+            .font(.system(size: 9.5, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(Color.primary.opacity(0.08)))
+        } else if !exists {
+          Text("Missing")
+            .font(.system(size: 9.5))
+            .foregroundStyle(.tertiary)
+        }
+      }
+      .padding(.horizontal, 9)
+      .padding(.vertical, 5)
+      .background(
+        Capsule()
+          .fill(lens.isHoveringChip || lens.isPresented ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.045))
+          .overlay(
+            Capsule()
+              .strokeBorder(
+                lens.isHoveringChip || lens.isPresented ? Color.accentColor.opacity(0.32) : Color.primary.opacity(0.1),
+                lineWidth: 0.75
+              )
+          )
+      )
+    }
+    .buttonStyle(.plain)
+    .onHover { hovering in
+      guard exists && !isProtected else { return }
+      lens.chipHoverChanged(hovering, url: item.url, workspacePath: workspacePath)
+    }
+    .popover(isPresented: $lens.isPresented, arrowEdge: .top) {
+      FileHoverLensCard(
+        url: item.url,
+        workspacePath: workspacePath,
+        isLoading: lens.isLoading,
+        payload: lens.payload,
+        sizeBytes: lens.sizeBytes,
+        onClickOpen: {
+          lens.dismissImmediately()
+          if GeneratedFileAccess.isTextPreviewable(item.url) {
+            onOpenPreview(item.url)
+          } else {
+            GeneratedFileAccess.openInDefaultApp(item.url)
+          }
+        }
+      )
+      .onHover { hovering in
+        lens.lensHoverChanged(hovering)
+      }
+    }
+    .help(exists ? "\(item.url.path)\nHover for glass preview, click to open, right-click for more options." : "File was moved or deleted: \(item.url.path)")
+    .contextMenu {
+      if exists {
+        if GeneratedFileAccess.isTextPreviewable(item.url) {
+          Button {
+            lens.dismissImmediately()
+            onOpenPreview(item.url)
+          } label: {
+            Label("Preview in ZCode Mac", systemImage: "eye")
+          }
+        }
+        Button {
+          GeneratedFileAccess.revealInFinder(item.url)
+        } label: {
+          Label("Show in Finder", systemImage: "folder")
+        }
+        Button {
+          GeneratedFileAccess.openInDefaultApp(item.url)
+        } label: {
+          Label("Open in Default App", systemImage: "arrow.up.forward.app")
+        }
+        if GeneratedFileAccess.prefersBrowserOption(item.url) {
+          Button {
+            GeneratedFileAccess.openInBrowser(item.url)
+          } label: {
+            Label("Open in Browser", systemImage: "safari")
+          }
+        }
+        Divider()
+      }
+      Button {
+        GeneratedFileAccess.copyPath(item.url)
+      } label: {
+        Label("Copy Path", systemImage: "doc.on.doc")
+      }
+    }
+  }
+}
+
+private struct FileHoverLensCard: View {
+  @Environment(\.colorScheme) private var colorScheme
+  let url: URL
+  let workspacePath: String
+  let isLoading: Bool
+  let payload: FileHoverPreviewPayload?
+  let sizeBytes: Int?
+  let onClickOpen: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      // Glass header bar
+      HStack(spacing: 7) {
+        Image(systemName: GeneratedFileAccess.symbolName(for: url))
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(ZCodeTheme.accent)
+        Text(url.lastPathComponent)
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(ZCodeTheme.textPrimary(colorScheme))
+          .lineLimit(1)
+        if let sizeBytes {
+          Text(ByteCountFormatter.string(fromByteCount: Int64(sizeBytes), countStyle: .file))
+            .font(.system(size: 10.5))
+            .foregroundStyle(.secondary)
+        }
+        Spacer()
+        Text("Click to open")
+          .font(.system(size: 10.5, weight: .medium))
+          .foregroundStyle(ZCodeTheme.accent)
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 9)
+      .background(Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.03))
+
+      Divider()
+        .opacity(0.6)
+
+      // Preview body
+      ZStack(alignment: .topLeading) {
+        if isLoading || payload == nil {
+          HStack(spacing: 8) {
+            ProgressView()
+              .controlSize(.small)
+            Text("Loading preview…")
+              .font(.system(size: 11.5))
+              .foregroundStyle(.secondary)
+          }
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        } else if let payload {
+          switch payload {
+          case .markdown(let text, _):
+            ScrollView(.vertical, showsIndicators: false) {
+              MarkdownContentView(text: text, workspacePath: workspacePath)
+                .padding(12)
+            }
+            .allowsHitTesting(false)
+          case .text(let text, _):
+            Text(text)
+              .font(.system(size: 10.5, design: .monospaced))
+              .foregroundStyle(ZCodeTheme.textPrimary(colorScheme))
+              .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+              .padding(12)
+          case .image(let nsImage):
+            Image(nsImage: nsImage)
+              .resizable()
+              .aspectRatio(contentMode: .fit)
+              .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+              .padding(10)
+          case .unavailable:
+            Text("Preview unavailable. Click to open in default app.")
+              .font(.system(size: 11.5))
+              .foregroundStyle(.secondary)
+              .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+              .padding(16)
+          }
+        }
+      }
+      .frame(width: 390, height: 224)
+      .clipped()
+      .overlay(alignment: .bottom) {
+        if case .markdown = payload {
+          LinearGradient(
+            colors: [.clear, ZCodeTheme.elevatedSurface(colorScheme).opacity(0.92)],
+            startPoint: .top,
+            endPoint: .bottom
+          )
+          .frame(height: 36)
+          .allowsHitTesting(false)
+        } else if case .text = payload {
+          LinearGradient(
+            colors: [.clear, ZCodeTheme.elevatedSurface(colorScheme).opacity(0.92)],
+            startPoint: .top,
+            endPoint: .bottom
+          )
+          .frame(height: 36)
+          .allowsHitTesting(false)
+        }
+      }
+    }
+    .frame(width: 390)
+    .background(
+      ZStack {
+        Rectangle().fill(.ultraThinMaterial)
+        ZCodeTheme.elevatedSurface(colorScheme).opacity(colorScheme == .dark ? 0.42 : 0.62)
+      }
+    )
+    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 14, style: .continuous)
+        .strokeBorder(
+          colorScheme == .dark ? Color.white.opacity(0.16) : ZCodeTheme.hairlineBorder(colorScheme),
+          lineWidth: 0.9
+        )
+    )
+    .contentShape(Rectangle())
+    .onTapGesture {
+      onClickOpen()
+    }
   }
 }
 

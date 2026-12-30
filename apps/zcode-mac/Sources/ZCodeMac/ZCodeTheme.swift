@@ -54,6 +54,18 @@ public enum ZCodeTheme {
       ? Color(red: 0.486, green: 0.478, blue: 0.451) // #7C7A73
       : Color(red: 0.549, green: 0.537, blue: 0.502) // #8C8980
   }
+
+  /// Calm Nordic Slate-Blue marker for user prompts on the minimap scrollbar.
+  public static func minimapPromptMarker(_ scheme: ColorScheme) -> Color {
+    scheme == .dark
+      ? Color(red: 0.431, green: 0.576, blue: 0.722) // #6E93B8
+      : Color(red: 0.306, green: 0.455, blue: 0.604) // #4E749A
+  }
+
+  /// Neutral frosted thumb tint for the minimap viewport lens.
+  public static func minimapLens(_ scheme: ColorScheme) -> Color {
+    textPrimary(scheme)
+  }
 }
 
 private struct ZCodeFontScaleKey: EnvironmentKey {

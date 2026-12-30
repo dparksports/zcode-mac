@@ -5,14 +5,13 @@ import ZCodeCore
 struct ConversationView: View {
   @Environment(\.colorScheme) private var colorScheme
   let viewModel: AppViewModel
-  private let scrollController = ConversationScrollController()
 
   var body: some View {
     VStack(spacing: 0) {
       MessageTimelineView(
         viewModel: viewModel,
         streamingBuffer: viewModel.streamingBuffer,
-        scrollController: scrollController
+        scrollController: viewModel.scrollController
       )
       if !viewModel.subagentRuns.isEmpty {
         Divider()

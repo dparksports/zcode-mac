@@ -297,6 +297,7 @@ public final class AppViewModel {
   public var selectedTaskID: String?
   public var subagentRuns: [SubagentRunRecord] = []
   public let subagentCancellationRegistry = SubagentCancellationRegistry()
+  let scrollController = ConversationScrollController()
   private var activeResumedSubagentTasks: [String: Task<Void, Never>] = [:]
   private var activeNativeSessionID: String = "native_\(UUID().uuidString)"
   /// Pinned workspace path for the active conversation so browsing/switching folders never redirects relative tool writes.
@@ -1692,6 +1693,7 @@ private final class SessionRuntime {
     turnLimitReachedTurns = nil
     loopDetectedNotice = nil
     activeSection = .chat
+    scrollController.resetAndSeed(messages: [], isStreamingActive: false, streamingTextLength: 0)
     syncRunningSessionIDs()
   }
 
@@ -1743,6 +1745,11 @@ private final class SessionRuntime {
       turnLimitReachedTurns = nil
       loopDetectedNotice = nil
     }
+    scrollController.resetAndSeed(
+      messages: messages,
+      isStreamingActive: streamingBuffer.isActive,
+      streamingTextLength: streamingBuffer.text.count
+    )
     syncRunningSessionIDs()
   }
 

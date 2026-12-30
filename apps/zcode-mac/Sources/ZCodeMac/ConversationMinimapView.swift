@@ -141,6 +141,21 @@ final class ConversationScrollController {
     onDocumentViewChanged = handler
   }
 
+  /// Clears cached row heights from any previous conversation and immediately seeds
+  /// estimated layout ranges so markers and the viewport lens populate on frame 0.
+  func resetAndSeed(messages: [ChatMessage], isStreamingActive: Bool, streamingTextLength: Int) {
+    model.measuredHeights.removeAll(keepingCapacity: true)
+    model.scrollFraction = 1.0
+    syncMessages(
+      messages,
+      isStreamingActive: isStreamingActive,
+      streamingTextLength: streamingTextLength
+    )
+    DispatchQueue.main.async { [weak self] in
+      self?.refreshViewportMetrics()
+    }
+  }
+
   func syncMessages(_ messages: [ChatMessage], isStreamingActive: Bool, streamingTextLength: Int) {
     var meta: [ConversationLayoutModel.EntryMeta] = messages.map { msg in
       let chars = max(40, msg.text.count)
@@ -496,13 +511,13 @@ struct ConversationMinimapView: View {
           let h = max(3.5, rawH)
 
           if entry.isUser {
-            // Right-aligned vermilion accent pill anchored to the prompt's real normalized Y
+            // Right-aligned Nordic Slate-Blue pill anchored to the prompt's real normalized Y
             let pillW = max(10, innerW * 0.64)
             let pillH = min(max(4.5, h), 9)
             let pillRect = CGRect(x: innerX + innerW - pillW, y: y, width: pillW, height: pillH)
             ctx.fill(
               Path(roundedRect: pillRect, cornerRadius: 2.2),
-              with: .color(ZCodeTheme.accent.opacity(interactionState.isHovering || interactionState.isDragging ? 0.92 : 0.76))
+              with: .color(ZCodeTheme.minimapPromptMarker(colorScheme).opacity(interactionState.isHovering || interactionState.isDragging ? 0.90 : 0.72))
             )
           } else {
             // Multi-line abstract prose silhouette sized by the row's real measured height
@@ -522,20 +537,21 @@ struct ConversationMinimapView: View {
           }
         }
 
-        // Translucent viewport thumb lens (always visible when content overflows)
+        // Translucent neutral frosted viewport thumb lens (always visible when content overflows)
         if model.canScroll {
           let maxLensY = max(0, mapRect.height - lensH)
           let lensY = mapRect.minY + model.scrollFraction * maxLensY
           let lensRect = CGRect(x: mapRect.minX + 2, y: lensY, width: mapRect.width - 4, height: lensH)
           let lensPath = Path(roundedRect: lensRect, cornerRadius: 6)
+          let lensColor = ZCodeTheme.minimapLens(colorScheme)
           ctx.fill(
             lensPath,
-            with: .color(ZCodeTheme.accent.opacity(interactionState.isDragging ? 0.20 : (interactionState.isHovering ? 0.14 : 0.10)))
+            with: .color(lensColor.opacity(interactionState.isDragging ? 0.13 : (interactionState.isHovering ? 0.10 : 0.07)))
           )
           ctx.stroke(
             lensPath,
-            with: .color(ZCodeTheme.accent.opacity(interactionState.isDragging ? 0.72 : 0.46)),
-            lineWidth: interactionState.isDragging ? 1.25 : 1.0
+            with: .color(lensColor.opacity(interactionState.isDragging ? 0.40 : 0.22)),
+            lineWidth: interactionState.isDragging ? 1.25 : 0.9
           )
         }
       }
