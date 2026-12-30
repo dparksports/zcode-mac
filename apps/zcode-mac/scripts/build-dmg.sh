@@ -8,9 +8,9 @@ REPO_ROOT="$(cd "$PKG_DIR/../.." && pwd)"
 VERSION="${1:-$(node -p "require('$REPO_ROOT/package.json').version" 2>/dev/null || date +%Y.%m.%d)}"
 ARCH="$(uname -m)"
 DIST_DIR="$PKG_DIR/dist"
-APP_NAME="ZCode Native"
+APP_NAME="ZCode Mac"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
-DMG_NAME="ZCode-Native-${VERSION}-mac-${ARCH}.dmg"
+DMG_NAME="ZCode-Mac-${VERSION}-mac-${ARCH}.dmg"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 STAGE_DIR="$DIST_DIR/dmg-stage"
 ICON_SRC="$PKG_DIR/Resources/AppIcon-1024.png"
@@ -65,9 +65,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>ZCode Native</string>
+  <string>ZCode Mac</string>
   <key>CFBundleDisplayName</key>
-  <string>ZCode Native</string>
+  <string>ZCode Mac</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -81,9 +81,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSMicrophoneUsageDescription</key>
-  <string>ZCode Native uses your microphone for on-device voice prompt dictation.</string>
+  <string>ZCode Mac uses your microphone for on-device voice prompt dictation.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
-  <string>ZCode Native uses on-device Speech Recognition to transcribe your voice prompts.</string>
+  <string>ZCode Mac uses on-device Speech Recognition to transcribe your voice prompts.</string>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
 </dict>
@@ -96,7 +96,7 @@ printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 #   1. Explicit MAC_SIGN_IDENTITY env var
 #   2. Developer ID Application certificate
 #   3. Apple Development certificate
-#   4. Local self-signed "ZCode Native Dev" code-signing certificate
+#   4. Local self-signed "ZCode Mac Dev" (or "ZCode Native Dev") code-signing certificate
 #   5. Fallback to ad-hoc "-"
 detect_sign_identity() {
   if [ -n "${MAC_SIGN_IDENTITY:-}" ]; then
@@ -105,7 +105,7 @@ detect_sign_identity() {
   fi
   local identities
   identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-  for pattern in "Developer ID Application:" "Apple Development:" "ZCode Native Dev"; do
+  for pattern in "Developer ID Application:" "Apple Development:" "ZCode Mac Dev" "ZCode Native Dev"; do
     local match
     match="$(printf '%s\n' "$identities" | grep -F "$pattern" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
     if [ -n "$match" ]; then

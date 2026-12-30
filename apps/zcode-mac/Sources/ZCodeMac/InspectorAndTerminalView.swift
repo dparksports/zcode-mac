@@ -156,7 +156,7 @@ struct WorkspaceInspectorView: View {
       Divider()
 
       HStack {
-        Text("ZCode Native")
+        Text("ZCode Mac")
           .font(.system(size: 11, weight: .medium))
           .foregroundStyle(.secondary)
         Spacer()

@@ -92,7 +92,7 @@ private struct MessageTimelineView: View {
         .background(Circle().fill(Color.accentColor.opacity(0.1)))
 
       VStack(spacing: 6) {
-        Text("ZCode Native")
+        Text("ZCode Mac")
           .font(.system(size: 24, weight: .semibold))
         Text("Ludicrously fast, token-optimized ZCode — native for Apple Macs.")
           .font(.system(size: 14, weight: .medium))

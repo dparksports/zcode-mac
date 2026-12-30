@@ -1197,7 +1197,7 @@ public final class AppViewModel {
     panel.canChooseFiles = false
     panel.allowsMultipleSelection = false
     panel.prompt = "Open Project"
-    panel.message = "Choose an existing local project folder to add to ZCode Native"
+    panel.message = "Choose an existing local project folder to add to ZCode Mac"
     if panel.runModal() == .OK, let url = panel.url {
       let path = url.standardizedFileURL.path
       let name = url.lastPathComponent

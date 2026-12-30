@@ -27,7 +27,7 @@ public enum CLIBridgeEvent: Sendable {
 }
 
 /// Optional subprocess bridge to ZCode's local CLI (`zcode` binary or bundled `zcode.cjs`).
-/// ZCode Native now defaults to the zero-Node Pure Swift Agent (`NativeAgentEngine`);
+/// ZCode Mac now defaults to the zero-Node Pure Swift Agent (`NativeAgentEngine`);
 /// this bridge remains available as an opt-in backend and resolves direct Node binaries
 /// instead of workspace-sensitive `mise` shims.
 public enum ZCodeCLIBridge {

@@ -63,7 +63,7 @@ struct InAppSettingsView: View {
     case .browserUse:
       capabilityInfoCard(
         title: "Browser Use",
-        detail: "ZCode Native runs 100% natively in Swift without bundling Chromium or Node.js. Web tasks can be driven via Bash/curl or MCP browser servers configured in ~/.zcode/v2/setting.json.",
+        detail: "ZCode Mac runs 100% natively in Swift without bundling Chromium or Node.js. Web tasks can be driven via Bash/curl or MCP browser servers configured in ~/.zcode/v2/setting.json.",
         badge: "Optional via MCP"
       )
     case .computerUse:

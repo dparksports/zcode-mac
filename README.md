@@ -1,12 +1,12 @@
-# ZCode Native
+# ZCode Mac
 
 > **Ludicrously fast, token-optimized ZCode — native for Apple Macs.**
 >
 > Zero Electron · Zero Node · Pure Swift 6 · Shared `~/.zcode/` State · Token Saver Ready
 
-**ZCode Native** is a streamlined, pure-Swift macOS fork of **ZCode**:
+**ZCode Mac** is a streamlined, pure-Swift macOS fork of **ZCode**:
 
-1. **Native Swift 6 macOS App (`ZCode Native`)** — zero Electron, zero Chromium, zero external `node` dependency, `0` external Swift packages (**~3.2 MB** unpacked `.app`, **~2.1 MB** `.dmg`).
+1. **Native Swift 6 macOS App (`ZCode Mac`)** — zero Electron, zero Chromium, zero external `node` dependency, `0` external Swift packages (**~3.2 MB** unpacked `.app`, **~2.1 MB** `.dmg`).
 2. **Pure Swift Multi-Turn Agent & Native Auth** — `URLSession` SSE streaming (`Anthropic` + `OpenAI/Z.AI/BigModel`), native browser OAuth + Coding Plan PATs, read-only `CryptoKit` import from `~/.zcode/v2/credentials.json`, inline mid-session model switching, native block Markdown rendering, and 7 built-in workspace tools (`Read`, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, `Bash`).
 3. **Native `Token Saver` Runtime** — built-in output compaction & error hydration, structural outlining, disjoint-path parallel scheduling, `≤1 KB` workspace layout snapshotting, and 5-minute cache-TTL `microcompact`.
 4. **Mobile Remote Control** — dual-mode remote monitoring & control (**Official ZCode Cloud Relay** default for anywhere access + **Local LAN / Tailscale** companion server) with QR pairing; see [Mobile Remote Control Guide](docs/mobile-remote-control.md).
@@ -15,9 +15,9 @@ Licensed under **Apache License 2.0** ([LICENSE](LICENSE)) · Releases: [dparksp
 
 ---
 
-## Resource Efficiency & Speed (`ZCode Native`)
+## Resource Efficiency & Speed (`ZCode Mac`)
 
-![ZCode Native Swift 6 Resource and Speed Efficiency](docs/assets/native-swift-efficiency.png)
+![ZCode Mac Swift 6 Resource and Speed Efficiency](docs/assets/native-swift-efficiency.png)
 
 By replacing Electron (`240 MB` Chromium + 4 helper processes) and `node_modules` with native Apple system frameworks (**SwiftUI**, **AppKit**, **Foundation**, **Security**, **CryptoKit**, **SQLite3**, **Darwin `forkpty`**):
 
@@ -59,7 +59,7 @@ Switch **Token Optimization Mode** between `Standard` and `Token Saver` in **Set
 
 ## Quick Start
 
-### Install `ZCode Native` (macOS Apple Silicon)
+### Install `ZCode Mac` (macOS Apple Silicon)
 
 Download the latest `.dmg` from [Releases](https://github.com/dparksports/zode-native/releases), or build and test locally:
 
@@ -67,13 +67,13 @@ Download the latest `.dmg` from [Releases](https://github.com/dparksports/zode-n
 # Run Swift unit tests
 swift test --package-path apps/zcode-mac --disable-xctest --enable-swift-testing
 
-# Build ZCode Native.app + ZCode-Native-<version>-mac-arm64.dmg
+# Build ZCode Mac.app + ZCode-Mac-<version>-mac-arm64.dmg
 bash apps/zcode-mac/scripts/build-dmg.sh 2026.12.26.2
 
 # Run the standalone native CLI tools
-"apps/zcode-mac/dist/ZCode Native.app/Contents/MacOS/zcode-swift" ask "summarize this repo"
-"apps/zcode-mac/dist/ZCode Native.app/Contents/MacOS/zcode-swift" benchmark
-"apps/zcode-mac/dist/ZCode Native.app/Contents/MacOS/zcode-swift" snapshot .
+"apps/zcode-mac/dist/ZCode Mac.app/Contents/MacOS/zcode-swift" ask "summarize this repo"
+"apps/zcode-mac/dist/ZCode Mac.app/Contents/MacOS/zcode-swift" benchmark
+"apps/zcode-mac/dist/ZCode Mac.app/Contents/MacOS/zcode-swift" snapshot .
 ```
 
 ---
@@ -86,6 +86,6 @@ Special thanks to the teams at **[Z.AI](https://z.ai)** for creating the origina
 
 ---
 
-Copyright © 2026 Z.AI (upstream ZCode) & Dan Park (ZCode Native fork).
+Copyright © 2026 Z.AI (upstream ZCode) & Dan Park (ZCode Mac fork).
 Released under the [Apache License 2.0](LICENSE).
 Made with ❤️ in California.

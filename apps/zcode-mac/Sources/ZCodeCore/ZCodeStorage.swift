@@ -392,7 +392,7 @@ public struct ZCodeTaskIndexStore: Sendable {
 
 // MARK: - Native Swift Session Store (~/.zcode/native/sessions.sqlite)
 
-/// Dedicated SQLite WAL store owned exclusively by `ZCode Native` so native Swift conversations
+/// Dedicated SQLite WAL store owned exclusively by `ZCode Mac` so native Swift conversations
 /// persist cleanly across launches without mutating Electron/CLI's shared SQLite schemas.
 public struct NativeSessionStore: Sendable {
   public let databaseURL: URL
@@ -830,7 +830,7 @@ public struct NativeSessionStore: Sendable {
     try? upsertProject(name: name, rootPath: rootPath, pinned: pinned)
   }
 
-  /// Marks a project as hidden from ZCode Native's sidebar without modifying files on disk or Electron's DB.
+  /// Marks a project as hidden from ZCode Mac's sidebar without modifying files on disk or Electron's DB.
   public func removeProject(rootPath: String, name: String) {
     let fm = FileManager.default
     try? fm.createDirectory(at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -860,7 +860,7 @@ public struct NativeSessionStore: Sendable {
     _ = sqlite3_step(stmt)
   }
 
-  /// Lists projects that were soft-removed (`hidden = 1`) from ZCode Native's sidebar.
+  /// Lists projects that were soft-removed (`hidden = 1`) from ZCode Mac's sidebar.
   public func loadRemovedProjects() -> [WorkspaceProject] {
     guard FileManager.default.fileExists(atPath: databaseURL.path),
       let db = try? openWritableDB()
@@ -1076,7 +1076,7 @@ public struct SystemKeychainVaultBackend: KeychainVaultBackend, Sendable {
 public final class CachedKeychainVaultStore: @unchecked Sendable {
   public static let service = "com.dparksports.zcode.mac"
   public static let vaultAccount = "vault_v1"
-  public static let vaultLabel = "ZCode Native Credential Vault"
+  public static let vaultLabel = "ZCode Mac Credential Vault"
 
   private static let legacyAccountsToMigrate: [String] = [
     "oauth_access_token_zai",

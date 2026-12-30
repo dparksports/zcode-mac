@@ -50,7 +50,7 @@ struct ZCodeSwiftCLI {
         ? URL(fileURLWithPath: args[1], isDirectory: true)
         : TokenBenchmarkAnalyzer.defaultRolloutDirectory
       let report = TokenBenchmarkAnalyzer.analyzeDirectory(dirURL)
-      print("ZCode Native Token Benchmark (\(report.sessions.count) sessions)")
+      print("ZCode Mac Token Benchmark (\(report.sessions.count) sessions)")
       print("  Turns:           \(report.totalTurns)")
       print("  Logical actions: \(report.totalLogicalActions)")
       print(String(format: "  Batching ratio:  %.2fx", report.batchingRatio))
@@ -159,7 +159,7 @@ struct ZCodeSwiftCLI {
     }
 
     guard let apiKey = resolvedKey, !apiKey.isEmpty else {
-      fputs("Error: No credentials found. Sign in via ZCode Native Settings or export ANTHROPIC_API_KEY / ZAI_API_KEY / OPENAI_API_KEY.\n", stderr)
+      fputs("Error: No credentials found. Sign in via ZCode Mac Settings or export ANTHROPIC_API_KEY / ZAI_API_KEY / OPENAI_API_KEY.\n", stderr)
       exit(1)
     }
 

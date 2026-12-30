@@ -21,7 +21,7 @@ public struct NativeCapabilitiesStore: Sendable {
   // MARK: - Built-In App Plugins + Read-Only Discovery
 
   public static let nativePDFInstructions =
-    "ZCode Native has built-in pure-Swift PDF text extraction (`PDFKit`) with automatic on-device `Vision` OCR fallback for scanned/image-only PDFs (no Python, `pypdf`, `pdfplumber`, or `pdftotext` required). Always call `Read(path)` directly on `.pdf` files — passing `offset` as 1-based start page and `limit` as max pages — or run `zcode-swift pdf <file> [startPage] [maxPages]`, and cite exact page numbers."
+    "ZCode Mac has built-in pure-Swift PDF text extraction (`PDFKit`) with automatic on-device `Vision` OCR fallback for scanned/image-only PDFs (no Python, `pypdf`, `pdfplumber`, or `pdftotext` required). Always call `Read(path)` directly on `.pdf` files — passing `offset` as 1-based start page and `limit` as max pages — or run `zcode-swift pdf <file> [startPage] [maxPages]`, and cite exact page numbers."
 
   public static let builtInPlugins: [NativePluginItem] = [
     NativePluginItem(

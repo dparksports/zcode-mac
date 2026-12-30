@@ -849,7 +849,7 @@ public actor CodingPlanPATResolver {
   }
 }
 
-// MARK: - Native Keychain Auth Store (Single Owner for ZCode Native Auth)
+// MARK: - Native Keychain Auth Store (Single Owner for ZCode Mac Auth)
 
 public enum ZCodeNativeAuthStore {
   private static func profileDefaults() -> UserDefaults {
