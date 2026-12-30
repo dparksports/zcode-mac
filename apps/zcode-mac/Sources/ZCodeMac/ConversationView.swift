@@ -5,10 +5,15 @@ import ZCodeCore
 struct ConversationView: View {
   @Environment(\.colorScheme) private var colorScheme
   let viewModel: AppViewModel
+  private let scrollSync = ConversationScrollSync()
 
   var body: some View {
     VStack(spacing: 0) {
-      MessageTimelineView(viewModel: viewModel, streamingBuffer: viewModel.streamingBuffer)
+      MessageTimelineView(
+        viewModel: viewModel,
+        streamingBuffer: viewModel.streamingBuffer,
+        scrollSync: scrollSync
+      )
       if !viewModel.subagentRuns.isEmpty {
         Divider()
         SubagentRunsPanel(
@@ -30,6 +35,7 @@ struct ConversationView: View {
 private struct MessageTimelineView: View {
   let viewModel: AppViewModel
   let streamingBuffer: StreamingTurnBuffer
+  let scrollSync: ConversationScrollSync
 
   var body: some View {
     if viewModel.messages.isEmpty && !streamingBuffer.isActive {
@@ -37,23 +43,7 @@ private struct MessageTimelineView: View {
     } else {
       ScrollViewReader { proxy in
         HStack(spacing: 0) {
-          if viewModel.messages.count >= 2 {
-            ConversationMinimapView(
-              messages: viewModel.messages,
-              isStreamingActive: streamingBuffer.isActive,
-              streamingTextLength: streamingBuffer.text.count,
-              onSelectTarget: { targetID in
-                withAnimation(.easeOut(duration: 0.16)) {
-                  proxy.scrollTo(targetID, anchor: .top)
-                }
-              }
-            )
-
-            Divider()
-              .opacity(0.45)
-          }
-
-          ScrollView {
+          ScrollView(.vertical, showsIndicators: false) {
             LazyVStack(alignment: .leading, spacing: 22) {
               let lastAssistantID = viewModel.messages.last(where: { $0.role == .assistant })?.id
               ForEach(viewModel.messages) { msg in
@@ -76,6 +66,7 @@ private struct MessageTimelineView: View {
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 20)
+            .background(ConversationScrollObserver(sync: scrollSync))
           }
           .onChange(of: viewModel.messages.count) { _, _ in
             if streamingBuffer.isActive {
@@ -94,6 +85,23 @@ private struct MessageTimelineView: View {
                 proxy.scrollTo("streaming-active-turn", anchor: .bottom)
               }
             }
+          }
+
+          if viewModel.messages.count >= 2 {
+            Divider()
+              .opacity(0.45)
+
+            ConversationMinimapView(
+              messages: viewModel.messages,
+              isStreamingActive: streamingBuffer.isActive,
+              streamingTextLength: streamingBuffer.text.count,
+              scrollSync: scrollSync,
+              onSelectTarget: { targetID in
+                withAnimation(.easeOut(duration: 0.16)) {
+                  proxy.scrollTo(targetID, anchor: .top)
+                }
+              }
+            )
           }
         }
       }
