@@ -1,5 +1,5 @@
 import Foundation
-import ZuluCore
+import ZCodeCore
 
 @main
 struct ZCodeSwiftCLI {

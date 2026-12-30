@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
-import ZuluCore
+import ZCodeCore
 
 @MainActor
 @Observable
@@ -28,7 +28,7 @@ struct WorkspaceInspectorView: View {
       VStack(spacing: 0) {
         ScrollView {
           VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
+            HStack {
               Text("Workspace Inspector")
                 .font(.system(size: 13, weight: .semibold))
               Spacer()
@@ -40,18 +40,6 @@ struct WorkspaceInspectorView: View {
               }
               .buttonStyle(.plain)
               .help("Refresh workspace snapshot")
-
-              Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                  viewModel.setInspectorVisible(false)
-                }
-              } label: {
-                Image(systemName: "xmark")
-                  .font(.system(size: 11, weight: .semibold))
-                  .foregroundStyle(.secondary)
-              }
-              .buttonStyle(.plain)
-              .help("Close Workspace Inspector (⌘I)")
             }
 
             GroupBox("Token Saver") {
@@ -156,7 +144,7 @@ struct WorkspaceInspectorView: View {
       Divider()
 
       HStack {
-        Text("zLudicrous")
+        Text("ZCode Native")
           .font(.system(size: 11, weight: .medium))
           .foregroundStyle(.secondary)
         Spacer()

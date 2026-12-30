@@ -369,7 +369,7 @@ public enum NativeWorkspaceTools {
       let rawPath = (args["path"] as? String) ?? ""
       if !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         if isProtectedVaultPath(rawPath, workspacePath: workspacePath) {
-          return .blocked(reason: "Access to zLudicrous encrypted vault files is always blocked.")
+          return .blocked(reason: "Access to ZCode Native encrypted vault files is always blocked.")
         }
         if (try? resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: false)) == nil {
           return .risky(reason: "Reads outside the active workspace (\(rawPath))")
@@ -381,7 +381,7 @@ public enum NativeWorkspaceTools {
       let rawPattern = (args["pattern"] as? String) ?? ""
       if !rawSub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         if isProtectedVaultPath(rawSub, workspacePath: workspacePath) {
-          return .blocked(reason: "Access to zLudicrous encrypted vault files is always blocked.")
+          return .blocked(reason: "Access to ZCode Native encrypted vault files is always blocked.")
         }
         if (try? resolvePath(rawSub, workspacePath: workspacePath, allowOutsideWorkspace: false)) == nil {
           return .risky(reason: "Searches outside the active workspace (\(rawSub))")
@@ -390,7 +390,7 @@ public enum NativeWorkspaceTools {
       let trimmedPattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
       if trimmedPattern == "~" || trimmedPattern.hasPrefix("~/") || trimmedPattern.hasPrefix("/") {
         if isProtectedVaultPath(trimmedPattern, workspacePath: workspacePath) {
-          return .blocked(reason: "Access to zLudicrous encrypted vault files is always blocked.")
+          return .blocked(reason: "Access to ZCode Native encrypted vault files is always blocked.")
         }
         if (try? resolvePath(trimmedPattern, workspacePath: workspacePath, allowOutsideWorkspace: false)) == nil {
           return .risky(reason: "Searches outside the active workspace (\(trimmedPattern))")
@@ -401,7 +401,7 @@ public enum NativeWorkspaceTools {
       let rawSub = (args["path"] as? String) ?? ""
       if !rawSub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         if isProtectedVaultPath(rawSub, workspacePath: workspacePath) {
-          return .blocked(reason: "Access to zLudicrous encrypted vault files is always blocked.")
+          return .blocked(reason: "Access to ZCode Native encrypted vault files is always blocked.")
         }
         if (try? resolvePath(rawSub, workspacePath: workspacePath, allowOutsideWorkspace: false)) == nil {
           return .risky(reason: "Searches outside the active workspace (\(rawSub))")
@@ -414,7 +414,7 @@ public enum NativeWorkspaceTools {
     case "Edit", "Write":
       let rawPath = (args["path"] as? String) ?? ""
       if isProtectedVaultPath(rawPath, workspacePath: workspacePath) {
-        return .blocked(reason: "Access to zLudicrous encrypted vault files is always blocked.")
+        return .blocked(reason: "Access to ZCode Native encrypted vault files is always blocked.")
       }
       if (try? resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: false)) == nil {
         return .risky(reason: "Modifies a file outside the active workspace (\(rawPath))")
@@ -633,7 +633,7 @@ public enum NativeWorkspaceTools {
       throw NSError(
         domain: "NativeWorkspaceTools",
         code: 3,
-        userInfo: [NSLocalizedDescriptionKey: "Access to zLudicrous encrypted vault files is always blocked."]
+        userInfo: [NSLocalizedDescriptionKey: "Access to ZCode Native encrypted vault files is always blocked."]
       )
     }
 

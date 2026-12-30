@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
-import ZuluCore
+import ZCodeCore
 
 enum GeneratedFileAccess {
   private static let textExtensions: Set<String> = [
@@ -248,7 +248,7 @@ struct GeneratedFilesChipStrip: View {
                   Button {
                     strip.previewTarget = FilePreviewTarget(url: item.url, workspacePath: workspacePath)
                   } label: {
-                    Label("Preview in zLudicrous", systemImage: "eye")
+                    Label("Preview in ZCode Native", systemImage: "eye")
                   }
                 }
                 Button {
@@ -355,7 +355,7 @@ struct FileActionMenu: View {
         Image(systemName: "lock.fill")
           .font(.system(size: 10.5))
           .foregroundStyle(.secondary)
-          .help("Access to zLudicrous encrypted vault files is blocked.")
+          .help("Access to ZCode Native encrypted vault files is blocked.")
       } else if !exists {
         Text("Missing")
           .font(.system(size: 10))
@@ -368,7 +368,7 @@ struct FileActionMenu: View {
           }
           .buttonStyle(.bordered)
           .controlSize(.mini)
-          .help("Preview \(fileURL.lastPathComponent) inside zLudicrous.")
+          .help("Preview \(fileURL.lastPathComponent) inside ZCode Native.")
         } else {
           Button("Open") {
             GeneratedFileAccess.openInDefaultApp(fileURL)
@@ -383,7 +383,7 @@ struct FileActionMenu: View {
             Button {
               menu.previewTarget = FilePreviewTarget(url: fileURL, workspacePath: workspacePath)
             } label: {
-              Label("Preview in zLudicrous", systemImage: "eye")
+              Label("Preview in ZCode Native", systemImage: "eye")
             }
           }
           Button {
@@ -567,7 +567,7 @@ struct FilePreviewSheet: View {
         Image(systemName: "lock.fill")
           .font(.system(size: 28))
           .foregroundStyle(.secondary)
-        Text("Access to zLudicrous encrypted vault files is blocked.")
+        Text("Access to ZCode Native encrypted vault files is blocked.")
           .font(.system(size: 13))
           .foregroundStyle(.secondary)
       }

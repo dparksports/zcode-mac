@@ -1,12 +1,12 @@
-# zLudicrous
+# ZCode Native
 
-> **Ludicrously fast, token-optimized AI coding workspace — pure Swift for Apple Macs.**
+> **Ludicrously fast, token-optimized ZCode — native for Apple Macs.**
 >
-> Zero Electron · Zero Node · Pure Swift 6 · Shared `~/.zcode/` Interop · Token Saver Ready
+> Zero Electron · Zero Node · Pure Swift 6 · Shared `~/.zcode/` State · Token Saver Ready
 
-**zLudicrous** is an independent, pure-Swift macOS coding agent (derivative fork of **ZCode** under Apache License 2.0):
+**ZCode Native** is a streamlined, pure-Swift macOS fork of **ZCode**:
 
-1. **Native Swift 6 macOS App (`zLudicrous`)** — zero Electron, zero Chromium, zero external `node` dependency, `0` external Swift packages (**~6.3 MB** unpacked `.app`, **~3.5 MB** `.dmg`).
+1. **Native Swift 6 macOS App (`ZCode Native`)** — zero Electron, zero Chromium, zero external `node` dependency, `0` external Swift packages (**~3.2 MB** unpacked `.app`, **~2.1 MB** `.dmg`).
 2. **Pure Swift Multi-Turn Agent & Native Auth** — `URLSession` SSE streaming (`Anthropic` + `OpenAI/Z.AI/BigModel`), native browser OAuth + Coding Plan PATs, read-only `CryptoKit` import from `~/.zcode/v2/credentials.json`, inline mid-session model switching, native block Markdown rendering, and 7 built-in workspace tools (`Read`, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, `Bash`).
 3. **Native `Token Saver` Runtime** — built-in output compaction & error hydration, structural outlining, disjoint-path parallel scheduling, `≤1 KB` workspace layout snapshotting, and 5-minute cache-TTL `microcompact`.
 4. **Mobile Remote Control** — dual-mode remote monitoring & control (**Official ZCode Cloud Relay** default for anywhere access + **Local LAN / Tailscale** companion server) with QR pairing; see [Mobile Remote Control Guide](docs/mobile-remote-control.md).
@@ -15,9 +15,9 @@ Licensed under **Apache License 2.0** ([LICENSE](LICENSE)) · Releases: [dparksp
 
 ---
 
-## Resource Efficiency & Speed (`zLudicrous`)
+## Resource Efficiency & Speed (`ZCode Native`)
 
-![zLudicrous Swift 6 Resource and Speed Efficiency](docs/assets/native-swift-efficiency.png)
+![ZCode Native Swift 6 Resource and Speed Efficiency](docs/assets/native-swift-efficiency.png)
 
 By replacing Electron (`240 MB` Chromium + 4 helper processes) and `node_modules` with native Apple system frameworks (**SwiftUI**, **AppKit**, **Foundation**, **Security**, **CryptoKit**, **SQLite3**, **Darwin `forkpty`**):
 
@@ -53,27 +53,27 @@ Switch **Token Optimization Mode** between `Standard` and `Token Saver` in **Set
 5. **5-Minute Cache-TTL-Aligned `microcompact` & `>150K` `/compact` Cue** ([Microcompactor.swift](apps/zcode-mac/Sources/ZCodeCore/Microcompactor.swift))
    - Aligns stale tool-result pruning to a **5-minute** idle threshold (matching ephemeral prompt-cache TTL), avoiding warm-cache invalidation during active streaks.
 6. **Offline Telemetry Benchmark** ([TokenBenchmarkAnalyzer.swift](apps/zcode-mac/Sources/ZCodeCore/TokenBenchmarkAnalyzer.swift))
-   - `zludicrous benchmark` analyzes `~/.zcode/cli/rollout/model-io-*.jsonl` sessions for turns vs. logical actions, batching ratio, per-tool payload bytes, and prompt-cache hit rate.
+   - `zcode-swift benchmark` analyzes `~/.zcode/cli/rollout/model-io-*.jsonl` sessions for turns vs. logical actions, batching ratio, per-tool payload bytes, and prompt-cache hit rate.
 
 ---
 
 ## Quick Start
 
-### Install `zLudicrous` (macOS Apple Silicon)
+### Install `ZCode Native` (macOS Apple Silicon)
 
-Download the latest `.dmg` from [Releases](https://github.com/dparksports/zcode-native/releases), or build and test locally:
+Download the latest `.dmg` from [Releases](https://github.com/dparksports/zode-native/releases), or build and test locally:
 
 ```bash
 # Run Swift unit tests
 swift test --package-path apps/zcode-mac --disable-xctest --enable-swift-testing
 
-# Build zLudicrous.app + zLudicrous-<version>-mac-arm64.dmg
-bash apps/zcode-mac/scripts/build-dmg.sh 2026.12.29
+# Build ZCode Native.app + ZCode-Native-<version>-mac-arm64.dmg
+bash apps/zcode-mac/scripts/build-dmg.sh 2026.12.26.2
 
 # Run the standalone native CLI tools
-"apps/zcode-mac/dist/zLudicrous.app/Contents/MacOS/zludicrous" ask "summarize this repo"
-"apps/zcode-mac/dist/zLudicrous.app/Contents/MacOS/zludicrous" benchmark
-"apps/zcode-mac/dist/zLudicrous.app/Contents/MacOS/zludicrous" snapshot .
+"apps/zcode-mac/dist/ZCode Native.app/Contents/MacOS/zcode-swift" ask "summarize this repo"
+"apps/zcode-mac/dist/ZCode Native.app/Contents/MacOS/zcode-swift" benchmark
+"apps/zcode-mac/dist/ZCode Native.app/Contents/MacOS/zcode-swift" snapshot .
 ```
 
 ---
@@ -82,10 +82,10 @@ bash apps/zcode-mac/scripts/build-dmg.sh 2026.12.29
 
 Licensed under the **Apache License 2.0**. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
 
-`zLudicrous` is an independent pure-Swift macOS derivative work based on **[ZCode](https://github.com/zai-org/ZCode)** by **[Z.AI](https://z.ai)** (not affiliated with or endorsed by Z.AI). All upstream ZCode code, trademarks, and original copyrights remain the property of their respective authors at Z.AI and contributors under the Apache License 2.0.
+Special thanks to the teams at **[Z.AI](https://z.ai)** for creating the original **[ZCode](https://github.com/zai-org/ZCode)** project, Coding Plan services, and open-source foundation. All upstream ZCode code, trademarks, and original copyrights remain the property of their respective authors at Z.AI and contributors under the Apache License 2.0.
 
 ---
 
-Copyright © 2026 Z.AI (upstream ZCode) & Dan Park (zLudicrous).
+Copyright © 2026 Z.AI (upstream ZCode) & Dan Park (ZCode Native fork).
 Released under the [Apache License 2.0](LICENSE).
 Made with ❤️ in California.

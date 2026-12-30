@@ -1,5 +1,5 @@
 import SwiftUI
-import ZuluCore
+import ZCodeCore
 
 struct SettingsView: View {
   @Bindable var viewModel: AppViewModel

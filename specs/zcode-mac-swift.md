@@ -1,8 +1,8 @@
-# zLudicrous macOS App (`apps/zcode-mac`) Specification
+# ZCode Native macOS App (`apps/zcode-mac`) Specification
 
 ## 1. Purpose & Design Goals
 
-`apps/zcode-mac` delivers **`zLudicrous`**, a **zero-Electron, zero-Chromium, zero-Node** native Apple Silicon macOS application written in Swift 6, SwiftUI, and AppKit (an independent pure-Swift derivative based on ZCode under Apache 2.0). It eliminates both the ~930 MB Electron/Chromium footprint and any runtime dependency on an external `node` or `mise` installation while remaining compatible with existing ZCode workspaces (`~/.zcode/`).
+`apps/zcode-mac` delivers a **zero-Electron, zero-Chromium, zero-Node** native Apple Silicon macOS application written in Swift 6, SwiftUI, and AppKit. It eliminates both the ~930 MB Electron/Chromium footprint and any runtime dependency on an external `node` or `mise` installation while remaining compatible with existing ZCode workspaces (`~/.zcode/`).
 
 ### Hard Efficiency Budgets
 
@@ -10,7 +10,7 @@
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | External Swift package dependencies | `0` (Apple system frameworks only: SwiftUI, AppKit, Foundation, Security, CryptoKit, SQLite3, Darwin, PDFKit, Vision, CoreGraphics, ImageIO, UniformTypeIdentifiers) |
 | External runtime dependencies       | `0` (no Node.js, no Electron, no Chromium required for default Pure Swift Agent mode)                  |
-| Unpacked `zLudicrous.app` bundle    | `< 15 MB`                                                                                              |
+| Unpacked `ZCode Native.app` bundle  | `< 15 MB`                                                                                              |
 | Compressed `.dmg` installer         | `< 10 MB`                                                                                              |
 | Cold launch to interactive UI       | `< 200 ms`                                                                                             |
 | Idle memory footprint               | `< 80 MB`                                                                                              |
@@ -28,7 +28,7 @@
 | Rollout telemetry trajectories                                                                       | ZCode CLI / `ZCodeCore`                                 | `~/.zcode/cli/rollout/model-io-*.jsonl`                         | Read-only streaming analyzer (`TokenBenchmarkAnalyzer`)                                    |
 | Native OAuth tokens & provider API keys                                                              | `ZCodeAuthStore` (`KeychainSecretStore`)                | `~/.zcode/native/vault.enc` + `~/.zcode/native/vault.key` (`0600` AES-256-GCM) | Zero-prompt owner-only encrypted local vault loaded once into process memory (no macOS Keychain CDHash re-prompts across ad-hoc rebuilds); non-secret OAuth profile metadata (`name`/`email`/`userID`) stored in `UserDefaults` |
 | Existing ZCode Electron/CLI encrypted credentials (optional import)                                  | ZCode Electron/CLI (read by `ZCodeCredentialCipher`)    | `~/.zcode/v2/credentials.json` + Keychain / `credential-secret` | Read-only `CryptoKit` AES-256-GCM decryption (`enc:v2:os:`, `enc:v2:env:`, `enc:v1:`)      |
-| Native macOS UI preferences (provider preset, base URL, model, engine mode, remote control mode/read-only/relay URL/device MID/SID) | `UserDefaults` (`com.magicpoint.zulu.mac`)            | macOS standard defaults (auto-migrated once from `com.dparksports.zcode.mac`) | Local UI config; default `engineMode` is `nativeSwiftDirect`, default `remoteControlMode` is `cloudRelay` (disabled by default until started; pairs via `remote-relay-v2` HTTP registration + `zcodeJwt` + `wss://zcode.z.ai/api/v1/remote/ws2`) |
+| Native macOS UI preferences (provider preset, base URL, model, engine mode, remote control mode/read-only/relay URL/device MID/SID) | `UserDefaults` (`com.dparksports.zcode.mac`)            | macOS standard defaults                                         | Local UI config; default `engineMode` is `nativeSwiftDirect`, default `remoteControlMode` is `cloudRelay` (disabled by default until started; pairs via `remote-relay-v2` HTTP registration + `zcodeJwt` + `wss://zcode.z.ai/api/v1/remote/ws2`) |
 | Remote control pairing token                                                                         | `KeychainSecretStore` (`remote_control_token`)          | `~/.zcode/native/vault.enc` + `~/.zcode/native/vault.key` (`0600` AES-256-GCM) | Random 256-bit hex token for Local LAN companion server; Cloud Relay uses one-time tokens minted via `POST /api/v1/remote/token` using `ZCodeNativeAuthStore.loadZCodeJWT()` |
 
 ---
@@ -99,7 +99,7 @@ Supported built-in presets in `DirectProviderKind`:
 apps/zcode-mac/
 ├── Package.swift
 ├── Sources/
-│   ├── ZuluCore/                      # Pure Swift 6 library (0 external packages)
+│   ├── ZCodeCore/                     # Pure Swift 6 library (0 external packages)
 │   │   ├── Models.swift               # Shared Sendable/Codable value types, provider presets, agent events
 │   │   ├── ZCodeAuth.swift            # CryptoKit AES-256-GCM cipher, Browser OAuth, Coding Plan PAT resolver
 │   │   ├── OutputCompactor.swift      # ANSI/spinner strip, pass folding, ±2-line error hydration
@@ -108,7 +108,7 @@ apps/zcode-mac/
 │   │   ├── ParallelToolScheduler.swift# Structured-concurrency disjoint-path scheduler
 │   │   ├── Microcompactor.swift       # 5-min ephemeral cache-TTL stale result trimmer
 │   │   ├── TokenBenchmarkAnalyzer.swift # Offline model-io-*.jsonl telemetry analyzer
-│   │   ├── ZCodeStorage.swift         # setting.json, RO tasks/history SQLite, NativeSessionStore, Vault
+│   │   ├── ZCodeStorage.swift         # setting.json, RO tasks/history SQLite, NativeSessionStore, Keychain
 │   │   ├── PtyTerminalSession.swift   # Native Darwin forkpty interactive shell
 │   │   ├── NativeWorkspaceTools.swift # Read (incl. PDFKit/Vision OCR), Outline, Glob, Grep, Edit, Write, Bash + safety classifier
 │   │   ├── NativePDFExtractor.swift   # Pure Swift PDFKit text extraction + automatic Vision OCR fallback
@@ -119,10 +119,10 @@ apps/zcode-mac/
 │   │   ├── NativeAgentEngine.swift    # Pure Swift multi-turn tool-calling agent loop + Token Saver pipeline
 │   │   ├── RemoteControlService.swift # Dual-mode mobile remote control (Official Cloud Relay wss:// + Local LAN NWListener)
 │   │   └── ZCodeCLIBridge.swift       # Optional hardened CLI bridge (direct Node / ELECTRON_RUN_AS_NODE)
-│   ├── ZuluCLI/                       # Standalone native CLI (`zludicrous`)
+│   ├── ZCodeCLI/                      # Standalone native CLI (`zcode-swift`)
 │   │   └── main.swift                 # Subcommands: outline, compact, snapshot, benchmark, pdf, ocr, ask, probe
-│   └── ZuluMac/                       # Apple HIG SwiftUI + AppKit native macOS app (`zLudicrous`)
-│       ├── ZuluMacApp.swift           # App entry, WindowGroup, Settings scene, MenuBar commands
+│   └── ZCodeMac/                      # Apple HIG SwiftUI + AppKit native macOS app
+│       ├── ZCodeMacApp.swift          # App entry, WindowGroup, Settings scene, MenuBar commands
 │       ├── AppViewModel.swift         # @MainActor @Observable workspace, auth & conversation coordinator
 │       ├── SidebarView.swift          # Hierarchical Project → Tasks sidebar, New Project sheet & context menus
 │       ├── ConversationView.swift     # Native chat timeline, reasoning & tool cards, composer, model switcher
@@ -132,17 +132,17 @@ apps/zcode-mac/
 │       ├── InspectorAndTerminalView.swift # Collapsible workspace inspector & native PTY drawer
 │       └── SettingsView.swift         # Native macOS Settings window (Token Saver, Account/Engine, Storage)
 ├── Tests/
-│   └── ZuluCoreTests/
-│       └── ZuluCoreTests.swift        # Swift Testing unit & integration verification
+│   └── ZCodeCoreTests/
+│       └── ZCodeCoreTests.swift       # Swift Testing unit & integration verification
 └── scripts/
-    └── build-dmg.sh                   # Builds release binary, .icns, signed zLudicrous.app (incl. LICENSE + NOTICE.md), and .dmg (< 10 MB gate)
+    └── build-dmg.sh                   # Builds release binary, .icns, signed .app, and .dmg (< 10 MB gate)
 ```
 
 ---
 
 ## 5. Apple Human Interface Guidelines Alignment
 
-- **Layout**: Standard 3-column `NavigationSplitView` with a 3-zone collapsible left sidebar (`⌘B`: top **New task** / **Automations** / **Plugin Marketplace**, scrollable `Task list` with `Projects → Tasks` tree plus a bottom collapsible **Tasks** section for unassigned/default-workspace sessions in `~/.zcode/workspace/default` with a `+` button to create new unassigned tasks, and bottom **User Account Popover** + **Settings gear** that switches the sidebar into an in-app searchable **Settings** navigator with `← Back to workspace` and **Basics / Agent capabilities / Data and statistics** groups), collapsible Workspace Inspector (`⌘I`, off by default and persisted via `zcode.mac.showInspector`, with an active toolbar toggle, header close button, and automatic reveal on Undo Turn `⌥⌘Z`), and toggleable bottom PTY terminal drawer (`⌘T`).
+- **Layout**: Standard 3-column `NavigationSplitView` with a 3-zone collapsible left sidebar (`⌘B`: top **New task** / **Automations** / **Plugin Marketplace**, scrollable `Task list` with `Projects → Tasks` tree plus a bottom collapsible **Tasks** section for unassigned/default-workspace sessions in `~/.zcode/workspace/default` with a `+` button to create new unassigned tasks, and bottom **User Account Popover** + **Settings gear** that switches the sidebar into an in-app searchable **Settings** navigator with `← Back to workspace` and **Basics / Agent capabilities / Data and statistics** groups), collapsible inspector (`⌘I`), and toggleable bottom PTY terminal drawer (`⌘T`).
 - **Chrome & Materials**: Native macOS unified toolbar (`.windowToolbarStyle(.unified)`), `ZCodeTheme` semantic palette (Dark mode `#141519` left sidebar + `#0C0D10` center canvas + `#17181E` elevated cards; Light mode native system semantic colors), SF Symbols, and automatic Light/Dark/accent-color adaptation.
 - **Token Saver Pipeline**: `OutputCompactor` (4 KB Saver `Bash` budget + repetitive-line folding + `Grep`/`Glob` file/directory grouping with additive `offset`/`total`/`returned`/`capHit`/`nextOffset` truncation metadata + error-output and HTTP `403`/`429`/interstitial exemption keeping diagnostics intact up to 16 KB even when `curl` exits `0`), `Read` outline-assisted compaction (>120 lines without explicit slice), native Pure Swift `WebFetch` tool (`NativeWebFetch.swift`: `URLSession`, HTML-to-Markdown stripping, explicit `HTTP <status>` / `Content-Type` / `Bytes` headers, Cloudflare/challenge detection, and `.zcode/compact/` spillover for oversized bodies), in-loop rolling `WireHistoryCompactor` (spills older `wireMessages` non-error tool results beyond the latest 2 waves to `<workspace>/.zcode/compact/<id>.txt` excluded from `Glob`/`Grep` indexing, emits a compact digest + `Read` pointer stub, and skips `isError == true` results), 5-min TTL `Microcompactor`, explicit `workspaceRoot` / `shellCwd` + file-first research guidance in `NativePromptBuilder`, and live **Est. Tokens Saved (%)** breakdown across tool compaction, in-loop microcompaction, and prompt-cache hits.
 - **Controls**: macOS segmented `Picker` for `Standard` | `Token Saver`, 4-mode permission popover (**Plan mode**, **Ask before changes**, **Autonomous mode**, **Full access** with amber indicator and inline async tool-approval banner), **Undo Turn (`⌥⌘Z`) + Right-Side Scratch Pad** (`WorkspaceInspectorView`, persisted at `~/.zcode/native/scratchpad.json`: each Undo removes the last complete turn, auto-opens the Inspector, and saves the removed prompt as an editable card with Load / Replay / Delete alongside a drag-and-drop & `+` File Tray for photos, text, PDFs, and Word `.docx`/`.doc`/`.rtf` documents extracted natively via `/usr/bin/textutil`), chronological turn timeline (`AssistantTurnSegment`: interleaved `Thought {duration}`, narration, and grouped tool rows `Ran N commands` / `Explored N items` / `Changed N files`) with right-aligned user bubbles, live/final elapsed timer header (`Working for …` / `Worked for …` / `Stopped`) and collapsible work trace that preserves the final answer, inline generated-file access (`FilePreviewView.swift`: per-turn **Files** deliverable chip strip beneath the final answer mirroring `v4.2.0`'s `primary`/≤8-chip discoverability + `FileActionMenu` on `Write`/`Edit` tool cards + intercepted `file://` links in `MarkdownContentView` supporting **Preview in ZCode Native** with Rendered/Raw Markdown toggle, **Show in Finder**, **Open in Default App**, **Open in Browser**, and **Copy Path**, while strictly blocking secret vault files), configurable `AgentStepLimit` (`32`/`64` default/`100`/`200`/`Unlimited`) with repeated-call `ToolLoopDetector` and inline one-click **Continue (+32 steps)** banner, isolated zero-lag multiline composer (`ComposerDraftState` + `ComposerBarView`, 3–10 lines) with 30 Hz coalesced `StreamingTurnBuffer` and live streaming tool-call pills (`Calling <Tool>…`), queued-prompt strip with **Queue** / **Send Now** / **Edit** / **Remove** (`SteeringInbox` + clean mid-stream interrupt), warm HTTP/2 `URLSession` + launch PAT/connection pre-warming + Anthropic conversation-boundary `cache_control: ephemeral` prefix caching + `rg`/`git grep` fast-path `Grep`, inline composer popover (`ModelAndEffortPopover`) for mid-session searchable model, provider, and graphical stepped-gradient `ReasoningEffort` slider (`Off`/`Low`/`Medium`/`High`/`Max`, plus `⌃T` cycle shortcut and `/model <id>`), `+` file/image attachment picker with removable context chips, native on-device **Voice Input** microphone dictation in `ComposerBarView` (`VoiceService.swift`: `AVAudioEngine` + `SFSpeechRecognizer` streaming live partial transcription into `ComposerDraftState` with `NSMicrophoneUsageDescription`/`NSSpeechRecognitionUsageDescription` in `Info.plist`), native **Speak / Stop** voice output on each assistant response (`AVSpeechSynthesizer` + `SpeechTextSanitizer` stripping Markdown/code blocks, automatically paused when starting voice dictation), live Coding Plan **Usage Remaining** ring & hover/click popover (`5 hours`, `Weekly`, `ZCode MCP` via `GET /api/monitor/usage/quota/limit`) plus an opt-in **5-hour quota Auto-Resume** banner & persisted one-shot scheduler (offered on HTTP `429`, fires only when user clicks **Auto-resume**, cancels on manual prompt or dismiss), cached native block Markdown rendering (`MarkdownBlockParser` + `MarkdownContentView`) with per-message Rendered/Raw toggle and code-block copy buttons, native Sign In with Z.AI / BigModel OAuth buttons + one-click `~/.zcode` credential import in `Settings` (`⌘,`), plus a non-technical logged-out UX (quiet pre-send composer sign-in bar, inline actionable Sign-In Card when a prompt is sent without credentials—showing `Sign In with Z.AI`, conditional `Import Existing Login` when `~/.zcode/v2/credentials.json` exists, and `Other Options…` to open Account Settings—and automatic retry of the pending prompt once sign-in completes), real **Plugin Marketplace** icons (8 bundled core App PNGs + `entry["icon"]` HTTPS CDN PNGs cached in `~/.zcode/native/plugin-icons/`), and a quiet composer `Context Usage` popover with a non-intrusive `>150K` `/compact` cue.

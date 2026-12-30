@@ -295,7 +295,7 @@ public enum RemoteControlCompanionHTML {
     <head>
       <meta charset="utf-8" />
       <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-      <title>zLudicrous Remote</title>
+      <title>ZCode Native Remote</title>
       <style>
         :root { color-scheme: dark; --bg:#0c0d10; --card:#17181e; --border:#272935; --text:#f3f4f6; --muted:#9ca3af; --accent:#60a5fa; --ok:#34d399; --warn:#fbbf24; --err:#f87171; }
         * { box-sizing: border-box; }
@@ -319,7 +319,7 @@ public enum RemoteControlCompanionHTML {
     </head>
     <body>
       <div class="hdr">
-        <div class="title">zLudicrous</div>
+        <div class="title">ZCode Native</div>
         <div id="conn" class="pill warn">Connecting…</div>
       </div>
       <div class="card">
@@ -337,7 +337,7 @@ public enum RemoteControlCompanionHTML {
       <div id="composerCard" class="card" style="display:none">
         <div class="label">Send Prompt</div>
         <form id="promptForm">
-          <input id="promptInput" type="text" placeholder="Ask zLudicrous…" autocomplete="off" />
+          <input id="promptInput" type="text" placeholder="Ask ZCode Native…" autocomplete="off" />
           <button type="submit">Send</button>
         </form>
       </div>

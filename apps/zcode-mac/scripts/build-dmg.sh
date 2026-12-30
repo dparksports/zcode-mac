@@ -8,9 +8,9 @@ REPO_ROOT="$(cd "$PKG_DIR/../.." && pwd)"
 VERSION="${1:-$(node -p "require('$REPO_ROOT/package.json').version" 2>/dev/null || date +%Y.%m.%d)}"
 ARCH="$(uname -m)"
 DIST_DIR="$PKG_DIR/dist"
-APP_NAME="zLudicrous"
+APP_NAME="ZCode Native"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
-DMG_NAME="zLudicrous-${VERSION}-mac-${ARCH}.dmg"
+DMG_NAME="ZCode-Native-${VERSION}-mac-${ARCH}.dmg"
 DMG_PATH="$DIST_DIR/$DMG_NAME"
 STAGE_DIR="$DIST_DIR/dmg-stage"
 ICON_SRC="$PKG_DIR/Resources/AppIcon-1024.png"
@@ -19,28 +19,21 @@ echo "[zcode-mac] Building release binaries (version=$VERSION arch=$ARCH)..."
 swift build --package-path "$PKG_DIR" -c release
 
 BIN_DIR="$(swift build --package-path "$PKG_DIR" -c release --show-bin-path)"
-MAC_BIN="$BIN_DIR/ZuluMac"
-CLI_BIN="$BIN_DIR/zludicrous"
+MAC_BIN="$BIN_DIR/ZCodeMac"
+CLI_BIN="$BIN_DIR/zcode-swift"
 
 rm -rf "$APP_BUNDLE" "$STAGE_DIR" "$DMG_PATH"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
-cp "$MAC_BIN" "$APP_BUNDLE/Contents/MacOS/zLudicrous"
-cp "$CLI_BIN" "$APP_BUNDLE/Contents/MacOS/zludicrous"
-strip -x "$APP_BUNDLE/Contents/MacOS/zLudicrous" "$APP_BUNDLE/Contents/MacOS/zludicrous" || true
+cp "$MAC_BIN" "$APP_BUNDLE/Contents/MacOS/ZCodeMac"
+cp "$CLI_BIN" "$APP_BUNDLE/Contents/MacOS/zcode-swift"
+strip -x "$APP_BUNDLE/Contents/MacOS/ZCodeMac" "$APP_BUNDLE/Contents/MacOS/zcode-swift" || true
 
 # Copy bundled plugin icons into Contents/Resources/PluginIcons
-PLUGIN_ICONS_SRC="$PKG_DIR/Sources/ZuluMac/Resources/PluginIcons"
+PLUGIN_ICONS_SRC="$PKG_DIR/Sources/ZCodeMac/Resources/PluginIcons"
 if [ -d "$PLUGIN_ICONS_SRC" ]; then
   cp -R "$PLUGIN_ICONS_SRC" "$APP_BUNDLE/Contents/Resources/PluginIcons"
 fi
-
-# Bundle Apache 2.0 LICENSE and NOTICE.md per Apache 2.0 §4
-for doc in LICENSE NOTICE.md; do
-  if [ -f "$REPO_ROOT/$doc" ]; then
-    cp "$REPO_ROOT/$doc" "$APP_BUNDLE/Contents/Resources/$doc"
-  fi
-done
 
 # Generate native AppIcon.icns from ZCode's 1024x1024 logo
 if [ -f "$ICON_SRC" ]; then
@@ -64,17 +57,17 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleExecutable</key>
-  <string>zLudicrous</string>
+  <string>ZCodeMac</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>com.magicpoint.zulu.mac</string>
+  <string>com.dparksports.zcode.mac</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>zLudicrous</string>
+  <string>ZCode Native</string>
   <key>CFBundleDisplayName</key>
-  <string>zLudicrous</string>
+  <string>ZCode Native</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -88,9 +81,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSMicrophoneUsageDescription</key>
-  <string>zLudicrous uses your microphone for on-device voice prompt dictation.</string>
+  <string>ZCode Native uses your microphone for on-device voice prompt dictation.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
-  <string>zLudicrous uses on-device Speech Recognition to transcribe your voice prompts.</string>
+  <string>ZCode Native uses on-device Speech Recognition to transcribe your voice prompts.</string>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
 </dict>
