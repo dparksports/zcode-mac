@@ -1063,7 +1063,7 @@ private struct ComposerBarView: View {
 @Observable
 private final class MessageRenderState {
   var showRawMarkdown = false
-  var isWorkTraceExpanded = true
+  var manualWorkTraceExpanded: Bool? = nil
   var copied = false
 }
 
@@ -1452,6 +1452,8 @@ private struct AssistantTurnView: View {
     @Bindable var state = renderState
     let split = AssistantTurnSegment.splitTraceAndFinalAnswer(segments)
     let hasTrace = !split.trace.isEmpty || !activeTools.isEmpty
+    let defaultTraceOpen = isStreaming || (split.finalText == nil && !wasInterrupted)
+    let isTraceOpen = state.manualWorkTraceExpanded ?? defaultTraceOpen
     let showHeader = isStreaming || hasTrace || completedDurationMs != nil || wasInterrupted
     let rawSource = fallbackText.isEmpty ? (split.finalText ?? "") : fallbackText
     let copyableResponseText: String = {
@@ -1465,11 +1467,11 @@ private struct AssistantTurnView: View {
           HStack(spacing: 8) {
             if hasTrace {
               Button {
-                state.isWorkTraceExpanded.toggle()
+                state.manualWorkTraceExpanded = !isTraceOpen
               } label: {
                 HStack(spacing: 6) {
                   turnElapsedLabel
-                  Image(systemName: state.isWorkTraceExpanded ? "chevron.down" : "chevron.right")
+                  Image(systemName: isTraceOpen ? "chevron.down" : "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.tertiary)
                 }
@@ -1507,7 +1509,7 @@ private struct AssistantTurnView: View {
         }
       }
 
-      if state.isWorkTraceExpanded && hasTrace {
+      if isTraceOpen && hasTrace {
         VStack(alignment: .leading, spacing: 11) {
           ForEach(Array(split.trace.enumerated()), id: \.element.id) { index, segment in
             switch segment {
@@ -1692,6 +1694,11 @@ private struct AssistantTurnView: View {
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .padding(.vertical, 4)
+    .onChange(of: isStreaming) { _, streaming in
+      if !streaming {
+        state.manualWorkTraceExpanded = nil
+      }
+    }
     .contextMenu {
       if !isStreaming && !copyableResponseText.isEmpty {
         Button {

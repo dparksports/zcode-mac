@@ -943,10 +943,15 @@ public enum AssistantTurnSegment: Identifiable, Codable, Hashable, Sendable {
       }.joined(separator: "\n\n")
       return ([], combined.isEmpty ? nil : combined)
     }
-    if case .text(_, let lastText) = segments.last,
-      !lastText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    {
-      return (Array(segments.dropLast()), lastText)
+    if let lastTextIndex = segments.lastIndex(where: { seg in
+      if case .text(_, let content) = seg {
+        return !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      }
+      return false
+    }), case .text(_, let lastText) = segments[lastTextIndex] {
+      var trace = segments
+      trace.remove(at: lastTextIndex)
+      return (trace, lastText)
     }
     return (segments, nil)
   }

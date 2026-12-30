@@ -986,6 +986,13 @@ struct ZCodeCoreTests {
     #expect(split.trace.count == 3)
     #expect(split.finalText == "No. None of the eight invoices records the car unlocking.")
 
+    // Trailing thought segment after the final text must not swallow the final answer into trace
+    var segsWithTrailingThought = segs
+    AssistantTurnSegment.appendThought("Final check complete", elapsedSeconds: 1.0, to: &segsWithTrailingThought)
+    let splitTrailing = AssistantTurnSegment.splitTraceAndFinalAnswer(segsWithTrailingThought)
+    #expect(splitTrailing.trace.count == 4)
+    #expect(splitTrailing.finalText == "No. None of the eight invoices records the car unlocking.")
+
     // Backwards-compatible decoding of legacy ChatMessage JSON without segments/durationMs
     let legacyJSON = """
     {"id":"m1","role":"assistant","text":"Legacy reply","toolCalls":[],"timestamp":0,"isStreaming":false,"compactedPlaceholder":false}
