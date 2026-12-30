@@ -97,7 +97,7 @@ private struct MessageTimelineView: View {
         Text("Ludicrously fast, token-optimized ZCode — native for Apple Macs.")
           .font(.system(size: 14, weight: .medium))
           .foregroundStyle(.primary.opacity(0.85))
-        Text("Zero Electron · Zero Node · Pure Swift 6 · Native Tools & Token Saver")
+        Text("Zero Bloat · Fast Swift · Apple Vision · Native Tools · Autonomous Agent & Token Save Mode")
           .font(.system(size: 12))
           .foregroundStyle(.secondary)
       }

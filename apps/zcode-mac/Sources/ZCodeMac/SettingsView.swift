@@ -257,7 +257,7 @@ struct SettingsView: View {
 
       Section("Architecture") {
         LabeledContent("Runtime") {
-          Text("Pure Swift 6 · Zero Node · Zero Electron")
+          Text("Zero Bloat · Fast Swift · Apple Vision · Native Tools")
         }
         LabeledContent("Dependencies") {
           Text("0 external packages (Apple Frameworks + CryptoKit)")

@@ -36,7 +36,7 @@ struct ZCodeMacApp: App {
         }
         .keyboardShortcut("b", modifiers: .command)
 
-        Button(viewModel.showInspector ? "Hide Inspector" : "Show Inspector") {
+        Button(viewModel.showInspector ? "Hide Scratch Pad" : "Show Scratch Pad") {
           withAnimation(.easeInOut(duration: 0.18)) {
             viewModel.toggleInspector()
           }
@@ -196,7 +196,7 @@ struct RootWorkspaceView: View {
           Image(systemName: viewModel.showInspector ? "sidebar.right" : "sidebar.trailing")
             .foregroundStyle(viewModel.showInspector ? Color.accentColor : Color.secondary)
         }
-        .help(viewModel.showInspector ? "Hide Workspace Inspector (⌘I)" : "Show Workspace Inspector (⌘I)")
+        .help(viewModel.showInspector ? "Hide Scratch Pad (⌘I)" : "Show Scratch Pad (⌘I)")
       }
     }
     .preferredColorScheme(preferredScheme)

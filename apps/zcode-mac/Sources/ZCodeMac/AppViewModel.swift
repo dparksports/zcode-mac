@@ -478,16 +478,16 @@ private final class SessionRuntime {
       self.isTasksSectionExpanded = true
     }
 
-    if defaults.object(forKey: "zcode.mac.showInspector") != nil {
-      self.showInspector = defaults.bool(forKey: "zcode.mac.showInspector")
+    loadScratchPad()
+    if let savedVisible = defaults.object(forKey: "zcode.mac.showInspector") as? Bool {
+      self.showInspector = savedVisible || hasScratchPadContent
     } else {
-      self.showInspector = false
+      self.showInspector = hasScratchPadContent
     }
 
     self.zaiAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .zai)
     self.bigmodelAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .bigmodel)
     self.contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: initialModel)
-    loadScratchPad()
 
     // Load Remote Control preferences (default: Official ZCode Cloud Relay, read-only, stopped until user starts)
     self.remoteControlMode = defaults.string(forKey: "zcode.mac.remoteControlMode")
@@ -1961,9 +1961,14 @@ private final class SessionRuntime {
     }
   }
 
+  public var hasScratchPadContent: Bool {
+    !scratchPadPrompts.isEmpty || !scratchPadFiles.isEmpty
+  }
+
   public func addNewScratchPadPrompt(_ text: String = "") {
     scratchPadPrompts.insert(ScratchPadPrompt(text: text), at: 0)
     saveScratchPad()
+    setInspectorVisible(true)
   }
 
   public func updateScratchPadPrompt(id: String, text: String) {
@@ -2014,6 +2019,7 @@ private final class SessionRuntime {
     }
     if changed {
       saveScratchPad()
+      setInspectorVisible(true)
     }
   }
 
