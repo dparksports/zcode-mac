@@ -519,6 +519,19 @@ private struct ComposerBarView: View {
           }
 
           Button {
+            viewModel.undoLastTurn()
+          } label: {
+            Image(systemName: "arrow.uturn.backward")
+              .font(.system(size: 13, weight: .medium))
+              .foregroundStyle(viewModel.canUndoTurn ? Color.secondary : Color.secondary.opacity(0.35))
+              .padding(4)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .disabled(!viewModel.canUndoTurn)
+          .help("Undo last turn & save prompt to Scratch Pad (⌥⌘Z)")
+
+          Button {
             viewModel.toggleVoiceInput()
           } label: {
             Image(systemName: viewModel.voiceInput.isRecording ? "mic.fill" : "mic")

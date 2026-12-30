@@ -171,6 +171,38 @@ public final class AppViewModel {
   public var quotaAutoResume: QuotaAutoResumeState?
   private var quotaAutoResumeTask: Task<Void, Never>?
 
+  // Right-side Scratch Pad (undone prompts + dropped photos/text/PDF/Word files)
+  public var scratchPadPrompts: [ScratchPadPrompt] = []
+  public var scratchPadFiles: [ScratchPadFile] = []
+
+  public struct ScratchPadPrompt: Identifiable, Codable, Hashable, Sendable {
+    public let id: String
+    public var text: String
+    public let createdAt: Date
+
+    public init(id: String = UUID().uuidString, text: String, createdAt: Date = Date()) {
+      self.id = id
+      self.text = text
+      self.createdAt = createdAt
+    }
+  }
+
+  public struct ScratchPadFile: Identifiable, Codable, Hashable, Sendable {
+    public let id: String
+    public let path: String
+    public let displayName: String
+    public let addedAt: Date
+
+    public var url: URL { URL(fileURLWithPath: path).standardizedFileURL }
+
+    public init(id: String = UUID().uuidString, path: String, displayName: String, addedAt: Date = Date()) {
+      self.id = id
+      self.path = path
+      self.displayName = displayName
+      self.addedAt = addedAt
+    }
+  }
+
   public struct QuotaAutoResumeState: Codable, Sendable, Equatable {
     public let sessionID: String
     public let resetAt: Date
@@ -352,6 +384,7 @@ public final class AppViewModel {
     self.zaiAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .zai)
     self.bigmodelAccount = ZCodeNativeAuthStore.loadOAuthAccount(provider: .bigmodel)
     self.contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: initialModel)
+    loadScratchPad()
 
     // Load Remote Control preferences (default: Official ZCode Cloud Relay, read-only, stopped until user starts)
     self.remoteControlMode = defaults.string(forKey: "zcode.mac.remoteControlMode")
@@ -1666,6 +1699,162 @@ public final class AppViewModel {
       } else {
         self.dismissQuotaAutoResume()
       }
+    }
+  }
+
+  // MARK: - Undo Turn & Right-Side Scratch Pad
+
+  public var canUndoTurn: Bool {
+    !isGenerating && messages.contains(where: { $0.role == .user })
+  }
+
+  /// Removes the last complete turn (trailing assistant/system messages + the last user prompt),
+  /// saves the removed prompt into the right-side Scratch Pad, and opens the Inspector.
+  public func undoLastTurn() {
+    guard canUndoTurn else { return }
+    guard let lastUserIndex = messages.lastIndex(where: { $0.role == .user }) else { return }
+    let removedPrompt = messages[lastUserIndex].text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    messages.removeSubrange(lastUserIndex..<messages.count)
+    pendingAuthPrompt = nil
+    turnLimitReachedTurns = nil
+    loopDetectedNotice = nil
+
+    if !removedPrompt.isEmpty {
+      scratchPadPrompts.insert(ScratchPadPrompt(text: removedPrompt), at: 0)
+      saveScratchPad()
+    }
+    showInspector = true
+
+    if messages.contains(where: { $0.role == .user }) {
+      persistActiveNativeSession()
+    } else if !selectedWorkspacePath.isEmpty {
+      try? nativeSessionStore.saveSession(
+        id: activeNativeSessionID,
+        workspacePath: selectedWorkspacePath,
+        title: "Untitled Session",
+        mode: interactionMode.rawValue,
+        model: directModel,
+        provider: directProvider.rawValue,
+        messages: []
+      )
+      reloadTasksForWorkspace(selectedWorkspacePath)
+    }
+  }
+
+  public func addNewScratchPadPrompt(_ text: String = "") {
+    scratchPadPrompts.insert(ScratchPadPrompt(text: text), at: 0)
+    saveScratchPad()
+  }
+
+  public func updateScratchPadPrompt(id: String, text: String) {
+    guard let idx = scratchPadPrompts.firstIndex(where: { $0.id == id }) else { return }
+    scratchPadPrompts[idx].text = text
+    saveScratchPad()
+  }
+
+  public func removeScratchPadPrompt(id: String) {
+    scratchPadPrompts.removeAll { $0.id == id }
+    saveScratchPad()
+  }
+
+  public func loadScratchPadPrompt(_ item: ScratchPadPrompt) {
+    composerDraft.text = item.text
+    for file in scratchPadFiles where FileManager.default.fileExists(atPath: file.path) {
+      let std = file.url
+      if !composerDraft.pendingAttachments.contains(where: { $0.url == std }) {
+        composerDraft.pendingAttachments.append(PromptAttachment(url: std))
+      }
+    }
+  }
+
+  public func replayScratchPadPrompt(_ item: ScratchPadPrompt) {
+    let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !isGenerating else { return }
+    var attachments = composerDraft.pendingAttachments
+    for file in scratchPadFiles where FileManager.default.fileExists(atPath: file.path) {
+      let std = file.url
+      if !attachments.contains(where: { $0.url == std }) {
+        attachments.append(PromptAttachment(url: std))
+      }
+    }
+    composerDraft.pendingAttachments = []
+    sendPrompt(trimmed, attachments: attachments)
+  }
+
+  public func addScratchPadFiles(_ urls: [URL]) {
+    var changed = false
+    for rawURL in urls {
+      let std = rawURL.standardizedFileURL
+      guard FileManager.default.fileExists(atPath: std.path) else { continue }
+      var isDir: ObjCBool = false
+      guard FileManager.default.fileExists(atPath: std.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+      guard !scratchPadFiles.contains(where: { $0.path == std.path }) else { continue }
+      scratchPadFiles.append(ScratchPadFile(path: std.path, displayName: std.lastPathComponent))
+      changed = true
+    }
+    if changed {
+      saveScratchPad()
+    }
+  }
+
+  public func addScratchPadFilesPanel() {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = false
+    panel.canChooseFiles = true
+    panel.allowsMultipleSelection = true
+    panel.prompt = "Add to Scratch Pad"
+    panel.message = "Add photos, text files, PDFs, or Word documents to your Scratch Pad"
+    if !selectedWorkspacePath.isEmpty {
+      panel.directoryURL = URL(fileURLWithPath: selectedWorkspacePath, isDirectory: true)
+    }
+    if panel.runModal() == .OK {
+      addScratchPadFiles(panel.urls)
+    }
+  }
+
+  public func attachScratchPadFileToComposer(_ file: ScratchPadFile) {
+    let std = file.url
+    guard FileManager.default.fileExists(atPath: std.path) else { return }
+    guard !composerDraft.pendingAttachments.contains(where: { $0.url == std }) else { return }
+    let attachment = PromptAttachment(url: std)
+    composerDraft.pendingAttachments.append(attachment)
+  }
+
+  public func removeScratchPadFile(id: String) {
+    scratchPadFiles.removeAll { $0.id == id }
+    saveScratchPad()
+  }
+
+  private struct PersistedScratchPad: Codable {
+    var prompts: [ScratchPadPrompt]
+    var files: [ScratchPadFile]
+  }
+
+  private var scratchPadDirURL: URL {
+    ZCodeStoragePaths.zcodeHome.appendingPathComponent("native", isDirectory: true)
+  }
+
+  private var scratchPadFileURL: URL {
+    scratchPadDirURL.appendingPathComponent("scratchpad.json")
+  }
+
+  private func loadScratchPad() {
+    guard let data = try? Data(contentsOf: scratchPadFileURL),
+      let decoded = try? JSONDecoder().decode(PersistedScratchPad.self, from: data)
+    else { return }
+    scratchPadPrompts = decoded.prompts
+    scratchPadFiles = decoded.files
+  }
+
+  private func saveScratchPad() {
+    let payload = PersistedScratchPad(prompts: scratchPadPrompts, files: scratchPadFiles)
+    do {
+      try FileManager.default.createDirectory(at: scratchPadDirURL, withIntermediateDirectories: true)
+      let data = try JSONEncoder().encode(payload)
+      try data.write(to: scratchPadFileURL, options: .atomic)
+    } catch {
+      // Non-fatal persistence failure
     }
   }
 

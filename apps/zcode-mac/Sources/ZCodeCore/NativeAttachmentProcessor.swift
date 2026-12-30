@@ -243,6 +243,14 @@ public enum NativeAttachmentProcessor {
       }
     }
 
+    let docExts: Set<String> = ["docx", "doc", "rtf", "odt"]
+    if docExts.contains(item.url.pathExtension.lowercased()),
+      let extractedDoc = extractRichDocumentText(at: item.url, maxBytes: maxTextBytes)
+    {
+      let block = "<attached_file name=\"\(item.displayName)\" path=\"\(item.url.path)\" type=\"\(item.url.pathExtension.lowercased())\">\n\(extractedDoc)\n</attached_file>"
+      return ProcessedAttachment(fileName: item.displayName, route: "document", textBlock: block)
+    }
+
     if let text = try? String(contentsOf: item.url, encoding: .utf8) {
       let clipped: String
       if text.utf8.count > maxTextBytes {
@@ -256,5 +264,31 @@ public enum NativeAttachmentProcessor {
     }
 
     return ProcessedAttachment(fileName: item.displayName, route: "skipped", textBlock: nil)
+  }
+
+  private static func extractRichDocumentText(at url: URL, maxBytes: Int) -> String? {
+    let textutilPath = "/usr/bin/textutil"
+    guard FileManager.default.isExecutableFile(atPath: textutilPath) else { return nil }
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: textutilPath)
+    process.arguments = ["-convert", "txt", "-stdout", url.path]
+    let outPipe = Pipe()
+    process.standardOutput = outPipe
+    process.standardError = Pipe()
+    do {
+      try process.run()
+    } catch {
+      return nil
+    }
+    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0, !data.isEmpty else { return nil }
+    let clippedData = data.count > maxBytes ? Data(data.prefix(maxBytes)) : data
+    guard let raw = String(data: clippedData, encoding: .utf8) ?? String(data: clippedData, encoding: .isoLatin1) else {
+      return nil
+    }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    return data.count > maxBytes ? trimmed + "\n… (truncated to 32 KB)" : trimmed
   }
 }

@@ -58,6 +58,12 @@ struct ZCodeMacApp: App {
         }
         .keyboardShortcut("e", modifiers: [.command, .shift])
 
+        Button("Undo Last Turn") {
+          viewModel.undoLastTurn()
+        }
+        .keyboardShortcut("z", modifiers: [.command, .option])
+        .disabled(!viewModel.canUndoTurn)
+
         Button("Cycle Reasoning Effort") {
           viewModel.cycleReasoningEffort()
         }
