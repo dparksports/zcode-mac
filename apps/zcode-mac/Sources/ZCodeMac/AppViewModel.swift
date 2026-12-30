@@ -168,6 +168,27 @@ public final class AppViewModel {
   public var pendingToolApproval: ToolApprovalRequest?
   public var turnLimitReachedTurns: Int?
   public var loopDetectedNotice: String?
+  public var quotaAutoResume: QuotaAutoResumeState?
+  private var quotaAutoResumeTask: Task<Void, Never>?
+
+  public struct QuotaAutoResumeState: Codable, Sendable, Equatable {
+    public let sessionID: String
+    public let resetAt: Date
+    public let prompt: String
+    public var isArmed: Bool
+
+    public init(
+      sessionID: String,
+      resetAt: Date,
+      prompt: String = "Continue where you left off.",
+      isArmed: Bool = false
+    ) {
+      self.sessionID = sessionID
+      self.resetAt = resetAt
+      self.prompt = prompt
+      self.isArmed = isArmed
+    }
+  }
   public var engineMode: ExecutionEngineMode
   public var directProvider: DirectProviderKind
   public var directEndpoint: String
@@ -419,6 +440,73 @@ public final class AppViewModel {
   public func setInterfaceZoom(_ zoom: InterfaceZoomLevel) {
     interfaceZoom = zoom
     defaults.set(zoom.rawValue, forKey: "zcode.mac.interfaceZoom")
+  }
+
+  public func increaseInterfaceZoom() {
+    let all = InterfaceZoomLevel.allCases
+    guard let idx = all.firstIndex(of: interfaceZoom), idx + 1 < all.count else { return }
+    setInterfaceZoom(all[idx + 1])
+  }
+
+  public func decreaseInterfaceZoom() {
+    let all = InterfaceZoomLevel.allCases
+    guard let idx = all.firstIndex(of: interfaceZoom), idx > 0 else { return }
+    setInterfaceZoom(all[idx - 1])
+  }
+
+  public func resetInterfaceZoom() {
+    setInterfaceZoom(.z100)
+  }
+
+  /// Creates a new native session branched from `messages[0...targetIndex]`, leaving the original
+  /// session (and any read-only CLI database) completely untouched.
+  public func forkConversation(throughMessageID messageID: String) {
+    guard !messages.isEmpty else { return }
+    let cutoffIndex = messages.firstIndex(where: { $0.id == messageID }) ?? (messages.count - 1)
+    let sliced = Array(messages.prefix(cutoffIndex + 1)).map { msg in
+      ChatMessage(
+        role: msg.role,
+        text: msg.text,
+        reasoning: msg.reasoning,
+        model: msg.model,
+        toolCalls: msg.toolCalls,
+        segments: msg.segments,
+        durationMs: msg.durationMs,
+        wasInterrupted: msg.wasInterrupted,
+        timestamp: msg.timestamp,
+        isStreaming: false,
+        compactedPlaceholder: msg.compactedPlaceholder
+      )
+    }
+
+    let baseTitle = sliced.first(where: { $0.role == .user })?
+      .text
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .prefix(56) ?? "Session"
+    let forkTitle = "\(baseTitle.isEmpty ? "Session" : String(baseTitle)) (fork)"
+    let newID = "native_\(UUID().uuidString)"
+    let workspace = selectedWorkspacePath.isEmpty
+      ? ZCodeStoragePaths.defaultWorkspaceURL.standardizedFileURL.path
+      : selectedWorkspacePath
+
+    try? nativeSessionStore.saveSession(
+      id: newID,
+      workspacePath: workspace,
+      title: forkTitle,
+      mode: interactionMode.rawValue,
+      model: directModel,
+      provider: directProvider.rawValue,
+      messages: sliced
+    )
+
+    cancelGeneration()
+    activeNativeSessionID = newID
+    selectedTaskID = newID
+    subagentRuns = []
+    messages = sliced
+    activeSection = .chat
+    statusBanner = "Forked conversation into a new native session."
+    reloadFromDisk()
   }
 
   public func copyActiveUserID() {
@@ -1523,6 +1611,64 @@ public final class AppViewModel {
     )
   }
 
+  public func armQuotaAutoResume() {
+    guard var state = quotaAutoResume else { return }
+    state.isArmed = true
+    quotaAutoResume = state
+    if let encoded = try? JSONEncoder().encode(state) {
+      defaults.set(encoded, forKey: "zcode.mac.quotaAutoResume")
+    }
+    scheduleQuotaAutoResume(state)
+  }
+
+  public func dismissQuotaAutoResume() {
+    quotaAutoResumeTask?.cancel()
+    quotaAutoResumeTask = nil
+    quotaAutoResume = nil
+    defaults.removeObject(forKey: "zcode.mac.quotaAutoResume")
+  }
+
+  private func scheduleQuotaAutoResume(_ state: QuotaAutoResumeState) {
+    quotaAutoResumeTask?.cancel()
+    quotaAutoResumeTask = Task { [weak self] in
+      let delay = max(5.0, state.resetAt.timeIntervalSinceNow + 30.0)
+      do {
+        try await Task.sleep(for: .seconds(delay))
+      } catch {
+        return
+      }
+      guard let self, !Task.isCancelled else { return }
+      guard let current = self.quotaAutoResume, current.isArmed, current.sessionID == state.sessionID else {
+        return
+      }
+      self.refreshCodingPlanQuota(force: true)
+      try? await Task.sleep(for: .seconds(2))
+      guard !Task.isCancelled else { return }
+      let remaining = self.quotaSnapshot?.fiveHours?.remainingPercentage ?? 100
+      if remaining > 0 {
+        let prompt = current.prompt
+        self.dismissQuotaAutoResume()
+        if self.activeNativeSessionID == state.sessionID && !self.isGenerating {
+          self.sendPrompt(prompt)
+        }
+      } else if let nextReset = self.quotaSnapshot?.fiveHours?.nextResetTime, nextReset > Date() {
+        var rescheduled = current
+        rescheduled.isArmed = true
+        self.quotaAutoResume = QuotaAutoResumeState(
+          sessionID: current.sessionID,
+          resetAt: nextReset,
+          prompt: current.prompt,
+          isArmed: true
+        )
+        if let updated = self.quotaAutoResume {
+          self.scheduleQuotaAutoResume(updated)
+        }
+      } else {
+        self.dismissQuotaAutoResume()
+      }
+    }
+  }
+
   public func dismissTurnLimitBanner() {
     turnLimitReachedTurns = nil
     loopDetectedNotice = nil
@@ -1767,6 +1913,9 @@ public final class AppViewModel {
     }
     if appendUserMessage {
       pendingAuthPrompt = nil
+      if quotaAutoResume?.isArmed == true {
+        dismissQuotaAutoResume()
+      }
     }
 
     // Consume pending attachments (text files injected as bounded context; images sent as base64 blocks)
@@ -1993,6 +2142,19 @@ public final class AppViewModel {
       } catch is CancellationError {
         // Interrupted/cancelled turns were already committed by cancelGeneration() / interruptAndSend().
         return
+      } catch DirectLLMError.httpStatus(let code, let body) where code == 429 {
+        appendAssistantText(
+          id: assistantID,
+          delta: "\n\n**Error:** HTTP 429 (quota or rate limit reached). \(body)"
+        )
+        refreshCodingPlanQuota(force: true)
+        let resetAt = quotaSnapshot?.fiveHours?.nextResetTime ?? Date().addingTimeInterval(5 * 3600)
+        quotaAutoResume = QuotaAutoResumeState(
+          sessionID: activeNativeSessionID,
+          resetAt: resetAt,
+          prompt: "Continue where you left off.",
+          isArmed: false
+        )
       } catch {
         appendAssistantText(id: assistantID, delta: "\n\n**Error:** \(error.localizedDescription)")
       }

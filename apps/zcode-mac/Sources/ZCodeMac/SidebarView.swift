@@ -3,6 +3,7 @@ import ZCodeCore
 
 struct SidebarView: View {
   @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.zcodeFontScale) private var fontScale
   @Bindable var viewModel: AppViewModel
 
   var body: some View {
@@ -561,40 +562,38 @@ struct SidebarView: View {
     newTaskAction: @escaping () -> Void,
     newTaskLabel: String
   ) -> some View {
-    Button {
+    let isSelected = viewModel.selectedTaskID == task.id
+    return Button {
       viewModel.selectTask(task)
     } label: {
-      HStack(spacing: 7) {
-        Image(systemName: task.pinned ? "pin.fill" : (task.source == .native ? "sparkles" : "text.bubble"))
-          .font(.system(size: 10.5))
-          .foregroundStyle(task.pinned ? Color.orange : (task.source == .native ? Color.accentColor : .secondary))
-        VStack(alignment: .leading, spacing: 1.5) {
-          Text(task.title)
-            .font(.system(size: 12, weight: viewModel.selectedTaskID == task.id ? .semibold : .regular))
-            .lineLimit(1)
-          HStack(spacing: 5) {
-            Text(task.mode)
-              .font(.system(size: 10, weight: .medium))
-              .foregroundStyle(.secondary)
-            Text("·")
-              .foregroundStyle(.tertiary)
-            Text(task.updatedAt, style: .relative)
-              .font(.system(size: 10))
-              .foregroundStyle(.tertiary)
-              .monospacedDigit()
-          }
+      HStack(spacing: 8) {
+        if task.pinned {
+          Image(systemName: "pin.fill")
+            .font(.system(size: 10 * fontScale))
+            .foregroundStyle(Color.orange)
         }
-        Spacer(minLength: 0)
+        Text(task.title)
+          .font(.system(size: 12.5 * fontScale, weight: isSelected ? .medium : .regular))
+          .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.84))
+          .lineLimit(1)
+          .truncationMode(.tail)
+        Spacer(minLength: 8)
+        Text(RelativeAgeFormatter.compact(task.updatedAt))
+          .font(.system(size: 10.5 * fontScale))
+          .foregroundStyle(isSelected ? Color.secondary : Color.primary.opacity(0.38))
+          .monospacedDigit()
       }
       .padding(.leading, leadingPadding)
+      .padding(.trailing, 8)
+      .padding(.vertical, 5.5)
+      .background(
+        RoundedRectangle(cornerRadius: 7)
+          .fill(isSelected ? Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.08) : Color.clear)
+      )
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .listRowBackground(
-      viewModel.selectedTaskID == task.id
-        ? RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.14))
-        : nil
-    )
+    .help("\(task.title)\n\(task.mode) · updated \(RelativeAgeFormatter.ago(task.updatedAt))")
     .contextMenu {
       if task.source == .native {
         Button(role: .destructive) {

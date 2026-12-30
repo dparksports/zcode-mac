@@ -63,6 +63,23 @@ struct ZCodeMacApp: App {
         }
         .keyboardShortcut("t", modifiers: .control)
 
+        Divider()
+
+        Button("Increase Font Size") {
+          viewModel.increaseInterfaceZoom()
+        }
+        .keyboardShortcut("=", modifiers: .command)
+
+        Button("Decrease Font Size") {
+          viewModel.decreaseInterfaceZoom()
+        }
+        .keyboardShortcut("-", modifiers: .command)
+
+        Button("Actual Font Size") {
+          viewModel.resetInterfaceZoom()
+        }
+        .keyboardShortcut("0", modifiers: .command)
+
         Button("Compact Context Now") {
           viewModel.runMicrocompactNow()
         }
@@ -176,6 +193,7 @@ struct RootWorkspaceView: View {
       }
     }
     .preferredColorScheme(preferredScheme)
+    .environment(\.zcodeFontScale, CGFloat(viewModel.interfaceZoom.scaleFactor))
   }
 
   private var preferredScheme: ColorScheme? {

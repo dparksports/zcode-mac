@@ -28,3 +28,38 @@ public enum ZCodeTheme {
       : Color.primary.opacity(0.10)
   }
 }
+
+private struct ZCodeFontScaleKey: EnvironmentKey {
+  static let defaultValue: CGFloat = 1.0
+}
+
+public extension EnvironmentValues {
+  var zcodeFontScale: CGFloat {
+    get { self[ZCodeFontScaleKey.self] }
+    set { self[ZCodeFontScaleKey.self] = newValue }
+  }
+}
+
+public enum RelativeAgeFormatter {
+  /// Compact single-token age for sidebar rows (e.g. "now", "13m", "1h", "2d", "3w").
+  public static func compact(_ date: Date, now: Date = Date()) -> String {
+    let seconds = max(0, Int(now.timeIntervalSince(date)))
+    if seconds < 60 { return "now" }
+    let minutes = seconds / 60
+    if minutes < 60 { return "\(minutes)m" }
+    let hours = minutes / 60
+    if hours < 24 { return "\(hours)h" }
+    let days = hours / 24
+    if days < 14 { return "\(days)d" }
+    let weeks = days / 7
+    if weeks < 8 { return "\(weeks)w" }
+    let months = days / 30
+    return "\(max(1, months))mo"
+  }
+
+  /// Friendly age label for message footers (e.g. "just now", "13m ago", "2h ago", "3d ago").
+  public static func ago(_ date: Date, now: Date = Date()) -> String {
+    let label = compact(date, now: now)
+    return label == "now" ? "just now" : "\(label) ago"
+  }
+}

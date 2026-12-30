@@ -37,12 +37,13 @@ private struct MessageTimelineView: View {
     } else {
       ScrollViewReader { proxy in
         ScrollView {
-          LazyVStack(alignment: .leading, spacing: 14) {
+          LazyVStack(alignment: .leading, spacing: 22) {
             ForEach(viewModel.messages) { msg in
               MessageRowView(
                 message: msg,
                 workspacePath: viewModel.selectedWorkspacePath,
-                speechOutput: viewModel.speechOutput
+                speechOutput: viewModel.speechOutput,
+                onFork: { viewModel.forkConversation(throughMessageID: msg.id) }
               )
               .id(msg.id)
             }
@@ -231,6 +232,10 @@ private struct ComposerBarView: View {
         signInRequiredCard
       } else if viewModel.engineMode == .nativeSwiftDirect && !viewModel.hasActiveCredentials && !viewModel.isGenerating {
         signedOutComposerBar
+      }
+
+      if let quotaResume = viewModel.quotaAutoResume {
+        quotaAutoResumeBanner(quotaResume)
       }
 
       if let turns = viewModel.turnLimitReachedTurns {
@@ -819,6 +824,59 @@ private struct ComposerBarView: View {
     )
   }
 
+  private func quotaAutoResumeBanner(_ state: AppViewModel.QuotaAutoResumeState) -> some View {
+    TimelineView(.periodic(from: .now, by: 30.0)) { context in
+      let remainingSec = max(0, Int(state.resetAt.timeIntervalSince(context.date)))
+      let hours = remainingSec / 3600
+      let minutes = (remainingSec % 3600) / 60
+      let countdown: String = {
+        if remainingSec <= 0 { return "shortly" }
+        if hours > 0 { return "\(hours)h \(minutes)m" }
+        return "\(max(1, minutes))m"
+      }()
+
+      HStack(spacing: 10) {
+        Image(systemName: state.isArmed ? "clock.arrow.circlepath" : "clock.badge.exclamationmark")
+          .font(.system(size: 14))
+          .foregroundStyle(state.isArmed ? Color.accentColor : Color.orange)
+        Text(
+          state.isArmed
+            ? "Auto-resume scheduled when 5-hour quota resets (\(countdown))."
+            : "5-hour quota reached — resets in \(countdown)."
+        )
+        .font(.system(size: 12))
+        .foregroundStyle(.primary.opacity(0.9))
+        Spacer()
+        if state.isArmed {
+          Button("Cancel") {
+            viewModel.dismissQuotaAutoResume()
+          }
+          .controlSize(.small)
+        } else {
+          Button("Dismiss") {
+            viewModel.dismissQuotaAutoResume()
+          }
+          .controlSize(.small)
+          Button("Auto-resume") {
+            viewModel.armQuotaAutoResume()
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.small)
+        }
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 8)
+      .background(
+        RoundedRectangle(cornerRadius: 10)
+          .fill((state.isArmed ? Color.accentColor : Color.orange).opacity(0.08))
+          .overlay(
+            RoundedRectangle(cornerRadius: 10)
+              .strokeBorder((state.isArmed ? Color.accentColor : Color.orange).opacity(0.25), lineWidth: 1)
+          )
+      )
+    }
+  }
+
   private func turnLimitBanner(turns: Int) -> some View {
     HStack(spacing: 10) {
       Image(systemName: "pause.circle.fill")
@@ -1206,6 +1264,7 @@ private struct ReasoningEffortSlider: View {
 }
 
 private struct UserPromptBubbleView: View {
+  @Environment(\.zcodeFontScale) private var fontScale
   let text: String
   private let copyState = UserPromptCopyState()
 
@@ -1215,7 +1274,8 @@ private struct UserPromptBubbleView: View {
 
       VStack(alignment: .trailing, spacing: 3) {
         Text(text)
-          .font(.system(size: 13.5))
+          .font(.system(size: 13.5 * fontScale))
+          .lineSpacing(3 * fontScale)
           .textSelection(.enabled)
           .fixedSize(horizontal: false, vertical: true)
           .padding(.horizontal, 14)
@@ -1274,6 +1334,7 @@ private struct MessageRowView: View {
   let message: ChatMessage
   let workspacePath: String
   var speechOutput: NativeSpeechOutputService? = nil
+  var onFork: (() -> Void)? = nil
 
   var body: some View {
     switch message.role {
@@ -1310,7 +1371,8 @@ private struct MessageRowView: View {
         compactedPlaceholder: message.compactedPlaceholder,
         activeTools: [],
         workspacePath: workspacePath,
-        speechOutput: speechOutput
+        speechOutput: speechOutput,
+        onFork: onFork
       )
     }
   }
@@ -1332,6 +1394,7 @@ private struct AssistantTurnView: View {
   let activeTools: [StreamingToolStatus]
   let workspacePath: String
   var speechOutput: NativeSpeechOutputService? = nil
+  var onFork: (() -> Void)? = nil
 
   private let renderState = MessageRenderState()
 
@@ -1532,6 +1595,28 @@ private struct AssistantTurnView: View {
               .help(state.showRawMarkdown ? "Show Rendered Markdown" : "Show Raw Markdown")
             }
 
+            if let onFork, !messageID.isEmpty {
+              Button {
+                onFork()
+              } label: {
+                HStack(spacing: 4) {
+                  Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 10.5))
+                  Text("Fork")
+                    .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .help("Fork conversation from this response")
+            }
+
+            Text(RelativeAgeFormatter.ago(startedAt))
+              .font(.system(size: 10.5))
+              .foregroundStyle(.tertiary)
+              .monospacedDigit()
+
             Spacer()
           }
           .padding(.top, 2)
@@ -1554,6 +1639,13 @@ private struct AssistantTurnView: View {
           speechOutput.toggleSpeak(messageID: messageID, markdownText: copyableResponseText)
         } label: {
           Label(isSpeaking ? "Stop Speaking" : "Speak Response", systemImage: isSpeaking ? "stop.circle.fill" : "speaker.wave.2")
+        }
+      }
+      if !isStreaming, let onFork, !messageID.isEmpty {
+        Button {
+          onFork()
+        } label: {
+          Label("Fork Conversation", systemImage: "arrow.triangle.branch")
         }
       }
       if !isStreaming && !rawSource.isEmpty {

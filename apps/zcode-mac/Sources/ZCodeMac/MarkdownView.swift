@@ -9,6 +9,7 @@ private final class MarkdownLinkPreviewState {
 }
 
 struct MarkdownContentView: View {
+  @Environment(\.zcodeFontScale) private var fontScale
   let text: String
   let workspacePath: String
   private let previewState = MarkdownLinkPreviewState()
@@ -16,7 +17,7 @@ struct MarkdownContentView: View {
   var body: some View {
     @Bindable var linkState = previewState
     let blocks = MarkdownBlockCache.shared.parseCached(text)
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: 12) {
       ForEach(blocks) { block in
         renderBlock(block)
       }
@@ -64,7 +65,8 @@ struct MarkdownContentView: View {
           .fill(Color.accentColor.opacity(0.65))
           .frame(width: 3)
         inlineText(quote)
-          .font(.system(size: 13))
+          .font(.system(size: 13 * fontScale))
+          .lineSpacing(3.5 * fontScale)
           .foregroundStyle(.secondary)
           .textSelection(.enabled)
       }
@@ -73,15 +75,16 @@ struct MarkdownContentView: View {
       .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.035)))
 
     case .list(_, let items):
-      VStack(alignment: .leading, spacing: 5) {
+      VStack(alignment: .leading, spacing: 6) {
         ForEach(Array(items.enumerated()), id: \.offset) { _, item in
           HStack(alignment: .firstTextBaseline, spacing: 7) {
             Text(item.marker)
-              .font(.system(size: 13, weight: .semibold))
+              .font(.system(size: 13 * fontScale, weight: .semibold))
               .foregroundStyle(.secondary)
               .frame(minWidth: 14, alignment: .trailing)
             inlineText(item.text)
-              .font(.system(size: 13.5))
+              .font(.system(size: 13.5 * fontScale))
+              .lineSpacing(4 * fontScale)
               .textSelection(.enabled)
               .fixedSize(horizontal: false, vertical: true)
           }
@@ -101,19 +104,22 @@ struct MarkdownContentView: View {
 
     case .paragraph(_, let para):
       inlineText(para)
-        .font(.system(size: 13.5))
+        .font(.system(size: 13.5 * fontScale))
+        .lineSpacing(4 * fontScale)
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
     }
   }
 
   private func headingSize(for level: Int) -> CGFloat {
+    let base: CGFloat
     switch level {
-    case 1: return 19
-    case 2: return 16.5
-    case 3: return 14.5
-    default: return 13.5
+    case 1: base = 19
+    case 2: base = 16.5
+    case 3: base = 14.5
+    default: base = 13.5
     }
+    return base * fontScale
   }
 
   private func inlineText(_ raw: String) -> Text {
