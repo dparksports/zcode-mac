@@ -5,14 +5,14 @@ import ZCodeCore
 struct ConversationView: View {
   @Environment(\.colorScheme) private var colorScheme
   let viewModel: AppViewModel
-  private let scrollSync = ConversationScrollSync()
+  private let scrollController = ConversationScrollController()
 
   var body: some View {
     VStack(spacing: 0) {
       MessageTimelineView(
         viewModel: viewModel,
         streamingBuffer: viewModel.streamingBuffer,
-        scrollSync: scrollSync
+        scrollController: scrollController
       )
       if !viewModel.subagentRuns.isEmpty {
         Divider()
@@ -35,7 +35,7 @@ struct ConversationView: View {
 private struct MessageTimelineView: View {
   let viewModel: AppViewModel
   let streamingBuffer: StreamingTurnBuffer
-  let scrollSync: ConversationScrollSync
+  let scrollController: ConversationScrollController
 
   var body: some View {
     if viewModel.messages.isEmpty && !streamingBuffer.isActive {
@@ -55,6 +55,17 @@ private struct MessageTimelineView: View {
                   onUndo: (msg.id == lastAssistantID && viewModel.canUndoTurn) ? { viewModel.undoLastTurn() } : nil
                 )
                 .id(msg.id)
+                .background(
+                  GeometryReader { rowGeo in
+                    Color.clear
+                      .onAppear {
+                        scrollController.reportRowHeight(id: msg.id, height: rowGeo.size.height)
+                      }
+                      .onChange(of: rowGeo.size.height) { _, newHeight in
+                        scrollController.reportRowHeight(id: msg.id, height: newHeight)
+                      }
+                  }
+                )
               }
               if streamingBuffer.isActive {
                 StreamingMessageRowView(
@@ -62,13 +73,37 @@ private struct MessageTimelineView: View {
                   workspacePath: viewModel.effectiveConversationWorkspacePath
                 )
                 .id("streaming-active-turn")
+                .background(
+                  GeometryReader { rowGeo in
+                    Color.clear
+                      .onAppear {
+                        scrollController.reportRowHeight(id: "streaming-active-turn", height: rowGeo.size.height)
+                      }
+                      .onChange(of: rowGeo.size.height) { _, newHeight in
+                        scrollController.reportRowHeight(id: "streaming-active-turn", height: newHeight)
+                      }
+                  }
+                )
               }
             }
+            .coordinateSpace(name: "conversation-doc")
             .padding(.horizontal, 24)
             .padding(.vertical, 20)
-            .background(ConversationScrollObserver(sync: scrollSync))
+            .background(ConversationScrollObserver(controller: scrollController))
+          }
+          .onAppear {
+            scrollController.syncMessages(
+              viewModel.messages,
+              isStreamingActive: streamingBuffer.isActive,
+              streamingTextLength: streamingBuffer.text.count
+            )
           }
           .onChange(of: viewModel.messages.count) { _, _ in
+            scrollController.syncMessages(
+              viewModel.messages,
+              isStreamingActive: streamingBuffer.isActive,
+              streamingTextLength: streamingBuffer.text.count
+            )
             if streamingBuffer.isActive {
               withAnimation(.easeOut(duration: 0.14)) {
                 proxy.scrollTo("streaming-active-turn", anchor: .bottom)
@@ -80,11 +115,23 @@ private struct MessageTimelineView: View {
             }
           }
           .onChange(of: streamingBuffer.isActive) { _, active in
+            scrollController.syncMessages(
+              viewModel.messages,
+              isStreamingActive: active,
+              streamingTextLength: streamingBuffer.text.count
+            )
             if active {
               withAnimation(.easeOut(duration: 0.14)) {
                 proxy.scrollTo("streaming-active-turn", anchor: .bottom)
               }
             }
+          }
+          .onChange(of: viewModel.messages.first?.id) { _, _ in
+            scrollController.syncMessages(
+              viewModel.messages,
+              isStreamingActive: streamingBuffer.isActive,
+              streamingTextLength: streamingBuffer.text.count
+            )
           }
 
           if viewModel.messages.count >= 2 {
@@ -92,10 +139,7 @@ private struct MessageTimelineView: View {
               .opacity(0.45)
 
             ConversationMinimapView(
-              messages: viewModel.messages,
-              isStreamingActive: streamingBuffer.isActive,
-              streamingTextLength: streamingBuffer.text.count,
-              scrollSync: scrollSync,
+              controller: scrollController,
               onSelectTarget: { targetID in
                 withAnimation(.easeOut(duration: 0.16)) {
                   proxy.scrollTo(targetID, anchor: .top)
