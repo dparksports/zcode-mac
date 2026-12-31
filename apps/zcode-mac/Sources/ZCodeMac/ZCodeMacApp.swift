@@ -6,6 +6,7 @@ import ZCodeCore
 @main
 struct ZCodeMacApp: App {
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+  @Environment(\.openWindow) private var openWindow
   private let viewModel = AppViewModel()
 
   var body: some Scene {
@@ -16,6 +17,12 @@ struct ZCodeMacApp: App {
     .windowToolbarStyle(.unified(showsTitle: true))
     .defaultSize(width: 1280, height: 820)
     .commands {
+      CommandGroup(replacing: .appInfo) {
+        Button("About ZCode Mac") {
+          openWindow(id: "about")
+        }
+      }
+
       CommandGroup(replacing: .newItem) {
         Button("New Task") {
           viewModel.startNewConversation()
@@ -103,6 +110,95 @@ struct ZCodeMacApp: App {
     Settings {
       SettingsView(viewModel: viewModel)
     }
+
+    Window("About ZCode Mac", id: "about") {
+      AboutZCodeMacView()
+    }
+    .windowResizability(.contentSize)
+    .defaultPosition(.center)
+  }
+}
+
+private struct AboutZCodeMacView: View {
+  @Environment(\.colorScheme) private var colorScheme
+
+  private var appVersion: String {
+    (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "dev"
+  }
+
+  var body: some View {
+    VStack(spacing: 14) {
+      if let icon = NSApplication.shared.applicationIconImage {
+        Image(nsImage: icon)
+          .resizable()
+          .frame(width: 76, height: 76)
+          .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+          .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+      }
+
+      VStack(spacing: 4) {
+        Text("ZCode Mac")
+          .font(.system(size: 20, weight: .bold))
+          .foregroundStyle(ZCodeTheme.textPrimary(colorScheme))
+
+        Text("Version \(appVersion)")
+          .font(.system(size: 12))
+          .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
+      }
+
+      Text("Unofficial Community Edition")
+        .font(.system(size: 11.5, weight: .semibold))
+        .foregroundStyle(ZCodeTheme.accent)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(
+          Capsule()
+            .fill(ZCodeTheme.accent.opacity(0.12))
+            .overlay(Capsule().strokeBorder(ZCodeTheme.accent.opacity(0.28), lineWidth: 0.75))
+        )
+
+      VStack(spacing: 8) {
+        Text("This is an unofficial macOS app and is not affiliated with or endorsed by Z.AI.")
+          .font(.system(size: 12.5, weight: .medium))
+          .foregroundStyle(ZCodeTheme.textPrimary(colorScheme))
+          .multilineTextAlignment(.center)
+
+        Text("Built by capable AI coding agents under the direction of Dan Park.")
+          .font(.system(size: 12))
+          .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
+          .multilineTextAlignment(.center)
+      }
+      .padding(.horizontal, 16)
+      .padding(.vertical, 12)
+      .frame(maxWidth: .infinity)
+      .background(
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+          .fill(ZCodeTheme.elevatedSurface(colorScheme))
+          .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+              .strokeBorder(ZCodeTheme.hairlineBorder(colorScheme), lineWidth: 0.75)
+          )
+      )
+
+      HStack(spacing: 14) {
+        if let repoURL = URL(string: "https://github.com/dparksports/zcode-mac") {
+          Link("GitHub Repository", destination: repoURL)
+            .font(.system(size: 11.5, weight: .medium))
+        }
+        Text("·")
+          .foregroundStyle(.tertiary)
+        Text("Apache License 2.0")
+          .font(.system(size: 11.5))
+          .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
+      }
+
+      Text("Based on ZCode · Copyright © 2026 Dan Park")
+        .font(.system(size: 10.5))
+        .foregroundStyle(ZCodeTheme.textTertiary(colorScheme))
+    }
+    .padding(24)
+    .frame(width: 380)
+    .background(ZCodeTheme.canvasBackground(colorScheme))
   }
 }
 

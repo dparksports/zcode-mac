@@ -80,6 +80,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSHumanReadableCopyright</key>
+  <string>Unofficial macOS app built by AI agents under Dan Park direction. Not affiliated with Z.AI. Apache License 2.0.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>ZCode Mac uses your microphone for on-device voice prompt dictation.</string>
   <key>NSSpeechRecognitionUsageDescription</key>

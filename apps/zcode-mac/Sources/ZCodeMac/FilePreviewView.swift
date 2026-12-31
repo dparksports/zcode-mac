@@ -63,7 +63,44 @@ enum GeneratedFileAccess {
     NSWorkspace.shared.open(url)
   }
 
+  static func fastmarkAppURL() -> URL? {
+    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "io.fastmark.macos") {
+      return url
+    }
+    let candidates = [
+      "/Applications/Fastmark.app",
+      (NSHomeDirectory() as NSString).appendingPathComponent("Applications/Fastmark.app"),
+    ]
+    return candidates
+      .map { URL(fileURLWithPath: $0) }
+      .first { FileManager.default.fileExists(atPath: $0.path) }
+  }
+
+  static func shouldOpenInFastmark(_ url: URL) -> Bool {
+    isMarkdown(url) && fastmarkAppURL() != nil
+  }
+
+  static func secondaryOpenLabel(for url: URL) -> String {
+    shouldOpenInFastmark(url) ? "Open in Fastmark" : "Open in Browser"
+  }
+
+  static func secondaryOpenShortLabel(for url: URL) -> String {
+    shouldOpenInFastmark(url) ? "Fastmark" : "Browser"
+  }
+
+  static func secondaryOpenSymbol(for url: URL) -> String {
+    shouldOpenInFastmark(url) ? "doc.richtext" : "safari"
+  }
+
   static func openInBrowser(_ url: URL) {
+    if isMarkdown(url), let fastmarkURL = fastmarkAppURL() {
+      NSWorkspace.shared.open(
+        [url],
+        withApplicationAt: fastmarkURL,
+        configuration: NSWorkspace.OpenConfiguration()
+      )
+      return
+    }
     guard let probe = URL(string: "https://example.com"),
       let browserURL = NSWorkspace.shared.urlForApplication(toOpen: probe)
     else {
@@ -492,7 +529,10 @@ private struct GeneratedFileChipButton: View {
           Button {
             GeneratedFileAccess.openInBrowser(item.url)
           } label: {
-            Label("Open in Browser", systemImage: "safari")
+            Label(
+              GeneratedFileAccess.secondaryOpenLabel(for: item.url),
+              systemImage: GeneratedFileAccess.secondaryOpenSymbol(for: item.url)
+            )
           }
         }
         Divider()
@@ -712,7 +752,10 @@ struct FileActionMenu: View {
             Button {
               GeneratedFileAccess.openInBrowser(fileURL)
             } label: {
-              Label("Open in Browser", systemImage: "safari")
+              Label(
+                GeneratedFileAccess.secondaryOpenLabel(for: fileURL),
+                systemImage: GeneratedFileAccess.secondaryOpenSymbol(for: fileURL)
+              )
             }
           }
           Divider()
@@ -834,10 +877,13 @@ struct FilePreviewSheet: View {
             Button {
               GeneratedFileAccess.openInBrowser(fileURL)
             } label: {
-              Label("Browser", systemImage: "safari")
+              Label(
+                GeneratedFileAccess.secondaryOpenShortLabel(for: fileURL),
+                systemImage: GeneratedFileAccess.secondaryOpenSymbol(for: fileURL)
+              )
             }
             .controlSize(.small)
-            .help("Open in Browser")
+            .help(GeneratedFileAccess.secondaryOpenLabel(for: fileURL))
           }
 
           Button {
