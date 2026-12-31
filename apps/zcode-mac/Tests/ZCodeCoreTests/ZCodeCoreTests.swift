@@ -2271,6 +2271,20 @@ struct ZCodeCoreTests {
     )
     #expect(!scrollHits.isEmpty)
     #expect(scrollHits.first?.messageID == m2.id)
+
+    // Keyword-with-fallback: 0 exact hits triggers semantic fallback with matchedTerms populated
+    let fallbackOutcome = ConversationSearchEngine.searchInMessagesWithFallback(
+      messages,
+      sessionID: "s1",
+      sessionTitle: "Test Chat",
+      workspacePath: "/tmp/ws",
+      source: .native,
+      query: "signin crash",
+      mode: .keyword
+    )
+    #expect(fallbackOutcome.usedSemanticFallback == true)
+    #expect(fallbackOutcome.hits.first?.messageID == m1.id)
+    #expect(!(fallbackOutcome.hits.first?.matchedTerms.isEmpty ?? true))
   }
 }
 

@@ -10,6 +10,7 @@ private final class MarkdownLinkPreviewState {
 
 struct MarkdownContentView: View {
   @Environment(\.zcodeFontScale) private var fontScale
+  @Environment(\.zcodeSearchHighlightTerms) private var searchHighlightTerms
   @Environment(\.colorScheme) private var colorScheme
   let text: String
   let workspacePath: String
@@ -128,9 +129,15 @@ struct MarkdownContentView: View {
       interpretedSyntax: .inlineOnlyPreservingWhitespace
     )
     if let attributed = try? AttributedString(markdown: raw, options: options) {
-      return Text(attributed)
+      if searchHighlightTerms.isEmpty {
+        return Text(attributed)
+      }
+      return Text(ZCodeTheme.highlightedAttributedString(raw, base: attributed, terms: searchHighlightTerms, scheme: colorScheme))
     }
-    return Text(raw)
+    if searchHighlightTerms.isEmpty {
+      return Text(raw)
+    }
+    return Text(ZCodeTheme.highlightedAttributedString(raw, terms: searchHighlightTerms, scheme: colorScheme))
   }
 }
 
@@ -141,6 +148,8 @@ private final class CodeBlockCopyState {
 }
 
 private struct CodeBlockCardView: View {
+  @Environment(\.zcodeSearchHighlightTerms) private var searchHighlightTerms
+  @Environment(\.colorScheme) private var colorScheme
   let language: String?
   let code: String
   let isClosed: Bool
@@ -179,11 +188,17 @@ private struct CodeBlockCardView: View {
       Divider()
 
       ScrollView(.horizontal, showsIndicators: true) {
-        Text(code)
-          .font(.system(size: 12, design: .monospaced))
-          .textSelection(.enabled)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(10)
+        Group {
+          if searchHighlightTerms.isEmpty {
+            Text(code)
+          } else {
+            Text(ZCodeTheme.highlightedAttributedString(code, terms: searchHighlightTerms, scheme: colorScheme))
+          }
+        }
+        .font(.system(size: 12, design: .monospaced))
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
       }
     }
     .background(Color(nsColor: .textBackgroundColor))

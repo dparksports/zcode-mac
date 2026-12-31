@@ -123,6 +123,40 @@ struct ConversationSearchBarView: View {
       .padding(.vertical, 8)
       .background(ZCodeTheme.sidebarBackground(colorScheme).opacity(0.95))
 
+      let trimmedQuery = viewModel.conversationSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmedQuery.isEmpty && !viewModel.isSearchingConversations {
+        if viewModel.didFallbackToSemanticSearch {
+          HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+              .font(.system(size: 11))
+              .foregroundStyle(ZCodeTheme.accent)
+            let count = viewModel.conversationSearchHits.count
+            Text("0 exact matches for \"\(trimmedQuery)\" — showing \(count) semantic \(count == 1 ? "match" : "matches") instead.")
+              .font(.system(size: 11.5, weight: .medium))
+              .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
+              .lineLimit(1)
+            Spacer()
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 5)
+          .background(ZCodeTheme.accent.opacity(0.07))
+        } else if viewModel.conversationSearchHits.isEmpty {
+          HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+              .font(.system(size: 11))
+              .foregroundStyle(.secondary)
+            Text("0 exact or semantic matches found for \"\(trimmedQuery)\".")
+              .font(.system(size: 11.5))
+              .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
+              .lineLimit(1)
+            Spacer()
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 5)
+          .background(ZCodeTheme.elevatedSurface(colorScheme).opacity(0.6))
+        }
+      }
+
       if !viewModel.conversationSearchHits.isEmpty && viewModel.conversationSearchScope == .all {
         Divider()
           .opacity(0.5)
@@ -158,7 +192,7 @@ struct ConversationSearchBarView: View {
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
                     }
-                    Text(hit.snippet)
+                    Text(ZCodeTheme.highlightedAttributedString(hit.snippet, terms: hit.matchedTerms, scheme: colorScheme))
                       .font(.system(size: 11))
                       .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
                       .lineLimit(2)

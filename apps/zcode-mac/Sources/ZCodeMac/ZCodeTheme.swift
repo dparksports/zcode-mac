@@ -66,16 +66,55 @@ public enum ZCodeTheme {
   public static func minimapLens(_ scheme: ColorScheme) -> Color {
     textPrimary(scheme)
   }
+
+  /// Applies case-insensitive inline highlight styling for active search terms.
+  public static func highlightedAttributedString(
+    _ plainText: String,
+    base: AttributedString? = nil,
+    terms: [String],
+    scheme: ColorScheme
+  ) -> AttributedString {
+    var result = base ?? AttributedString(plainText)
+    let validTerms = terms
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { $0.count >= 2 }
+      .sorted { $0.count > $1.count }
+    guard !validTerms.isEmpty else { return result }
+
+    let highlightBg = scheme == .dark
+      ? Color(red: 0.96, green: 0.65, blue: 0.14).opacity(0.36)
+      : Color(red: 1.00, green: 0.80, blue: 0.20).opacity(0.55)
+
+    for term in validTerms {
+      var searchStart = result.startIndex
+      while searchStart < result.endIndex,
+            let found = result[searchStart..<result.endIndex].range(of: term, options: [.caseInsensitive]) {
+        result[found].backgroundColor = highlightBg
+        result[found].foregroundColor = textPrimary(scheme)
+        searchStart = found.upperBound
+      }
+    }
+    return result
+  }
 }
 
 private struct ZCodeFontScaleKey: EnvironmentKey {
   static let defaultValue: CGFloat = 1.0
 }
 
+private struct ZCodeSearchHighlightTermsKey: EnvironmentKey {
+  static let defaultValue: [String] = []
+}
+
 public extension EnvironmentValues {
   var zcodeFontScale: CGFloat {
     get { self[ZCodeFontScaleKey.self] }
     set { self[ZCodeFontScaleKey.self] = newValue }
+  }
+
+  var zcodeSearchHighlightTerms: [String] {
+    get { self[ZCodeSearchHighlightTermsKey.self] }
+    set { self[ZCodeSearchHighlightTermsKey.self] = newValue }
   }
 }
 

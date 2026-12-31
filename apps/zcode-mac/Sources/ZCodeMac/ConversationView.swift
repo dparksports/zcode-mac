@@ -59,6 +59,7 @@ private struct MessageTimelineView: View {
                     onFork: { viewModel.forkConversation(throughMessageID: msg.id) },
                     onUndo: (msg.id == lastAssistantID && viewModel.canUndoTurn) ? { viewModel.undoLastTurn() } : nil
                   )
+                  .environment(\.zcodeSearchHighlightTerms, viewModel.highlightTerms(for: msg.id))
                   .padding(isSearchMatch ? 6 : 0)
                   .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1404,6 +1405,8 @@ private struct ReasoningEffortSlider: View {
 
 private struct UserPromptBubbleView: View {
   @Environment(\.zcodeFontScale) private var fontScale
+  @Environment(\.zcodeSearchHighlightTerms) private var searchHighlightTerms
+  @Environment(\.colorScheme) private var colorScheme
   let text: String
   private let copyState = UserPromptCopyState()
 
@@ -1412,8 +1415,14 @@ private struct UserPromptBubbleView: View {
       Spacer(minLength: 72)
 
       VStack(alignment: .trailing, spacing: 3) {
-        Text(text)
-          .font(.system(size: 13.5 * fontScale))
+        Group {
+          if searchHighlightTerms.isEmpty {
+            Text(text)
+          } else {
+            Text(ZCodeTheme.highlightedAttributedString(text, terms: searchHighlightTerms, scheme: colorScheme))
+          }
+        }
+        .font(.system(size: 13.5 * fontScale))
           .lineSpacing(3 * fontScale)
           .textSelection(.enabled)
           .fixedSize(horizontal: false, vertical: true)

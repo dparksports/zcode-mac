@@ -39,6 +39,7 @@ public struct ConversationSearchHit: Identifiable, Hashable, Sendable {
   public let score: Double
   public let timestamp: Date
   public let isSemanticMatch: Bool
+  public let matchedTerms: [String]
 
   public init(
     sessionID: String,
@@ -50,7 +51,8 @@ public struct ConversationSearchHit: Identifiable, Hashable, Sendable {
     snippet: String,
     score: Double,
     timestamp: Date,
-    isSemanticMatch: Bool
+    isSemanticMatch: Bool,
+    matchedTerms: [String] = []
   ) {
     self.id = "\(sessionID)::\(messageID)"
     self.sessionID = sessionID
@@ -63,6 +65,17 @@ public struct ConversationSearchHit: Identifiable, Hashable, Sendable {
     self.score = score
     self.timestamp = timestamp
     self.isSemanticMatch = isSemanticMatch
+    self.matchedTerms = matchedTerms
+  }
+}
+
+public struct ConversationSearchOutcome: Sendable, Equatable {
+  public let hits: [ConversationSearchHit]
+  public let usedSemanticFallback: Bool
+
+  public init(hits: [ConversationSearchHit], usedSemanticFallback: Bool) {
+    self.hits = hits
+    self.usedSemanticFallback = usedSemanticFallback
   }
 }
 
@@ -128,7 +141,8 @@ public enum ConversationSearchEngine {
               snippet: extractSnippet(from: body, matching: result.anchor),
               score: result.score,
               timestamp: msg.timestamp,
-              isSemanticMatch: false
+              isSemanticMatch: false,
+              matchedTerms: result.matchedTerms
             )
           )
         }
@@ -151,7 +165,8 @@ public enum ConversationSearchEngine {
               snippet: extractSnippet(from: body, matching: result.anchor),
               score: result.score,
               timestamp: msg.timestamp,
-              isSemanticMatch: result.isSemantic
+              isSemanticMatch: result.isSemantic,
+              matchedTerms: result.matchedTerms
             )
           )
         }
@@ -166,6 +181,84 @@ public enum ConversationSearchEngine {
       return Array(hits.prefix(limit))
     }
     return hits
+  }
+
+  /// Runs `mode` search across `messages`; if `.keyword` yields 0 hits, automatically
+  /// falls back to `.semantic` and flags `usedSemanticFallback = true` when matches are found.
+  public static func searchInMessagesWithFallback(
+    _ messages: [ChatMessage],
+    sessionID: String,
+    sessionTitle: String,
+    workspacePath: String,
+    source: TaskSource,
+    query: String,
+    mode: ConversationSearchMode,
+    limit: Int = 50
+  ) -> ConversationSearchOutcome {
+    let primary = searchInMessages(
+      messages,
+      sessionID: sessionID,
+      sessionTitle: sessionTitle,
+      workspacePath: workspacePath,
+      source: source,
+      query: query,
+      mode: mode,
+      limit: limit
+    )
+    if !primary.isEmpty || mode == .semantic {
+      return ConversationSearchOutcome(hits: primary, usedSemanticFallback: false)
+    }
+    let fallback = searchInMessages(
+      messages,
+      sessionID: sessionID,
+      sessionTitle: sessionTitle,
+      workspacePath: workspacePath,
+      source: source,
+      query: query,
+      mode: .semantic,
+      limit: limit
+    )
+    return ConversationSearchOutcome(hits: fallback, usedSemanticFallback: !fallback.isEmpty)
+  }
+
+  /// Searches across all sessions, automatically falling back to `.semantic` when `.keyword` returns 0 hits.
+  public static func searchAllSessionsWithFallback(
+    nativeStore: NativeSessionStore,
+    taskStore: ZCodeTaskIndexStore,
+    activeSessionID: String,
+    activeSessionTitle: String,
+    activeWorkspacePath: String,
+    activeMessages: [ChatMessage],
+    query: String,
+    mode: ConversationSearchMode,
+    limit: Int = 60
+  ) -> ConversationSearchOutcome {
+    let primary = searchAllSessions(
+      nativeStore: nativeStore,
+      taskStore: taskStore,
+      activeSessionID: activeSessionID,
+      activeSessionTitle: activeSessionTitle,
+      activeWorkspacePath: activeWorkspacePath,
+      activeMessages: activeMessages,
+      query: query,
+      mode: mode,
+      limit: limit
+    )
+    if !primary.isEmpty || mode == .semantic {
+      return ConversationSearchOutcome(hits: primary, usedSemanticFallback: false)
+    }
+    let fallback = searchAllSessions(
+      nativeStore: nativeStore,
+      taskStore: taskStore,
+      activeSessionID: activeSessionID,
+      activeSessionTitle: activeSessionTitle,
+      activeWorkspacePath: activeWorkspacePath,
+      activeMessages: activeMessages,
+      query: query,
+      mode: .semantic,
+      limit: limit
+    )
+    return ConversationSearchOutcome(hits: fallback, usedSemanticFallback: !fallback.isEmpty)
   }
 
   /// Searches across the active session, all native sessions in `~/.zcode/native/sessions.sqlite`,
@@ -278,22 +371,23 @@ public enum ConversationSearchEngine {
     body: String,
     queryLower: String,
     queryTerms: [String]
-  ) -> (score: Double, anchor: String)? {
+  ) -> (score: Double, anchor: String, matchedTerms: [String])? {
     let lower = body.lowercased()
     if lower.contains(queryLower) {
       let occurrences = max(1, lower.components(separatedBy: queryLower).count - 1)
-      return (min(1.0, 0.85 + 0.03 * Double(min(5, occurrences))), queryLower)
+      let terms = uniqueOrdered([queryLower] + queryTerms)
+      return (min(1.0, 0.85 + 0.03 * Double(min(5, occurrences))), queryLower, terms)
     }
     var matchedCount = 0
-    var firstAnchor: String?
+    var matched: [String] = []
     for term in queryTerms {
       if lower.contains(term) {
         matchedCount += 1
-        if firstAnchor == nil { firstAnchor = term }
+        matched.append(term)
       }
     }
-    guard matchedCount == queryTerms.count, let anchor = firstAnchor else { return nil }
-    return (0.72, anchor)
+    guard matchedCount == queryTerms.count, let anchor = matched.first else { return nil }
+    return (0.72, anchor, uniqueOrdered(matched))
   }
 
   private static func scoreSemantic(
@@ -302,12 +396,12 @@ public enum ConversationSearchEngine {
     queryTerms: [String],
     expandedConcepts: Set<String>,
     embedding: NLEmbedding?
-  ) -> (score: Double, anchor: String, isSemantic: Bool)? {
+  ) -> (score: Double, anchor: String, isSemantic: Bool, matchedTerms: [String])? {
     let lower = body.lowercased()
 
     // Exact phrase match always ranks highest
     if lower.contains(queryLower) {
-      return (0.98, queryLower, false)
+      return (0.98, queryLower, false, uniqueOrdered([queryLower] + queryTerms))
     }
 
     let docTokens = Array(Set(tokenize(body)))
@@ -315,17 +409,19 @@ public enum ConversationSearchEngine {
     let docStems = Set(docTokens.map(stem))
 
     var totalScore = 0.0
-    var matchedTerms = 0
+    var matchedTermsCount = 0
     var exactMatched = 0
     var bestAnchor: String?
     var bestAnchorScore = 0.0
+    var collectedTerms: [String] = []
 
     for qTerm in queryTerms {
       let qStem = stem(qTerm)
       if lower.contains(qTerm) {
         totalScore += 1.0
-        matchedTerms += 1
+        matchedTermsCount += 1
         exactMatched += 1
+        collectedTerms.append(qTerm)
         if bestAnchorScore < 1.0 {
           bestAnchor = qTerm
           bestAnchorScore = 1.0
@@ -335,7 +431,8 @@ public enum ConversationSearchEngine {
 
       if docStems.contains(qStem), let matchToken = docTokens.first(where: { stem($0) == qStem }) {
         totalScore += 0.86
-        matchedTerms += 1
+        matchedTermsCount += 1
+        collectedTerms.append(matchToken)
         if bestAnchorScore < 0.86 {
           bestAnchor = matchToken
           bestAnchorScore = 0.86
@@ -380,7 +477,8 @@ public enum ConversationSearchEngine {
 
       if bestSim >= 0.32, let word = bestDocWord {
         totalScore += bestSim
-        matchedTerms += 1
+        matchedTermsCount += 1
+        collectedTerms.append(word)
         if bestSim > bestAnchorScore {
           bestAnchorScore = bestSim
           bestAnchor = word
@@ -388,13 +486,25 @@ public enum ConversationSearchEngine {
       }
     }
 
-    guard matchedTerms > 0, let anchor = bestAnchor else { return nil }
-    let coverage = Double(matchedTerms) / Double(queryTerms.count)
+    guard matchedTermsCount > 0, let anchor = bestAnchor else { return nil }
+    let coverage = Double(matchedTermsCount) / Double(queryTerms.count)
     let avgSim = totalScore / Double(queryTerms.count)
     let finalScore = avgSim * (0.55 + 0.45 * coverage)
     guard finalScore >= 0.28 else { return nil }
     let isSemantic = exactMatched < queryTerms.count
-    return (min(0.96, finalScore), anchor, isSemantic)
+    return (min(0.96, finalScore), anchor, isSemantic, uniqueOrdered(collectedTerms))
+  }
+
+  private static func uniqueOrdered(_ items: [String]) -> [String] {
+    var seen = Set<String>()
+    var out: [String] = []
+    for item in items where !item.isEmpty {
+      let key = item.lowercased()
+      if seen.insert(key).inserted {
+        out.append(item)
+      }
+    }
+    return out
   }
 
   private static func expandConcepts(for terms: [String], embedding: NLEmbedding?) -> Set<String> {

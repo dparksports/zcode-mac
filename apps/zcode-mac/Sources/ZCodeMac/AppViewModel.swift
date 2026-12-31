@@ -308,6 +308,7 @@ public final class AppViewModel {
   public var highlightedSearchMessageID: String?
   public var pendingScrollToMessageID: String?
   public var isSearchingConversations: Bool = false
+  public var didFallbackToSemanticSearch: Bool = false
   private var conversationSearchTask: Task<Void, Never>?
   private var highlightClearTask: Task<Void, Never>?
   private var activeResumedSubagentTasks: [String: Task<Void, Never>] = [:]
@@ -681,7 +682,20 @@ private final class SessionRuntime {
     conversationSearchTask = nil
     isConversationSearchOpen = false
     isSearchingConversations = false
+    didFallbackToSemanticSearch = false
     highlightedSearchMessageID = nil
+  }
+
+  public func highlightTerms(for messageID: String) -> [String] {
+    guard isConversationSearchOpen else { return [] }
+    if let hit = conversationSearchHits.first(where: { $0.messageID == messageID }) {
+      if !hit.matchedTerms.isEmpty {
+        return hit.matchedTerms
+      }
+    }
+    guard highlightedSearchMessageID == messageID else { return [] }
+    let trimmed = conversationSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? [] : [trimmed]
   }
 
   public func scheduleConversationSearch() {
@@ -691,6 +705,8 @@ private final class SessionRuntime {
       conversationSearchHits = []
       activeSearchHitIndex = 0
       isSearchingConversations = false
+      didFallbackToSemanticSearch = false
+      highlightedSearchMessageID = nil
       return
     }
 
@@ -708,10 +724,10 @@ private final class SessionRuntime {
       try? await Task.sleep(for: .milliseconds(140))
       guard !Task.isCancelled else { return }
 
-      let hits: [ConversationSearchHit] = await Task.detached(priority: .userInitiated) {
+      let outcome: ConversationSearchOutcome = await Task.detached(priority: .userInitiated) {
         switch scope {
         case .current:
-          return ConversationSearchEngine.searchInMessages(
+          return ConversationSearchEngine.searchInMessagesWithFallback(
             currentMessages,
             sessionID: currentSessionID,
             sessionTitle: currentTitle,
@@ -722,7 +738,7 @@ private final class SessionRuntime {
             limit: 60
           )
         case .all:
-          return ConversationSearchEngine.searchAllSessions(
+          return ConversationSearchEngine.searchAllSessionsWithFallback(
             nativeStore: nativeStoreRef,
             taskStore: taskStoreRef,
             activeSessionID: currentSessionID,
@@ -739,11 +755,16 @@ private final class SessionRuntime {
       guard !Task.isCancelled else { return }
       await MainActor.run {
         guard let self else { return }
-        self.conversationSearchHits = hits
+        self.conversationSearchHits = outcome.hits
+        self.didFallbackToSemanticSearch = outcome.usedSemanticFallback
         self.activeSearchHitIndex = 0
         self.isSearchingConversations = false
-        if scope == .current, let first = hits.first {
-          self.jumpToSearchHit(first)
+        if let first = outcome.hits.first {
+          if scope == .current {
+            self.jumpToSearchHit(first)
+          }
+        } else {
+          self.highlightedSearchMessageID = nil
         }
       }
     }
@@ -786,15 +807,7 @@ private final class SessionRuntime {
     pendingScrollToMessageID = hit.messageID
     highlightedSearchMessageID = hit.messageID
     highlightClearTask?.cancel()
-    highlightClearTask = Task { [weak self] in
-      try? await Task.sleep(for: .seconds(3.0))
-      guard !Task.isCancelled else { return }
-      await MainActor.run {
-        if self?.highlightedSearchMessageID == hit.messageID {
-          self?.highlightedSearchMessageID = nil
-        }
-      }
-    }
+    highlightClearTask = nil
   }
 
   public func showTransientBanner(_ text: String, isSuccess: Bool = true, durationSeconds: Double = 2.5) {
