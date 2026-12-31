@@ -322,6 +322,7 @@ struct RootWorkspaceView: View {
     .tint(ZCodeTheme.accent)
     .preferredColorScheme(preferredScheme)
     .environment(\.zcodeFontScale, CGFloat(viewModel.interfaceZoom.scaleFactor))
+    .background(WindowFramePersistenceBridge(viewModel: viewModel))
   }
 
   private var preferredScheme: ColorScheme? {
@@ -347,6 +348,134 @@ struct RootWorkspaceView: View {
       TokenTelemetryView(viewModel: viewModel)
     case .outline:
       OutlineExplorerView(viewModel: viewModel)
+    }
+  }
+}
+
+/// Restores and persists the main `NSWindow` size and screen position across launches,
+/// clamping restored coordinates to connected `NSScreen` visible frames.
+private struct WindowFramePersistenceBridge: NSViewRepresentable {
+  let viewModel: AppViewModel
+
+  func makeCoordinator() -> Coordinator {
+    Coordinator(viewModel: viewModel)
+  }
+
+  func makeNSView(context: Context) -> ProbeView {
+    let view = ProbeView()
+    view.onWindow = { [weak coordinator = context.coordinator] window in
+      coordinator?.attach(to: window)
+    }
+    return view
+  }
+
+  func updateNSView(_ nsView: ProbeView, context: Context) {
+    context.coordinator.viewModel = viewModel
+    if let window = nsView.window {
+      context.coordinator.attach(to: window)
+    }
+  }
+
+  static func dismantleNSView(_ nsView: ProbeView, coordinator: Coordinator) {
+    coordinator.detach()
+  }
+
+  final class ProbeView: NSView {
+    var onWindow: ((NSWindow?) -> Void)?
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      onWindow?(window)
+    }
+  }
+
+  @MainActor
+  final class Coordinator: NSObject {
+    var viewModel: AppViewModel
+    private weak var observedWindow: NSWindow?
+    private var didRestoreOnce = false
+    private var moveToken: NSObjectProtocol?
+    private var resizeToken: NSObjectProtocol?
+
+    init(viewModel: AppViewModel) {
+      self.viewModel = viewModel
+    }
+
+    func attach(to window: NSWindow?) {
+      guard let window else { return }
+      if !didRestoreOnce, let saved = viewModel.savedWindowFrame {
+        didRestoreOnce = true
+        let clamped = clampToVisibleScreens(
+          NSRect(x: saved.x, y: saved.y, width: saved.width, height: saved.height)
+        )
+        window.setFrame(clamped, display: true)
+      } else {
+        didRestoreOnce = true
+      }
+
+      guard observedWindow !== window else { return }
+      detach()
+      observedWindow = window
+
+      let vm = viewModel
+      moveToken = NotificationCenter.default.addObserver(
+        forName: NSWindow.didMoveNotification,
+        object: window,
+        queue: .main
+      ) { [weak window, weak vm] _ in
+        Task { @MainActor in
+          guard let f = window?.frame, let vm else { return }
+          vm.saveWindowFrame(SavedWindowFrame(x: f.origin.x, y: f.origin.y, width: f.size.width, height: f.size.height))
+        }
+      }
+      resizeToken = NotificationCenter.default.addObserver(
+        forName: NSWindow.didResizeNotification,
+        object: window,
+        queue: .main
+      ) { [weak window, weak vm] _ in
+        Task { @MainActor in
+          guard let f = window?.frame, let vm else { return }
+          vm.saveWindowFrame(SavedWindowFrame(x: f.origin.x, y: f.origin.y, width: f.size.width, height: f.size.height))
+        }
+      }
+    }
+
+    func detach() {
+      if let moveToken {
+        NotificationCenter.default.removeObserver(moveToken)
+        self.moveToken = nil
+      }
+      if let resizeToken {
+        NotificationCenter.default.removeObserver(resizeToken)
+        self.resizeToken = nil
+      }
+      observedWindow = nil
+    }
+
+    private func clampToVisibleScreens(_ frame: NSRect) -> NSRect {
+      let width = max(980, frame.width)
+      let height = max(640, frame.height)
+      let target = NSRect(x: frame.origin.x, y: frame.origin.y, width: width, height: height)
+
+      let screens = NSScreen.screens
+      guard !screens.isEmpty else { return target }
+      if let matching = screens.first(where: { $0.visibleFrame.intersects(target) }) {
+        let vis = matching.visibleFrame
+        let clampedW = min(width, vis.width)
+        let clampedH = min(height, vis.height)
+        let clampedX = max(vis.minX, min(target.origin.x, vis.maxX - clampedW))
+        let clampedY = max(vis.minY, min(target.origin.y, vis.maxY - clampedH))
+        return NSRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
+      }
+      let mainVis = (NSScreen.main ?? screens[0]).visibleFrame
+      let clampedW = min(width, mainVis.width)
+      let clampedH = min(height, mainVis.height)
+      return NSRect(
+        x: mainVis.midX - clampedW / 2,
+        y: mainVis.midY - clampedH / 2,
+        width: clampedW,
+        height: clampedH
+      )
     }
   }
 }

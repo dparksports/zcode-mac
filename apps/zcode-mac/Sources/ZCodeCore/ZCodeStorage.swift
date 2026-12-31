@@ -39,6 +39,10 @@ public enum ZCodeStoragePaths {
     zcodeHome.appendingPathComponent("native/vault.key")
   }
 
+  public static var nativeUIStateURL: URL {
+    zcodeHome.appendingPathComponent("native/ui-state.json")
+  }
+
   public static var rolloutDirURL: URL {
     zcodeHome.appendingPathComponent("cli/rollout", isDirectory: true)
   }
@@ -1314,5 +1318,97 @@ public enum KeychainSecretStore {
 
   public static func resetCache() {
     shared.resetCache()
+  }
+}
+
+// MARK: - Native Window & Task Scroll State Persistence
+
+public struct SavedWindowFrame: Codable, Equatable, Sendable {
+  public var x: Double
+  public var y: Double
+  public var width: Double
+  public var height: Double
+
+  public init(x: Double, y: Double, width: Double, height: Double) {
+    self.x = x
+    self.y = y
+    self.width = width
+    self.height = height
+  }
+}
+
+public struct SavedScrollPosition: Codable, Equatable, Sendable {
+  public var anchorMessageID: String
+  public var scrollFraction: Double
+  public var updatedAt: Date
+
+  public init(anchorMessageID: String, scrollFraction: Double, updatedAt: Date = Date()) {
+    self.anchorMessageID = anchorMessageID
+    self.scrollFraction = scrollFraction
+    self.updatedAt = updatedAt
+  }
+}
+
+public struct NativeUIState: Codable, Equatable, Sendable {
+  public var windowFrame: SavedWindowFrame?
+  public var lastWorkspacePath: String?
+  public var lastTaskID: String?
+  public var lastTaskSource: TaskSource?
+  public var scrollPositions: [String: SavedScrollPosition]
+
+  public init(
+    windowFrame: SavedWindowFrame? = nil,
+    lastWorkspacePath: String? = nil,
+    lastTaskID: String? = nil,
+    lastTaskSource: TaskSource? = nil,
+    scrollPositions: [String: SavedScrollPosition] = [:]
+  ) {
+    self.windowFrame = windowFrame
+    self.lastWorkspacePath = lastWorkspacePath
+    self.lastTaskID = lastTaskID
+    self.lastTaskSource = lastTaskSource
+    self.scrollPositions = scrollPositions
+  }
+}
+
+/// Persists window size/location, last active task, and per-task scroll anchors under
+/// `~/.zcode/native/ui-state.json` (never touching upstream `~/.zcode/v2/` or `cli/db`).
+public final class NativeUIStateStore: Sendable {
+  private let url: URL
+  private let maxScrollEntries: Int
+
+  public init(url: URL = ZCodeStoragePaths.nativeUIStateURL, maxScrollEntries: Int = 50) {
+    self.url = url
+    self.maxScrollEntries = max(1, maxScrollEntries)
+  }
+
+  public func load() -> NativeUIState {
+    guard let data = try? Data(contentsOf: url) else {
+      return NativeUIState()
+    }
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    return (try? decoder.decode(NativeUIState.self, from: data)) ?? NativeUIState()
+  }
+
+  public func save(_ state: NativeUIState) {
+    var trimmed = state
+    if trimmed.scrollPositions.count > maxScrollEntries {
+      let sortedKeys = trimmed.scrollPositions
+        .sorted { $0.value.updatedAt > $1.value.updatedAt }
+        .prefix(maxScrollEntries)
+        .map(\.key)
+      let keep = Set(sortedKeys)
+      trimmed.scrollPositions = trimmed.scrollPositions.filter { keep.contains($0.key) }
+    }
+
+    let dir = url.deletingLastPathComponent()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    encoder.dateEncodingStrategy = .iso8601
+    if let data = try? encoder.encode(trimmed) {
+      try? data.write(to: url, options: .atomic)
+    }
   }
 }

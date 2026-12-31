@@ -142,6 +142,15 @@ private struct MessageTimelineView: View {
               isStreamingActive: streamingBuffer.isActive,
               streamingTextLength: streamingBuffer.text.count
             )
+            if let restore = viewModel.pendingScrollRestore, !viewModel.messages.isEmpty {
+              DispatchQueue.main.async {
+                proxy.scrollTo(restore.anchorMessageID, anchor: .top)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                  scrollController.scrub(to: CGFloat(restore.scrollFraction))
+                  viewModel.pendingScrollRestore = nil
+                }
+              }
+            }
           }
           .onChange(of: viewModel.messages.map(\.id)) { _, _ in
             scrollController.syncMessages(
@@ -149,7 +158,15 @@ private struct MessageTimelineView: View {
               isStreamingActive: streamingBuffer.isActive,
               streamingTextLength: streamingBuffer.text.count
             )
-            if viewModel.pendingScrollToMessageID == nil {
+            if let restore = viewModel.pendingScrollRestore, !viewModel.messages.isEmpty {
+              DispatchQueue.main.async {
+                proxy.scrollTo(restore.anchorMessageID, anchor: .top)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                  scrollController.scrub(to: CGFloat(restore.scrollFraction))
+                  viewModel.pendingScrollRestore = nil
+                }
+              }
+            } else if viewModel.pendingScrollToMessageID == nil {
               if streamingBuffer.isActive {
                 withAnimation(.easeOut(duration: 0.14)) {
                   proxy.scrollTo("streaming-active-turn", anchor: .bottom)
@@ -160,6 +177,9 @@ private struct MessageTimelineView: View {
                 }
               }
             }
+          }
+          .onChange(of: scrollController.model.scrollFraction) { _, _ in
+            viewModel.scheduleScrollPositionSave()
           }
           .onChange(of: streamingBuffer.isActive) { _, active in
             scrollController.syncMessages(

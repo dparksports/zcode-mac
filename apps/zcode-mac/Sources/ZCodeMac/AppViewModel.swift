@@ -307,10 +307,15 @@ public final class AppViewModel {
   public var activeSearchHitIndex: Int = 0
   public var highlightedSearchMessageID: String?
   public var pendingScrollToMessageID: String?
+  public var pendingScrollRestore: SavedScrollPosition?
   public var isSearchingConversations: Bool = false
   public var didFallbackToSemanticSearch: Bool = false
   private var conversationSearchTask: Task<Void, Never>?
   private var highlightClearTask: Task<Void, Never>?
+  private let uiStateStore = NativeUIStateStore()
+  @ObservationIgnored private var uiState = NativeUIState()
+  @ObservationIgnored private var uiStateSaveTask: Task<Void, Never>?
+  @ObservationIgnored private var terminateObserverToken: NSObjectProtocol?
   private var activeResumedSubagentTasks: [String: Task<Void, Never>] = [:]
   private var activeNativeSessionID: String = "native_\(UUID().uuidString)"
   /// Pinned workspace path for the active conversation so browsing/switching folders never redirects relative tool writes.
@@ -545,7 +550,9 @@ private final class SessionRuntime {
     refreshRemoteControlPairingURL()
 
     nativeSessionStore.reconcileStaleRunningSubagents()
+    self.uiState = uiStateStore.load()
     reloadFromDisk()
+    restoreLastSessionFromUIState()
     reloadCapabilities()
     refreshMarketplaceOnline(silent: true)
     startAutomationScheduler()
@@ -553,6 +560,122 @@ private final class SessionRuntime {
       refreshCodingPlanQuota(force: false)
     }
     prewarmRuntimeConnection()
+
+    terminateObserverToken = NotificationCenter.default.addObserver(
+      forName: NSApplication.willTerminateNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in
+        self?.flushUIStateOnTerminate()
+      }
+    }
+  }
+
+  public var savedWindowFrame: SavedWindowFrame? {
+    uiState.windowFrame
+  }
+
+  public func saveWindowFrame(_ frame: SavedWindowFrame, immediate: Bool = false) {
+    uiState.windowFrame = frame
+    if immediate {
+      uiStateSaveTask?.cancel()
+      uiStateSaveTask = nil
+      uiStateStore.save(uiState)
+    } else {
+      scheduleUIStateSave()
+    }
+  }
+
+  public func scheduleScrollPositionSave() {
+    guard !messages.isEmpty, pendingScrollRestore == nil else { return }
+    let taskKey = selectedTaskID ?? activeNativeSessionID
+    let fraction = Double(scrollController.model.scrollFraction)
+    let anchor = scrollController.hitTestEntryID(atNormalizedY: CGFloat(fraction)) ?? messages.last?.id ?? ""
+    guard !anchor.isEmpty else { return }
+    uiState.scrollPositions[taskKey] = SavedScrollPosition(
+      anchorMessageID: anchor,
+      scrollFraction: fraction
+    )
+    scheduleUIStateSave()
+  }
+
+  private func scheduleUIStateSave() {
+    uiStateSaveTask?.cancel()
+    uiStateSaveTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(350))
+      guard !Task.isCancelled, let self else { return }
+      self.uiStateStore.save(self.uiState)
+    }
+  }
+
+  private func flushUIStateOnTerminate() {
+    uiStateSaveTask?.cancel()
+    uiStateSaveTask = nil
+    if !messages.isEmpty {
+      let taskKey = selectedTaskID ?? activeNativeSessionID
+      let fraction = Double(scrollController.model.scrollFraction)
+      let anchor = scrollController.hitTestEntryID(atNormalizedY: CGFloat(fraction)) ?? messages.last?.id ?? ""
+      if !anchor.isEmpty {
+        uiState.scrollPositions[taskKey] = SavedScrollPosition(
+          anchorMessageID: anchor,
+          scrollFraction: fraction
+        )
+      }
+    }
+    if let mainWindow = NSApplication.shared.mainWindow ?? NSApplication.shared.windows.first(where: { $0.isVisible }) {
+      let f = mainWindow.frame
+      uiState.windowFrame = SavedWindowFrame(x: f.origin.x, y: f.origin.y, width: f.size.width, height: f.size.height)
+    }
+    uiStateStore.save(uiState)
+  }
+
+  private func persistDepartingScrollPosition() {
+    guard !messages.isEmpty else { return }
+    let taskKey = selectedTaskID ?? activeNativeSessionID
+    let fraction = Double(scrollController.model.scrollFraction)
+    let anchor = scrollController.hitTestEntryID(atNormalizedY: CGFloat(fraction)) ?? messages.last?.id ?? ""
+    guard !anchor.isEmpty else { return }
+    uiState.scrollPositions[taskKey] = SavedScrollPosition(
+      anchorMessageID: anchor,
+      scrollFraction: fraction
+    )
+  }
+
+  private func restoreLastSessionFromUIState() {
+    guard let lastTaskID = uiState.lastTaskID, !lastTaskID.isEmpty else { return }
+
+    let fromCurrent = tasks.first(where: { $0.id == lastTaskID })
+    let fromWorkspaces = tasksByWorkspace.values
+      .first(where: { list in list.contains(where: { $0.id == lastTaskID }) })?
+      .first(where: { $0.id == lastTaskID })
+    let fromNativeSessions = nativeSessionStore
+      .loadSessions(workspacePath: nil, limit: 100)
+      .first(where: { $0.id == lastTaskID })
+
+    let targetTask: TaskRecord? = fromCurrent ?? fromWorkspaces ?? fromNativeSessions ?? {
+      guard let source = uiState.lastTaskSource,
+            let workspace = uiState.lastWorkspacePath,
+            !workspace.isEmpty else {
+        return nil
+      }
+      return TaskRecord(
+        id: lastTaskID,
+        workspacePath: workspace,
+        title: "Restored Session",
+        status: "idle",
+        mode: interactionMode.rawValue,
+        model: directModel,
+        provider: directProvider.rawValue,
+        pinned: false,
+        archived: false,
+        updatedAt: Date(),
+        source: source
+      )
+    }()
+
+    guard let targetTask else { return }
+    selectTask(targetTask)
   }
 
   // MARK: - User Account, Appearance, In-App Settings, Plugins, Automations & Memory
@@ -1838,8 +1961,10 @@ private final class SessionRuntime {
   }
 
   public func startNewConversation() {
+    persistDepartingScrollPosition()
     detachActiveSessionIfRunning()
     selectedTaskID = nil
+    pendingScrollRestore = nil
     subagentRuns = []
     activeNativeSessionID = "native_\(UUID().uuidString)"
     activeSessionWorkspacePath = selectedWorkspacePath
@@ -1850,6 +1975,10 @@ private final class SessionRuntime {
     loopDetectedNotice = nil
     activeSection = .chat
     scrollController.resetAndSeed(messages: [], isStreamingActive: false, streamingTextLength: 0)
+    uiState.lastTaskID = nil
+    uiState.lastTaskSource = nil
+    uiState.lastWorkspacePath = selectedWorkspacePath
+    scheduleUIStateSave()
     syncRunningSessionIDs()
   }
 
@@ -1858,8 +1987,10 @@ private final class SessionRuntime {
       activeSection = .chat
       return
     }
+    persistDepartingScrollPosition()
     detachActiveSessionIfRunning()
     selectedTaskID = task.id
+    pendingScrollRestore = uiState.scrollPositions[task.id]
     activeSessionWorkspacePath = task.workspacePath
     if task.workspacePath != selectedWorkspacePath && FileManager.default.fileExists(atPath: task.workspacePath) {
       selectedWorkspacePath = task.workspacePath
@@ -1906,6 +2037,10 @@ private final class SessionRuntime {
       isStreamingActive: streamingBuffer.isActive,
       streamingTextLength: streamingBuffer.text.count
     )
+    uiState.lastTaskID = task.id
+    uiState.lastTaskSource = task.source
+    uiState.lastWorkspacePath = task.workspacePath
+    scheduleUIStateSave()
     syncRunningSessionIDs()
   }
 

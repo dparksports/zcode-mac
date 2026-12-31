@@ -2286,6 +2286,38 @@ struct ZCodeCoreTests {
     #expect(fallbackOutcome.hits.first?.messageID == m1.id)
     #expect(!(fallbackOutcome.hits.first?.matchedTerms.isEmpty ?? true))
   }
+
+  @Test("NativeUIStateStore persists window frame, last task, and caps scroll positions")
+  func testNativeUIStateStoreRoundTrip() throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("zcode-ui-state-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let store = NativeUIStateStore(
+      url: tmpDir.appendingPathComponent("ui-state.json"),
+      maxScrollEntries: 2
+    )
+    var state = NativeUIState(
+      windowFrame: SavedWindowFrame(x: 120, y: 80, width: 1440, height: 900),
+      lastWorkspacePath: "/tmp/project",
+      lastTaskID: "task-2",
+      lastTaskSource: .native
+    )
+    state.scrollPositions["task-1"] = SavedScrollPosition(anchorMessageID: "m1", scrollFraction: 0.25, updatedAt: Date(timeIntervalSince1970: 100))
+    state.scrollPositions["task-2"] = SavedScrollPosition(anchorMessageID: "m5", scrollFraction: 0.62, updatedAt: Date(timeIntervalSince1970: 200))
+    state.scrollPositions["task-3"] = SavedScrollPosition(anchorMessageID: "m9", scrollFraction: 0.90, updatedAt: Date(timeIntervalSince1970: 300))
+    store.save(state)
+
+    let loaded = store.load()
+    #expect(loaded.windowFrame == SavedWindowFrame(x: 120, y: 80, width: 1440, height: 900))
+    #expect(loaded.lastWorkspacePath == "/tmp/project")
+    #expect(loaded.lastTaskID == "task-2")
+    #expect(loaded.lastTaskSource == .native)
+    #expect(loaded.scrollPositions.count == 2)
+    #expect(loaded.scrollPositions["task-1"] == nil)
+    #expect(loaded.scrollPositions["task-2"]?.anchorMessageID == "m5")
+    #expect(loaded.scrollPositions["task-3"]?.scrollFraction == 0.90)
+  }
 }
 
 private actor ActorCounter {
