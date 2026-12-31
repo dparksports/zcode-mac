@@ -1562,6 +1562,8 @@ private struct AssistantTurnView: View {
   let wasInterrupted: Bool
   let compactedPlaceholder: Bool
   let activeTools: [StreamingToolStatus]
+  @Environment(\.zcodeSearchHighlightTerms) private var searchHighlightTerms
+  @Environment(\.colorScheme) private var colorScheme
   let workspacePath: String
   var speechOutput: NativeSpeechOutputService? = nil
   var onFork: (() -> Void)? = nil
@@ -1569,11 +1571,41 @@ private struct AssistantTurnView: View {
 
   private let renderState = MessageRenderState()
 
+  private func traceMatchesSearch(_ trace: [AssistantTurnSegment], terms: [String]) -> Bool {
+    guard !terms.isEmpty else { return false }
+    for seg in trace {
+      switch seg {
+      case .thought(_, let thoughtText, _):
+        if terms.contains(where: { thoughtText.localizedCaseInsensitiveContains($0) }) {
+          return true
+        }
+      case .text(_, let content):
+        if terms.contains(where: { content.localizedCaseInsensitiveContains($0) }) {
+          return true
+        }
+      case .toolGroup(_, _, let tools):
+        if tools.contains(where: { tool in
+          terms.contains(where: { tool.summary.localizedCaseInsensitiveContains($0) || tool.toolName.localizedCaseInsensitiveContains($0) })
+        }) {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  private func rawMarkdownText(_ source: String) -> Text {
+    if searchHighlightTerms.isEmpty {
+      return Text(source)
+    }
+    return Text(ZCodeTheme.highlightedAttributedString(source, terms: searchHighlightTerms, scheme: colorScheme))
+  }
+
   var body: some View {
     @Bindable var state = renderState
     let split = AssistantTurnSegment.splitTraceAndFinalAnswer(segments)
     let hasTrace = !split.trace.isEmpty || !activeTools.isEmpty
-    let defaultTraceOpen = isStreaming || (split.finalText == nil && !wasInterrupted)
+    let defaultTraceOpen = isStreaming || (split.finalText == nil && !wasInterrupted) || traceMatchesSearch(split.trace, terms: searchHighlightTerms)
     let isTraceOpen = state.manualWorkTraceExpanded ?? defaultTraceOpen
     let showHeader = isStreaming || hasTrace || completedDurationMs != nil || wasInterrupted
     let rawSource = fallbackText.isEmpty ? (split.finalText ?? "") : fallbackText
@@ -1644,7 +1676,7 @@ private struct AssistantTurnView: View {
 
             case .text(_, let content):
               if state.showRawMarkdown {
-                Text(content)
+                rawMarkdownText(content)
                   .font(.system(size: 12, design: .monospaced))
                   .textSelection(.enabled)
                   .fixedSize(horizontal: false, vertical: true)
@@ -1681,7 +1713,7 @@ private struct AssistantTurnView: View {
 
       if let finalAnswer = split.finalText, !finalAnswer.isEmpty {
         if state.showRawMarkdown {
-          Text(finalAnswer)
+          rawMarkdownText(finalAnswer)
             .font(.system(size: 12, design: .monospaced))
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
@@ -1690,7 +1722,7 @@ private struct AssistantTurnView: View {
         }
       } else if !hasTrace && !fallbackText.isEmpty {
         if state.showRawMarkdown {
-          Text(fallbackText)
+          rawMarkdownText(fallbackText)
             .font(.system(size: 12, design: .monospaced))
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
@@ -1917,6 +1949,8 @@ private final class ThoughtRowState {
 }
 
 private struct ThoughtSegmentRow: View {
+  @Environment(\.zcodeSearchHighlightTerms) private var searchHighlightTerms
+  @Environment(\.colorScheme) private var colorScheme
   let text: String
   let durationSeconds: Double
   let isThinking: Bool
@@ -1924,6 +1958,8 @@ private struct ThoughtSegmentRow: View {
 
   var body: some View {
     @Bindable var row = state
+    let matchesSearch = searchHighlightTerms.contains { text.localizedCaseInsensitiveContains($0) }
+    let isExpanded = row.isExpanded || matchesSearch
     VStack(alignment: .leading, spacing: 6) {
       Button {
         row.isExpanded.toggle()
@@ -1941,7 +1977,7 @@ private struct ThoughtSegmentRow: View {
               .foregroundStyle(.tertiary)
               .monospacedDigit()
           }
-          if row.isExpanded {
+          if isExpanded {
             Image(systemName: "chevron.down")
               .font(.system(size: 9.5, weight: .semibold))
               .foregroundStyle(.tertiary)
@@ -1952,10 +1988,16 @@ private struct ThoughtSegmentRow: View {
       }
       .buttonStyle(.plain)
 
-      if row.isExpanded {
-        Text(text)
-          .font(.system(size: 11.5))
-          .foregroundStyle(.secondary)
+      if isExpanded {
+        Group {
+          if searchHighlightTerms.isEmpty {
+            Text(text)
+          } else {
+            Text(ZCodeTheme.highlightedAttributedString(text, terms: searchHighlightTerms, scheme: colorScheme))
+          }
+        }
+        .font(.system(size: 11.5))
+        .foregroundStyle(.secondary)
           .textSelection(.enabled)
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(10)
@@ -2462,6 +2504,13 @@ private struct ContextUsagePopoverView: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(Capsule().fill(Color.green.opacity(0.14)))
+        } else {
+          Text("Standard")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color.primary.opacity(0.08)))
         }
       }
 
@@ -2479,23 +2528,25 @@ private struct ContextUsagePopoverView: View {
           Text(String(format: "%.1f%%", viewModel.contextUsage.cacheHitRate * 100))
             .monospacedDigit()
         }
-        GridRow {
-          Text("Compaction Saved").foregroundStyle(.secondary)
-          Text(ByteFormatter.format(viewModel.contextUsage.totalBytesSaved))
-            .foregroundStyle(.green)
-            .monospacedDigit()
-        }
-        GridRow {
-          Text("Est. Tokens Saved").foregroundStyle(.secondary)
-          HStack(spacing: 5) {
-            Text(ByteFormatter.formatTokens(viewModel.contextUsage.estimatedTokensSaved))
+        if viewModel.preferences.tokenOptimizationMode == .saver {
+          GridRow {
+            Text("Compaction Saved").foregroundStyle(.secondary)
+            Text(ByteFormatter.format(viewModel.contextUsage.totalBytesSaved))
               .foregroundStyle(.green)
-              .fontWeight(.semibold)
               .monospacedDigit()
-            if viewModel.contextUsage.estimatedSavingsRatio > 0.01 {
-              Text(String(format: "(%.0f%%)", viewModel.contextUsage.estimatedSavingsRatio * 100))
+          }
+          GridRow {
+            Text("Est. Tokens Saved").foregroundStyle(.secondary)
+            HStack(spacing: 5) {
+              Text(ByteFormatter.formatTokens(viewModel.contextUsage.estimatedTokensSaved))
                 .foregroundStyle(.green)
+                .fontWeight(.semibold)
                 .monospacedDigit()
+              if viewModel.contextUsage.estimatedSavingsRatio > 0.01 {
+                Text(String(format: "(%.0f%%)", viewModel.contextUsage.estimatedSavingsRatio * 100))
+                  .foregroundStyle(.green)
+                  .monospacedDigit()
+              }
             }
           }
         }
@@ -2516,7 +2567,7 @@ private struct ContextUsagePopoverView: View {
           .buttonStyle(.borderedProminent)
           .controlSize(.small)
         }
-      } else {
+      } else if viewModel.preferences.tokenOptimizationMode == .saver {
         Divider()
         HStack {
           Text("5-min TTL microcompact")
@@ -2528,6 +2579,12 @@ private struct ContextUsagePopoverView: View {
           }
           .controlSize(.small)
         }
+      } else {
+        Divider()
+        Text("Standard mode (4.2.0 baseline) — switch to Token Saver for compaction & outlining.")
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
       }
     }
     .padding(14)

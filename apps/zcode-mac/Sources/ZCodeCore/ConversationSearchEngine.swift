@@ -100,6 +100,7 @@ public enum ConversationSearchEngine {
     ["release", "dmg", "build", "sign", "codesign", "commit", "push", "tag", "version"],
     ["theme", "color", "dark", "light", "ivory", "titanium", "ui", "ux", "icon"],
     ["browser", "web", "fetch", "url", "tab", "safari", "brave", "chrome", "extension"],
+    ["speaker", "speak", "speech", "voice", "audio", "microphone", "dictation", "tts"],
   ]
 
   public static func searchInMessages(
@@ -406,7 +407,6 @@ public enum ConversationSearchEngine {
 
     let docTokens = Array(Set(tokenize(body)))
     guard !docTokens.isEmpty else { return nil }
-    let docStems = Set(docTokens.map(stem))
 
     var totalScore = 0.0
     var matchedTermsCount = 0
@@ -429,10 +429,11 @@ public enum ConversationSearchEngine {
         continue
       }
 
-      if docStems.contains(qStem), let matchToken = docTokens.first(where: { stem($0) == qStem }) {
+      let stemMatches = docTokens.filter { stem($0) == qStem }
+      if !stemMatches.isEmpty, let matchToken = stemMatches.first {
         totalScore += 0.86
         matchedTermsCount += 1
-        collectedTerms.append(matchToken)
+        collectedTerms.append(contentsOf: stemMatches)
         if bestAnchorScore < 0.86 {
           bestAnchor = matchToken
           bestAnchorScore = 0.86
@@ -443,10 +444,12 @@ public enum ConversationSearchEngine {
       // Check domain concept expansion or NLEmbedding cosine similarity
       var bestSim = 0.0
       var bestDocWord: String?
+      var allSemanticWords: [String] = []
 
       for dTok in docTokens {
         if expandedConcepts.contains(dTok) {
           let sim = 0.76
+          allSemanticWords.append(dTok)
           if sim > bestSim {
             bestSim = sim
             bestDocWord = dTok
@@ -459,6 +462,9 @@ public enum ConversationSearchEngine {
           // NLEmbedding cosine distance is in [0, 2]; < 0.85 indicates meaningful semantic proximity
           if dist.isFinite && dist < 0.85 {
             let sim = max(0, 1.0 - dist)
+            if sim >= 0.32 {
+              allSemanticWords.append(dTok)
+            }
             if sim > bestSim {
               bestSim = sim
               bestDocWord = dTok
@@ -468,9 +474,12 @@ public enum ConversationSearchEngine {
 
         if qTerm.count >= 4 && dTok.count >= 4 {
           let dice = trigramDice(qTerm, dTok)
-          if dice >= 0.45 && dice * 0.85 > bestSim {
-            bestSim = dice * 0.85
-            bestDocWord = dTok
+          if dice >= 0.45 {
+            allSemanticWords.append(dTok)
+            if dice * 0.85 > bestSim {
+              bestSim = dice * 0.85
+              bestDocWord = dTok
+            }
           }
         }
       }
@@ -478,7 +487,7 @@ public enum ConversationSearchEngine {
       if bestSim >= 0.32, let word = bestDocWord {
         totalScore += bestSim
         matchedTermsCount += 1
-        collectedTerms.append(word)
+        collectedTerms.append(contentsOf: allSemanticWords)
         if bestSim > bestAnchorScore {
           bestAnchorScore = bestSim
           bestAnchor = word

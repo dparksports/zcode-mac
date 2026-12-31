@@ -211,6 +211,7 @@ private struct CodeBlockCardView: View {
 }
 
 private struct MarkdownTableView: View {
+  @Environment(\.zcodeSearchHighlightTerms) private var searchHighlightTerms
   @Environment(\.colorScheme) private var colorScheme
   let headers: [String]
   let rows: [[String]]
@@ -220,9 +221,15 @@ private struct MarkdownTableView: View {
       Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
         GridRow {
           ForEach(Array(headers.enumerated()), id: \.offset) { _, header in
-            Text(header)
-              .font(.system(size: 12, weight: .semibold))
-              .foregroundStyle(ZCodeTheme.textPrimary(colorScheme))
+            Group {
+              if searchHighlightTerms.isEmpty {
+                Text(header)
+              } else {
+                Text(ZCodeTheme.highlightedAttributedString(header, terms: searchHighlightTerms, scheme: colorScheme))
+              }
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(ZCodeTheme.textPrimary(colorScheme))
           }
         }
         Divider()
@@ -230,10 +237,16 @@ private struct MarkdownTableView: View {
           GridRow {
             ForEach(0..<headers.count, id: \.self) { col in
               let cell = col < row.count ? row[col] : ""
-              Text(cell)
-                .font(.system(size: 12))
-                .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
-                .textSelection(.enabled)
+              Group {
+                if searchHighlightTerms.isEmpty {
+                  Text(cell)
+                } else {
+                  Text(ZCodeTheme.highlightedAttributedString(cell, terms: searchHighlightTerms, scheme: colorScheme))
+                }
+              }
+              .font(.system(size: 12))
+              .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
+              .textSelection(.enabled)
             }
           }
         }

@@ -2285,6 +2285,24 @@ struct ZCodeCoreTests {
     #expect(fallbackOutcome.usedSemanticFallback == true)
     #expect(fallbackOutcome.hits.first?.messageID == m1.id)
     #expect(!(fallbackOutcome.hits.first?.matchedTerms.isEmpty ?? true))
+
+    // Semantic search for "speaker" matches voice/speech/speaking and returns all matched tokens
+    let mVoice = ChatMessage(
+      role: .assistant,
+      text: "Added Voice Output and Speech Synthesis while speaking aloud."
+    )
+    let speakerHits = ConversationSearchEngine.searchInMessages(
+      [mVoice],
+      sessionID: "s2",
+      sessionTitle: "Voice",
+      workspacePath: "/tmp/ws",
+      source: .native,
+      query: "speaker",
+      mode: .semantic
+    )
+    #expect(speakerHits.count == 1)
+    let matchedLower = Set((speakerHits.first?.matchedTerms ?? []).map { $0.lowercased() })
+    #expect(matchedLower.contains("speaking") || matchedLower.contains("voice"))
   }
 
   @Test("NativeUIStateStore persists window frame, last task, and caps scroll positions")
@@ -2317,6 +2335,36 @@ struct ZCodeCoreTests {
     #expect(loaded.scrollPositions["task-1"] == nil)
     #expect(loaded.scrollPositions["task-2"]?.anchorMessageID == "m5")
     #expect(loaded.scrollPositions["task-3"]?.scrollFraction == 0.90)
+  }
+
+  @Test("Standard mode omits Token Saver snapshot and Outline tool while Saver mode includes them")
+  func testStandardModeExcludesTokenSaverFeatures() {
+    let snapshot = WorkspaceSnapshot(
+      workspacePath: "/tmp/demo",
+      gitBranch: "main",
+      dirtyFileCount: 0,
+      text: "Top-level: Sources, Tests"
+    )
+    let standardPrompt = NativePromptBuilder.buildSystemPrompt(
+      workspacePath: "/tmp/demo",
+      workspaceSnapshot: snapshot,
+      tokenMode: .standard
+    )
+    let saverPrompt = NativePromptBuilder.buildSystemPrompt(
+      workspacePath: "/tmp/demo",
+      workspaceSnapshot: snapshot,
+      tokenMode: .saver
+    )
+
+    #expect(!standardPrompt.contains("# workspaceLayout"))
+    #expect(!standardPrompt.contains("# Token & cache hygiene"))
+    #expect(saverPrompt.contains("# workspaceLayout"))
+    #expect(saverPrompt.contains("# Token & cache hygiene"))
+
+    let standardTools = NativeWorkspaceTools.definitions(for: .autonomous, tokenMode: .standard).map(\.name)
+    let saverTools = NativeWorkspaceTools.definitions(for: .autonomous, tokenMode: .saver).map(\.name)
+    #expect(!standardTools.contains("Outline"))
+    #expect(saverTools.contains("Outline"))
   }
 }
 

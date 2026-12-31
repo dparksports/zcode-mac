@@ -183,7 +183,7 @@ public enum NativePromptBuilder {
       )
     }
 
-    if let snapshot = workspaceSnapshot {
+    if tokenMode == .saver, let snapshot = workspaceSnapshot {
       parts.append("# workspaceLayout\n\(snapshot.text)")
     }
 
@@ -815,6 +815,7 @@ public enum NativeAgentEngine {
           }
           let tools = NativeWorkspaceTools.definitions(
             for: interactionMode,
+            tokenMode: tokenMode,
             includeAgentTool: allowSubagentSpawn,
             allowedToolNames: allowedToolNames
           )

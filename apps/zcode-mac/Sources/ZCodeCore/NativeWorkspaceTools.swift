@@ -199,16 +199,19 @@ public enum NativeWorkspaceTools {
     ".next", "target", "__pycache__", ".venv", ".e2e-cache", ".e2e-artifacts",
   ]
 
-  /// Returns tool definitions permitted for the active interaction mode.
+  /// Returns tool definitions permitted for the active interaction mode and token optimization mode.
   public static func definitions(
     for mode: AgentInteractionMode,
+    tokenMode: TokenOptimizationMode = .saver,
     includeAgentTool: Bool = false,
     allowedToolNames: Set<String>? = nil
   ) -> [NativeToolDefinition] {
-    let readOnlyTools: [NativeToolDefinition] = [
+    var readOnlyTools: [NativeToolDefinition] = [
       NativeToolDefinition(
         name: "Read",
-        description: "Read a file in the workspace. For text files, returns 1-based line numbers (use offset/limit as line range; prefer Outline first for large source files). For `.pdf` files, extracts embedded text via PDFKit with automatic on-device Vision OCR fallback for scanned pages (use offset as 1-based start page and limit as max pages). For image files (`.png`, `.jpg`, `.heic`, `.tiff`, `.webp`, `.bmp`, `.gif`), runs on-device Apple Vision OCR.",
+        description: tokenMode == .saver
+          ? "Read a file in the workspace. For text files, returns 1-based line numbers (use offset/limit as line range; prefer Outline first for large source files). For `.pdf` files, extracts embedded text via PDFKit with automatic on-device Vision OCR fallback for scanned pages (use offset as 1-based start page and limit as max pages). For image files (`.png`, `.jpg`, `.heic`, `.tiff`, `.webp`, `.bmp`, `.gif`), runs on-device Apple Vision OCR."
+          : "Read a file in the workspace. For text files, returns 1-based line numbers (use offset/limit as line range). For `.pdf` files, extracts embedded text via PDFKit with automatic on-device Vision OCR fallback for scanned pages (use offset as 1-based start page and limit as max pages). For image files (`.png`, `.jpg`, `.heic`, `.tiff`, `.webp`, `.bmp`, `.gif`), runs on-device Apple Vision OCR.",
         parametersSchema: [
           "type": .string("object"),
           "properties": .object([
@@ -341,6 +344,10 @@ public enum NativeWorkspaceTools {
       ],
       isReadOnly: false
     )
+
+    if tokenMode == .standard {
+      readOnlyTools.removeAll { $0.name == "Outline" }
+    }
 
     var result: [NativeToolDefinition]
     switch mode {
