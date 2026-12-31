@@ -174,11 +174,6 @@ private struct AboutZCodeMacView: View {
           .font(.system(size: 12.5, weight: .medium))
           .foregroundStyle(ZCodeTheme.textPrimary(colorScheme))
           .multilineTextAlignment(.center)
-
-        Text("Built by capable AI coding agents under the direction of Dan Park.")
-          .font(.system(size: 12))
-          .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
-          .multilineTextAlignment(.center)
       }
       .padding(.horizontal, 16)
       .padding(.vertical, 12)
