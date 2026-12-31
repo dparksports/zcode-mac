@@ -1430,7 +1430,6 @@ private final class SessionRuntime {
   /// Starts a fresh task under the unassigned **Tasks** category (`~/.zcode/workspace/default`)
   /// without registering that folder as a project.
   public func startNewUnassignedTask() {
-    cancelGeneration()
     let defaultURL = ZCodeStoragePaths.defaultWorkspaceURL.standardizedFileURL
     try? FileManager.default.createDirectory(at: defaultURL, withIntermediateDirectories: true)
     let std = defaultURL.path
@@ -1439,13 +1438,7 @@ private final class SessionRuntime {
     defaults.set(true, forKey: "zcode.mac.tasksSectionExpanded")
     refreshWorkspaceSnapshot()
     refreshWorkspaceFiles()
-    selectedTaskID = nil
-    subagentRuns = []
-    activeNativeSessionID = "native_\(UUID().uuidString)"
-    messages = []
-    contextUsage = ContextUsageState(contextWindow: DirectProviderKind.contextWindow(forModel: directModel))
-    statusBanner = nil
-    activeSection = .chat
+    startNewConversation()
     if showTerminal {
       restartTerminal()
     }
@@ -1535,6 +1528,9 @@ private final class SessionRuntime {
   public func selectWorkspace(_ path: String) {
     let std = URL(fileURLWithPath: path).standardizedFileURL.path
     selectedWorkspacePath = std
+    if selectedTaskID == nil && messages.isEmpty {
+      activeSessionWorkspacePath = std
+    }
     expandedProjectPaths.insert(std)
     reloadTasksForWorkspace(std)
     discoveredCLI = ZCodeCLIBridge.discoverEndpoint(workspacePath: std)
@@ -1670,20 +1666,13 @@ private final class SessionRuntime {
   }
 
   public func startNewTask(inWorkspace path: String) {
-    cancelGeneration()
     let std = URL(fileURLWithPath: path).standardizedFileURL.path
     if selectedWorkspacePath != std {
       selectWorkspace(std)
     } else {
       expandedProjectPaths.insert(std)
     }
-    selectedTaskID = nil
-    subagentRuns = []
-    activeNativeSessionID = "native_\(UUID().uuidString)"
-    messages = []
-    contextUsage = ContextUsageState(contextWindow: DirectProviderKind.contextWindow(forModel: directModel))
-    statusBanner = nil
-    activeSection = .chat
+    startNewConversation()
   }
 
   public func toggleProjectExpanded(_ path: String) {
@@ -2025,7 +2014,7 @@ private final class SessionRuntime {
     activeNativeSessionID = "native_\(UUID().uuidString)"
     activeSessionWorkspacePath = selectedWorkspacePath
     messages = []
-    contextUsage = ContextUsageState()
+    contextUsage = ContextUsageState(contextWindow: DirectProviderKind.contextWindow(forModel: directModel))
     statusBanner = nil
     turnLimitReachedTurns = nil
     loopDetectedNotice = nil
