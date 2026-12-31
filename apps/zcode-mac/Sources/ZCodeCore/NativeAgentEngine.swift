@@ -820,6 +820,8 @@ public enum NativeAgentEngine {
             allowedToolNames: allowedToolNames
           )
           let sharedPathLock = pathLock ?? WorkspacePathLock()
+          let readFileStateTracker = NativeReadFileStateTracker()
+          readFileStateTracker.seedFromHistory(history, workspacePath: workspacePath)
           let subagentLimiter = AsyncConcurrencyLimiter(maxConcurrent: maxConcurrentSubagents)
 
           var wireMessages: [AgentWireMessage] = history.compactMap { msg in
@@ -986,7 +988,8 @@ public enum NativeAgentEngine {
                       workspacePath: workspacePath,
                       interactionMode: interactionMode,
                       tokenMode: tokenMode,
-                      allowApprovedExternalPaths: allowExt
+                      allowApprovedExternalPaths: allowExt,
+                      readFileStateTracker: readFileStateTracker
                     )
                   }
                 }
@@ -995,7 +998,8 @@ public enum NativeAgentEngine {
                   workspacePath: workspacePath,
                   interactionMode: interactionMode,
                   tokenMode: tokenMode,
-                  allowApprovedExternalPaths: approvedExternalSnapshot.contains(req.id)
+                  allowApprovedExternalPaths: approvedExternalSnapshot.contains(req.id),
+                  readFileStateTracker: readFileStateTracker
                 )
               }
               for (callID, execResult) in executed {

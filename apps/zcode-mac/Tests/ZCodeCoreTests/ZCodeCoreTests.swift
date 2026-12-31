@@ -413,6 +413,10 @@ struct ZCodeCoreTests {
         Task {
           let turn = await counter.next()
           if turn == 1 {
+            continuation.yield(.toolCall(ToolCallRequest(id: "r1", name: "Read", argumentsJSON: #"{"path":"a.swift"}"#)))
+            continuation.yield(.toolCall(ToolCallRequest(id: "r2", name: "Read", argumentsJSON: #"{"path":"b.swift"}"#)))
+            continuation.yield(.completed(stopReason: "tool_use"))
+          } else if turn == 2 {
             continuation.yield(.textDelta("Updating both files in parallel."))
             continuation.yield(.toolCall(ToolCallRequest(id: "t1", name: "Edit", argumentsJSON: #"{"path":"a.swift","old_string":"= 1","new_string":"= 10"}"#)))
             continuation.yield(.toolCall(ToolCallRequest(id: "t2", name: "Edit", argumentsJSON: #"{"path":"b.swift","old_string":"= 2","new_string":"= 20"}"#)))
@@ -452,7 +456,7 @@ struct ZCodeCoreTests {
       }
     }
 
-    #expect(toolsObserved.count == 2)
+    #expect(toolsObserved.count == 4)
     #expect(finalText.contains("Done: updated a.swift and b.swift."))
     #expect((try String(contentsOf: tmp.appendingPathComponent("a.swift"), encoding: .utf8)).contains("= 10"))
     #expect((try String(contentsOf: tmp.appendingPathComponent("b.swift"), encoding: .utf8)).contains("= 20"))
@@ -2365,6 +2369,107 @@ struct ZCodeCoreTests {
     let saverTools = NativeWorkspaceTools.definitions(for: .autonomous, tokenMode: .saver).map(\.name)
     #expect(!standardTools.contains("Outline"))
     #expect(saverTools.contains("Outline"))
+  }
+
+  @Test("NativeEditMatcher provides 4.2.0 progressive matching, structured diff, stale guard, and encoding checks")
+  func testNativeEditMatcher420Parity() async throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("zcode-edit-parity-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    // 1. Curly quote normalization & preservation + CRLF preservation
+    let legalFile = tmpDir.appendingPathComponent("brief.md")
+    let initialLegal = "Line 1\r\nThe statute states \u{201C}Civ. Code § 1793.22(b)(4)\u{201D} applies.\r\nLine 3\r\n"
+    try initialLegal.write(to: legalFile, atomically: true, encoding: .utf8)
+
+    let tracker = NativeReadFileStateTracker()
+    // Must fail before Read
+    let editBeforeRead = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(
+        id: "e0",
+        name: "Edit",
+        argumentsJSON: #"{"path":"brief.md","old_string":"Line 1","new_string":"Line 1b"}"#
+      ),
+      workspacePath: tmpDir.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard,
+      readFileStateTracker: tracker
+    )
+    #expect(editBeforeRead.isError)
+    #expect(editBeforeRead.record.rawOutput.contains("not been read yet"))
+
+    // Read file -> records state
+    let readRes = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "r1", name: "Read", argumentsJSON: #"{"path":"brief.md"}"#),
+      workspacePath: tmpDir.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard,
+      readFileStateTracker: tracker
+    )
+    #expect(!readRes.isError)
+
+    // Edit using straight quotes against curly quotes in file -> succeeds, preserves curly quotes & CRLF, returns structured diff
+    let editRes = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(
+        id: "e1",
+        name: "Edit",
+        argumentsJSON: #"{"file_path":"brief.md","oldString":"\"Civ. Code § 1793.22(b)(4)\"","newString":"\"Civ. Code § 1793.22(b)(1)\""}"#
+      ),
+      workspacePath: tmpDir.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard,
+      readFileStateTracker: tracker
+    )
+    #expect(!editRes.isError)
+    #expect(editRes.record.rawOutput.contains("no need to Read it back"))
+    #expect(editRes.record.rawOutput.contains("@@ "))
+    let updatedOnDisk = try String(contentsOf: legalFile, encoding: .utf8)
+    #expect(updatedOnDisk.contains("\u{201C}Civ. Code § 1793.22(b)(1)\u{201D}"))
+    #expect(updatedOnDisk.contains("\r\n"))
+
+    // External modification triggers stale file guard
+    try (updatedOnDisk + "External line\r\n").write(to: legalFile, atomically: true, encoding: .utf8)
+    let staleRes = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(
+        id: "e2",
+        name: "Edit",
+        argumentsJSON: #"{"path":"brief.md","old_string":"Line 3","new_string":"Line 3b"}"#
+      ),
+      workspacePath: tmpDir.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard,
+      readFileStateTracker: tracker
+    )
+    #expect(staleRes.isError)
+    #expect(staleRes.record.rawOutput.contains("modified since read"))
+
+    // Notebook & binary guards
+    let nbFile = tmpDir.appendingPathComponent("analysis.ipynb")
+    try "{}".write(to: nbFile, atomically: true, encoding: .utf8)
+    let nbRes = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(
+        id: "e3",
+        name: "Edit",
+        argumentsJSON: #"{"path":"analysis.ipynb","old_string":"{}","new_string":"{\"cells\":[]}"}"#
+      ),
+      workspacePath: tmpDir.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard
+    )
+    #expect(nbRes.isError)
+    #expect(nbRes.record.rawOutput.contains("Jupyter Notebook"))
+
+    // Line-number prefix stripping + indentation-flexible match
+    let stripped = try NativeEditMatcher.applyEdit(
+      content: "func demo() {\n    let x = 1\n    return x\n}\n",
+      oldString: "   2 |     let x = 1\n   3 |     return x",
+      newString: "   2 |     let x = 2\n   3 |     return x",
+      replaceAll: false,
+      filePath: "demo.swift"
+    )
+    #expect(stripped.strategy == .lineNumberPrefixStripped)
+    #expect(stripped.updatedContent.contains("let x = 2"))
   }
 }
 

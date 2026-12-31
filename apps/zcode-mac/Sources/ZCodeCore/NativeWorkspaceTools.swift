@@ -532,7 +532,8 @@ public enum NativeWorkspaceTools {
     workspacePath: String,
     interactionMode: AgentInteractionMode,
     tokenMode: TokenOptimizationMode,
-    allowApprovedExternalPaths: Bool = false
+    allowApprovedExternalPaths: Bool = false,
+    readFileStateTracker: NativeReadFileStateTracker? = nil
   ) async -> NativeToolExecutionResult {
     let started = Date()
     let args = request.parsedArguments
@@ -540,7 +541,14 @@ public enum NativeWorkspaceTools {
 
     switch request.name {
     case "Read":
-      return runRead(args: args, workspacePath: workspacePath, tokenMode: tokenMode, allowOutside: allowOutside, started: started)
+      return runRead(
+        args: args,
+        workspacePath: workspacePath,
+        tokenMode: tokenMode,
+        allowOutside: allowOutside,
+        readFileStateTracker: readFileStateTracker,
+        started: started
+      )
     case "Outline":
       return runOutline(args: args, workspacePath: workspacePath, allowOutside: allowOutside, started: started)
     case "Glob":
@@ -559,14 +567,28 @@ public enum NativeWorkspaceTools {
       )
     case "Edit":
       guard interactionMode.allowsFileMutations else {
-        return errorResult(tool: "Edit", summary: (args["path"] as? String) ?? "", message: "Edit is disabled in \(interactionMode.displayName). Switch to Autonomous, Ask before changes, or Full access to modify files.", started: started)
+        let editPath = (args["path"] as? String) ?? (args["file_path"] as? String) ?? ""
+        return errorResult(tool: "Edit", summary: editPath, message: "Edit is disabled in \(interactionMode.displayName). Switch to Autonomous, Ask before changes, or Full access to modify files.", started: started)
       }
-      return runEdit(args: args, workspacePath: workspacePath, allowOutside: allowOutside, started: started)
+      return runEdit(
+        args: args,
+        workspacePath: workspacePath,
+        allowOutside: allowOutside,
+        readFileStateTracker: readFileStateTracker,
+        started: started
+      )
     case "Write":
       guard interactionMode.allowsFileMutations else {
-        return errorResult(tool: "Write", summary: (args["path"] as? String) ?? "", message: "Write is disabled in \(interactionMode.displayName). Switch to Autonomous, Ask before changes, or Full access to create/overwrite files.", started: started)
+        let writePath = (args["path"] as? String) ?? (args["file_path"] as? String) ?? ""
+        return errorResult(tool: "Write", summary: writePath, message: "Write is disabled in \(interactionMode.displayName). Switch to Autonomous, Ask before changes, or Full access to create/overwrite files.", started: started)
       }
-      return runWrite(args: args, workspacePath: workspacePath, allowOutside: allowOutside, started: started)
+      return runWrite(
+        args: args,
+        workspacePath: workspacePath,
+        allowOutside: allowOutside,
+        readFileStateTracker: readFileStateTracker,
+        started: started
+      )
     case "Bash":
       let command = ((args["command"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       guard !command.isEmpty else {
@@ -664,6 +686,7 @@ public enum NativeWorkspaceTools {
     workspacePath: String,
     tokenMode: TokenOptimizationMode,
     allowOutside: Bool,
+    readFileStateTracker: NativeReadFileStateTracker? = nil,
     started: Date
   ) -> NativeToolExecutionResult {
     let rawPath = (args["path"] as? String) ?? ""
@@ -693,6 +716,7 @@ public enum NativeWorkspaceTools {
       }
 
       let content = try String(contentsOf: url, encoding: .utf8)
+      readFileStateTracker?.recordRead(url: url, content: content)
       let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
       let hasExplicitOffset = args["offset"] != nil
       let hasExplicitLimit = args["limit"] != nil
@@ -1142,47 +1166,65 @@ public enum NativeWorkspaceTools {
     return (hits: hits, totalMatches: totalMatches)
   }
 
-  private static func runEdit(args: [String: Any], workspacePath: String, allowOutside: Bool, started: Date) -> NativeToolExecutionResult {
-    let rawPath = (args["path"] as? String) ?? ""
-    guard let oldStr = args["old_string"] as? String, !oldStr.isEmpty,
-      let newStr = args["new_string"] as? String
+  private static func runEdit(
+    args: [String: Any],
+    workspacePath: String,
+    allowOutside: Bool,
+    readFileStateTracker: NativeReadFileStateTracker? = nil,
+    started: Date
+  ) -> NativeToolExecutionResult {
+    let rawPath = (args["path"] as? String) ?? (args["file_path"] as? String) ?? ""
+    guard let oldStr = (args["old_string"] as? String) ?? (args["oldString"] as? String), !oldStr.isEmpty,
+      let newStr = (args["new_string"] as? String) ?? (args["newString"] as? String)
     else {
       return errorResult(tool: "Edit", summary: rawPath, message: "Missing required parameters: old_string and new_string.", started: started)
     }
-    let replaceAll = (args["replace_all"] as? Bool) ?? false
+    let replaceAll = (args["replace_all"] as? Bool) ?? (args["replaceAll"] as? Bool) ?? false
 
     do {
       let url = try resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: allowOutside)
-      let content = try String(contentsOf: url, encoding: .utf8)
-      var matchCount = 0
-      var searchRange = content.startIndex..<content.endIndex
-      while let found = content.range(of: oldStr, range: searchRange) {
-        matchCount += 1
-        searchRange = found.upperBound..<content.endIndex
-      }
-      if matchCount == 0 {
-        return errorResult(tool: "Edit", summary: rawPath, message: "old_string not found in \(rawPath).", started: started)
-      }
-      if matchCount > 1 && !replaceAll {
-        return errorResult(tool: "Edit", summary: rawPath, message: "old_string matched \(matchCount) times in \(rawPath). Provide more context or set replace_all: true.", started: started)
+      let content = try NativeEditMatcher.decodeEditableUTF8(at: url, rawPath: rawPath)
+
+      if let tracker = readFileStateTracker {
+        switch tracker.validateBeforeEdit(url: url, currentContent: content) {
+        case .ok:
+          break
+        case .notRead:
+          return errorResult(
+            tool: "Edit",
+            summary: rawPath,
+            message: "File has not been read yet. Read it first before writing to it.",
+            started: started
+          )
+        case .stale:
+          return errorResult(
+            tool: "Edit",
+            summary: rawPath,
+            message: "File has been modified since read, either by the user or by an external tool. Read it again before attempting to write it.",
+            started: started
+          )
+        }
       }
 
-      let updated: String
-      if replaceAll {
-        updated = content.replacingOccurrences(of: oldStr, with: newStr)
-      } else if let range = content.range(of: oldStr) {
-        updated = content.replacingCharacters(in: range, with: newStr)
-      } else {
-        updated = content
-      }
-      try updated.write(to: url, atomically: true, encoding: .utf8)
-      let deltaLines = newStr.split(separator: "\n", omittingEmptySubsequences: false).count
-        - oldStr.split(separator: "\n", omittingEmptySubsequences: false).count
-      let sign = deltaLines >= 0 ? "+\(deltaLines)" : "\(deltaLines)"
+      let match = try NativeEditMatcher.applyEdit(
+        content: content,
+        oldString: oldStr,
+        newString: newStr,
+        replaceAll: replaceAll,
+        filePath: rawPath
+      )
+      try match.updatedContent.write(to: url, atomically: true, encoding: .utf8)
+      readFileStateTracker?.recordWrite(url: url, content: match.updatedContent)
+
+      let sign = match.lineDelta >= 0 ? "+\(match.lineDelta)" : "\(match.lineDelta)"
+      let countLabel = match.replacementCount == 1 ? "1 replacement" : "\(match.replacementCount) replacements"
+      let strategyNote = match.strategy == .exact ? "" : " via \(match.strategy.rawValue)"
+      let header = "Updated \(rawPath) (\(countLabel), \(sign) lines\(strategyNote)).\(NativeEditMatcher.freshnessSuffix)"
+      let output = match.structuredDiff.isEmpty ? header : "\(header)\n\n\(match.structuredDiff)"
       return okResult(
         tool: "Edit",
         summary: rawPath,
-        raw: "Updated \(rawPath) (\(replaceAll ? "\(matchCount) replacements" : "1 replacement"), \(sign) lines).",
+        raw: output,
         started: started
       )
     } catch {
@@ -1190,8 +1232,14 @@ public enum NativeWorkspaceTools {
     }
   }
 
-  private static func runWrite(args: [String: Any], workspacePath: String, allowOutside: Bool, started: Date) -> NativeToolExecutionResult {
-    let rawPath = (args["path"] as? String) ?? ""
+  private static func runWrite(
+    args: [String: Any],
+    workspacePath: String,
+    allowOutside: Bool,
+    readFileStateTracker: NativeReadFileStateTracker? = nil,
+    started: Date
+  ) -> NativeToolExecutionResult {
+    let rawPath = (args["path"] as? String) ?? (args["file_path"] as? String) ?? ""
     guard let content = args["content"] as? String else {
       return errorResult(tool: "Write", summary: rawPath, message: "Missing required parameter: content.", started: started)
     }
@@ -1199,6 +1247,7 @@ public enum NativeWorkspaceTools {
       let url = try resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: allowOutside)
       try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
       try content.write(to: url, atomically: true, encoding: .utf8)
+      readFileStateTracker?.recordWrite(url: url, content: content)
       let lineCount = content.split(separator: "\n", omittingEmptySubsequences: false).count
       return okResult(
         tool: "Write",
