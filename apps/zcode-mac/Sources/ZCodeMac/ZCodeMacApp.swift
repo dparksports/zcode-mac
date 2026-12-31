@@ -100,6 +100,18 @@ struct ZCodeMacApp: App {
 
         Divider()
 
+        Button("Find in Chat…") {
+          viewModel.openConversationSearch(scope: .current)
+        }
+        .keyboardShortcut("f", modifiers: .command)
+
+        Button("Find in All Chats…") {
+          viewModel.openConversationSearch(scope: .all)
+        }
+        .keyboardShortcut("f", modifiers: [.command, .shift])
+
+        Divider()
+
         Button("Refresh Workspace & Telemetry") {
           viewModel.reloadFromDisk()
         }
@@ -262,6 +274,18 @@ struct RootWorkspaceView: View {
       }
 
       ToolbarItemGroup(placement: .primaryAction) {
+        Button {
+          if viewModel.isConversationSearchOpen {
+            viewModel.closeConversationSearch()
+          } else {
+            viewModel.openConversationSearch(scope: .current)
+          }
+        } label: {
+          Image(systemName: "magnifyingglass")
+            .foregroundStyle(viewModel.isConversationSearchOpen ? Color.accentColor : Color.secondary)
+        }
+        .help("Search Conversation (⌘F) · All Chats (⇧⌘F)")
+
         Button {
           let next: TokenOptimizationMode = viewModel.preferences.tokenOptimizationMode == .saver ? .standard : .saver
           viewModel.setTokenOptimizationMode(next)

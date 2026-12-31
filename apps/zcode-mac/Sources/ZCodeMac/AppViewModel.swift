@@ -298,6 +298,18 @@ public final class AppViewModel {
   public var subagentRuns: [SubagentRunRecord] = []
   public let subagentCancellationRegistry = SubagentCancellationRegistry()
   let scrollController = ConversationScrollController()
+  // Conversation Search (⌘F This Chat / ⇧⌘F All Chats)
+  public var isConversationSearchOpen: Bool = false
+  public var conversationSearchQuery: String = ""
+  public var conversationSearchMode: ConversationSearchMode = .keyword
+  public var conversationSearchScope: ConversationSearchScope = .current
+  public var conversationSearchHits: [ConversationSearchHit] = []
+  public var activeSearchHitIndex: Int = 0
+  public var highlightedSearchMessageID: String?
+  public var pendingScrollToMessageID: String?
+  public var isSearchingConversations: Bool = false
+  private var conversationSearchTask: Task<Void, Never>?
+  private var highlightClearTask: Task<Void, Never>?
   private var activeResumedSubagentTasks: [String: Task<Void, Never>] = [:]
   private var activeNativeSessionID: String = "native_\(UUID().uuidString)"
   /// Pinned workspace path for the active conversation so browsing/switching folders never redirects relative tool writes.
@@ -649,9 +661,140 @@ private final class SessionRuntime {
     messages = sliced
     activeSection = .chat
     expandedProjectPaths.insert(workspace)
+    scrollController.resetAndSeed(messages: sliced, isStreamingActive: false, streamingTextLength: 0)
     reloadFromDisk()
     reloadTasksForWorkspace(workspace)
     showTransientBanner("Forked conversation into a new session.")
+  }
+
+  public func openConversationSearch(scope: ConversationSearchScope = .current) {
+    activeSection = .chat
+    conversationSearchScope = scope
+    isConversationSearchOpen = true
+    if !conversationSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      scheduleConversationSearch()
+    }
+  }
+
+  public func closeConversationSearch() {
+    conversationSearchTask?.cancel()
+    conversationSearchTask = nil
+    isConversationSearchOpen = false
+    isSearchingConversations = false
+    highlightedSearchMessageID = nil
+  }
+
+  public func scheduleConversationSearch() {
+    conversationSearchTask?.cancel()
+    let query = conversationSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !query.isEmpty else {
+      conversationSearchHits = []
+      activeSearchHitIndex = 0
+      isSearchingConversations = false
+      return
+    }
+
+    let mode = conversationSearchMode
+    let scope = conversationSearchScope
+    let currentMessages = messages
+    let currentSessionID = activeNativeSessionID
+    let currentTitle = tasks.first(where: { $0.id == selectedTaskID })?.title ?? "Current Chat"
+    let currentWorkspace = effectiveConversationWorkspacePath
+    let nativeStoreRef = nativeSessionStore
+    let taskStoreRef = taskStore
+
+    isSearchingConversations = true
+    conversationSearchTask = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(140))
+      guard !Task.isCancelled else { return }
+
+      let hits: [ConversationSearchHit] = await Task.detached(priority: .userInitiated) {
+        switch scope {
+        case .current:
+          return ConversationSearchEngine.searchInMessages(
+            currentMessages,
+            sessionID: currentSessionID,
+            sessionTitle: currentTitle,
+            workspacePath: currentWorkspace,
+            source: .native,
+            query: query,
+            mode: mode,
+            limit: 60
+          )
+        case .all:
+          return ConversationSearchEngine.searchAllSessions(
+            nativeStore: nativeStoreRef,
+            taskStore: taskStoreRef,
+            activeSessionID: currentSessionID,
+            activeSessionTitle: currentTitle,
+            activeWorkspacePath: currentWorkspace,
+            activeMessages: currentMessages,
+            query: query,
+            mode: mode,
+            limit: 60
+          )
+        }
+      }.value
+
+      guard !Task.isCancelled else { return }
+      await MainActor.run {
+        guard let self else { return }
+        self.conversationSearchHits = hits
+        self.activeSearchHitIndex = 0
+        self.isSearchingConversations = false
+        if scope == .current, let first = hits.first {
+          self.jumpToSearchHit(first)
+        }
+      }
+    }
+  }
+
+  public func stepSearchHit(delta: Int) {
+    guard !conversationSearchHits.isEmpty else { return }
+    let count = conversationSearchHits.count
+    activeSearchHitIndex = (activeSearchHitIndex + delta + count) % count
+    jumpToSearchHit(conversationSearchHits[activeSearchHitIndex])
+  }
+
+  public func jumpToSearchHit(_ hit: ConversationSearchHit) {
+    if let idx = conversationSearchHits.firstIndex(of: hit) {
+      activeSearchHitIndex = idx
+    }
+    activeSection = .chat
+
+    if hit.sessionID != activeNativeSessionID && hit.sessionID != selectedTaskID {
+      let fromCurrent = tasks.first(where: { $0.id == hit.sessionID })
+      let fromWorkspaces = tasksByWorkspace.values.first(where: { list in
+        list.contains(where: { $0.id == hit.sessionID })
+      })?.first(where: { $0.id == hit.sessionID })
+      let matchedTask = fromCurrent ?? fromWorkspaces ?? TaskRecord(
+        id: hit.sessionID,
+        workspacePath: hit.workspacePath,
+        title: hit.sessionTitle,
+        status: "idle",
+        mode: interactionMode.rawValue,
+        model: directModel,
+        provider: directProvider.rawValue,
+        pinned: false,
+        archived: false,
+        updatedAt: hit.timestamp,
+        source: hit.source
+      )
+      selectTask(matchedTask)
+    }
+
+    pendingScrollToMessageID = hit.messageID
+    highlightedSearchMessageID = hit.messageID
+    highlightClearTask?.cancel()
+    highlightClearTask = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(3.0))
+      guard !Task.isCancelled else { return }
+      await MainActor.run {
+        if self?.highlightedSearchMessageID == hit.messageID {
+          self?.highlightedSearchMessageID = nil
+        }
+      }
+    }
   }
 
   public func showTransientBanner(_ text: String, isSuccess: Bool = true, durationSeconds: Double = 2.5) {
@@ -1951,6 +2094,7 @@ private final class SessionRuntime {
     let removedPrompt = messages[lastUserIndex].text.trimmingCharacters(in: .whitespacesAndNewlines)
 
     messages.removeSubrange(lastUserIndex..<messages.count)
+    scrollController.resetAndSeed(messages: messages, isStreamingActive: false, streamingTextLength: 0)
     pendingAuthPrompt = nil
     turnLimitReachedTurns = nil
     loopDetectedNotice = nil

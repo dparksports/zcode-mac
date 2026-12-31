@@ -5,10 +5,9 @@ import ZCodeCore
 
 // MARK: - Model
 
-/// Single source of truth for conversation vertical geometry.
-/// Maps message IDs indirectly to normalized `0...1` document ranges so
-/// expanding/collapsing `Worked for … ›` traces and streaming responses
-/// reposition every user-prompt pill without coupling views to text estimates.
+/// Single source of truth for conversation vertical geometry and minimap interaction state.
+/// Maps message IDs indirectly to normalized `0...1` document ranges so expanding/collapsing
+/// `Worked for … ›` traces and streaming responses reposition every marker cleanly.
 @MainActor
 @Observable
 final class ConversationLayoutModel {
@@ -35,6 +34,8 @@ final class ConversationLayoutModel {
   var scrollFraction: CGFloat = 1.0
   var viewportFraction: CGFloat = 1.0
   var canScroll: Bool = false
+  var isDragging: Bool = false
+  var isHovering: Bool = false
 
   @ObservationIgnored
   var orderedMeta: [EntryMeta] = []
@@ -128,14 +129,15 @@ final class ConversationLayoutModel {
 
 // MARK: - Controller
 
-/// Mediates between timeline row measurements, `NSScrollView` bounds/frame events,
-/// and `ConversationMinimapView` taps/drags so neither view couples directly to the other.
+/// Mediates between timeline row measurements, SwiftUI viewport geometry, optional
+/// `NSScrollView` fast-path scrubbing, and `ConversationMinimapView` taps/drags.
 @MainActor
 final class ConversationScrollController {
   let model = ConversationLayoutModel()
 
   private weak var scrollView: NSScrollView?
   private var onDocumentViewChanged: ((NSView?) -> Void)?
+  private var lastScrubbedTargetID: String?
 
   func setDocumentViewChangeHandler(_ handler: @escaping (NSView?) -> Void) {
     onDocumentViewChanged = handler
@@ -146,6 +148,8 @@ final class ConversationScrollController {
   func resetAndSeed(messages: [ChatMessage], isStreamingActive: Bool, streamingTextLength: Int) {
     model.measuredHeights.removeAll(keepingCapacity: true)
     model.scrollFraction = 1.0
+    model.isDragging = false
+    lastScrubbedTargetID = nil
     syncMessages(
       messages,
       isStreamingActive: isStreamingActive,
@@ -202,7 +206,30 @@ final class ConversationScrollController {
     }
     model.measuredHeights[id] = height
     model.recomputeLayout()
-    refreshViewportMetrics()
+  }
+
+  /// Pure-SwiftUI viewport geometry update driven by `"conversation-viewport"` coordinate space.
+  /// Works reliably on macOS 14+ across trackpad scrolling, `ScrollViewProxy.scrollTo`, and window resize.
+  func reportViewportGeometry(scrollOffsetY: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
+    guard viewportHeight > 0 else { return }
+    let effectiveContentHeight = max(contentHeight, model.computedDocumentHeight())
+    model.observedViewportHeight = viewportHeight
+    model.observedContentHeight = effectiveContentHeight
+
+    let maxOffset = max(0, effectiveContentHeight - viewportHeight)
+    let newCanScroll = maxOffset > 2
+    let newViewportFraction = max(0.06, min(1.0, viewportHeight / max(1, effectiveContentHeight)))
+    let newScrollFraction: CGFloat = newCanScroll
+      ? max(0.0, min(1.0, scrollOffsetY / maxOffset))
+      : 1.0
+
+    if model.canScroll != newCanScroll { model.canScroll = newCanScroll }
+    if abs(model.viewportFraction - newViewportFraction) > 0.002 {
+      model.viewportFraction = newViewportFraction
+    }
+    if !model.isDragging && abs(model.scrollFraction - newScrollFraction) > 0.001 {
+      model.scrollFraction = newScrollFraction
+    }
   }
 
   func attach(_ newScrollView: NSScrollView?) {
@@ -221,34 +248,21 @@ final class ConversationScrollController {
     let clipView = scrollView.contentView
     let visibleHeight = clipView.bounds.height
     let docHeight = docView.frame.height
-    guard visibleHeight > 0 else { return }
+    guard visibleHeight > 0, docHeight > 0 else { return }
 
-    model.observedViewportHeight = visibleHeight
-    model.observedContentHeight = max(docHeight, model.computedDocumentHeight())
-
-    let effectiveDocHeight = max(docHeight, model.computedDocumentHeight())
     let actualMaxOffset = max(0, docHeight - visibleHeight)
-    let newCanScroll = (effectiveDocHeight - visibleHeight) > 2
-    let newViewportFraction = max(0.06, min(1.0, visibleHeight / max(1, effectiveDocHeight)))
-
-    let newScrollFraction: CGFloat
+    let scrollY: CGFloat
     if actualMaxOffset > 2 {
       let rawY = clipView.bounds.origin.y
-      let normalized = docView.isFlipped ? (rawY / actualMaxOffset) : ((actualMaxOffset - rawY) / actualMaxOffset)
-      newScrollFraction = max(0.0, min(1.0, normalized))
-    } else if newCanScroll {
-      newScrollFraction = model.scrollFraction
+      scrollY = docView.isFlipped ? rawY : (actualMaxOffset - rawY)
     } else {
-      newScrollFraction = 1.0
+      scrollY = 0
     }
-
-    if model.canScroll != newCanScroll { model.canScroll = newCanScroll }
-    if abs(model.viewportFraction - newViewportFraction) > 0.002 {
-      model.viewportFraction = newViewportFraction
-    }
-    if abs(model.scrollFraction - newScrollFraction) > 0.001 {
-      model.scrollFraction = newScrollFraction
-    }
+    reportViewportGeometry(
+      scrollOffsetY: scrollY,
+      contentHeight: docHeight,
+      viewportHeight: visibleHeight
+    )
   }
 
   func hitTestEntryID(atNormalizedY normY: CGFloat) -> String? {
@@ -263,12 +277,10 @@ final class ConversationScrollController {
       }
     }
 
-    // Otherwise match the entry whose normalized range contains this coordinate
     if let match = entries.first(where: { clamped >= $0.startFraction && clamped <= $0.endFraction }) {
       return match.id
     }
 
-    // Closest entry center as fallback (e.g. clicking inside top/bottom padding)
     return entries.min(by: { a, b in
       let centerA = (a.startFraction + a.endFraction) * 0.5
       let centerB = (b.startFraction + b.endFraction) * 0.5
@@ -308,15 +320,23 @@ final class ConversationScrollController {
     let usableTrack = max(1, mapRect.height - lensHeight)
     let frac = max(0, min(1, (y - mapRect.minY - lensHeight * 0.5) / usableTrack))
     if !scrub(to: frac) {
-      handleTap(atY: y, mapRect: mapRect, scrollToID: scrollToID)
+      if let targetID = hitTestEntryID(atNormalizedY: frac), targetID != lastScrubbedTargetID {
+        lastScrubbedTargetID = targetID
+        scrollToID(targetID)
+      }
     }
+  }
+
+  func endDrag() {
+    model.isDragging = false
+    lastScrubbedTargetID = nil
   }
 }
 
-// MARK: - ScrollView Observer View
+// MARK: - Optional NSScrollView Fast-Path Observer
 
-/// Zero-dependency macOS 14+ observer attached inside `ScrollView` content
-/// to track live `NSScrollView` bounds and document height changes.
+/// Lightweight macOS 14+ observer attached inside `ScrollView` content to provide
+/// direct `NSScrollView` scrubbing when available (complementing pure-SwiftUI geometry).
 struct ConversationScrollObserver: NSViewRepresentable {
   let controller: ConversationScrollController
 
@@ -365,6 +385,7 @@ struct ConversationScrollObserver: NSViewRepresentable {
     private weak var observedScrollView: NSScrollView?
     private weak var observedDocumentView: NSView?
     private var boundsToken: NSObjectProtocol?
+    private var clipFrameToken: NSObjectProtocol?
     private var frameToken: NSObjectProtocol?
 
     init(controller: ConversationScrollController) {
@@ -391,7 +412,6 @@ struct ConversationScrollObserver: NSViewRepresentable {
     private func observe(_ scrollView: NSScrollView?) {
       guard observedScrollView !== scrollView else {
         observeDocumentView(scrollView?.documentView)
-        controller.refreshViewportMetrics()
         return
       }
       stopObserving()
@@ -405,8 +425,18 @@ struct ConversationScrollObserver: NSViewRepresentable {
       let controllerRef = controller
       let clipView = scrollView.contentView
       clipView.postsBoundsChangedNotifications = true
+      clipView.postsFrameChangedNotifications = true
       boundsToken = NotificationCenter.default.addObserver(
         forName: NSView.boundsDidChangeNotification,
+        object: clipView,
+        queue: .main
+      ) { [weak controllerRef] _ in
+        Task { @MainActor in
+          controllerRef?.refreshViewportMetrics()
+        }
+      }
+      clipFrameToken = NotificationCenter.default.addObserver(
+        forName: NSView.frameDidChangeNotification,
         object: clipView,
         queue: .main
       ) { [weak controllerRef] _ in
@@ -446,6 +476,10 @@ struct ConversationScrollObserver: NSViewRepresentable {
         NotificationCenter.default.removeObserver(boundsToken)
         self.boundsToken = nil
       }
+      if let clipFrameToken {
+        NotificationCenter.default.removeObserver(clipFrameToken)
+        self.clipFrameToken = nil
+      }
       if let frameToken {
         NotificationCenter.default.removeObserver(frameToken)
         self.frameToken = nil
@@ -458,13 +492,6 @@ struct ConversationScrollObserver: NSViewRepresentable {
 
 // MARK: - Minimap View (Pure Presentation)
 
-@MainActor
-@Observable
-private final class MinimapInteractionState {
-  var isDragging: Bool = false
-  var isHovering: Bool = false
-}
-
 /// Slim right-side conversation minimap inspired by `fastmark`'s `MinimapCanvasView`,
 /// replacing the standard vertical scrollbar via `ConversationLayoutModel` + `ConversationScrollController`.
 struct ConversationMinimapView: View {
@@ -472,11 +499,11 @@ struct ConversationMinimapView: View {
   let controller: ConversationScrollController
   let onSelectTarget: (String) -> Void
 
-  private let interactionState = MinimapInteractionState()
-
   var body: some View {
     let model = controller.model
     let items = model.entries
+    let isHovering = model.isHovering
+    let isDragging = model.isDragging
 
     GeometryReader { geo in
       let cardInsetX: CGFloat = 8
@@ -517,7 +544,7 @@ struct ConversationMinimapView: View {
             let pillRect = CGRect(x: innerX + innerW - pillW, y: y, width: pillW, height: pillH)
             ctx.fill(
               Path(roundedRect: pillRect, cornerRadius: 2.2),
-              with: .color(ZCodeTheme.minimapPromptMarker(colorScheme).opacity(interactionState.isHovering || interactionState.isDragging ? 0.90 : 0.72))
+              with: .color(ZCodeTheme.minimapPromptMarker(colorScheme).opacity(isHovering || isDragging ? 0.90 : 0.72))
             )
           } else {
             // Multi-line abstract prose silhouette sized by the row's real measured height
@@ -546,18 +573,18 @@ struct ConversationMinimapView: View {
           let lensColor = ZCodeTheme.minimapLens(colorScheme)
           ctx.fill(
             lensPath,
-            with: .color(lensColor.opacity(interactionState.isDragging ? 0.13 : (interactionState.isHovering ? 0.10 : 0.07)))
+            with: .color(lensColor.opacity(isDragging ? 0.14 : (isHovering ? 0.10 : 0.07)))
           )
           ctx.stroke(
             lensPath,
-            with: .color(lensColor.opacity(interactionState.isDragging ? 0.40 : 0.22)),
-            lineWidth: interactionState.isDragging ? 1.25 : 0.9
+            with: .color(lensColor.opacity(isDragging ? 0.42 : 0.24)),
+            lineWidth: isDragging ? 1.25 : 0.9
           )
         }
       }
       .contentShape(Rectangle())
       .onHover { hovering in
-        interactionState.isHovering = hovering
+        model.isHovering = hovering
       }
       .gesture(
         DragGesture(minimumDistance: 0)
@@ -567,7 +594,7 @@ struct ConversationMinimapView: View {
               value.location.y - value.startLocation.y
             )
             if distance > 4 {
-              interactionState.isDragging = true
+              model.isDragging = true
               controller.handleDrag(
                 atY: value.location.y,
                 mapRect: mapRect,
@@ -588,7 +615,7 @@ struct ConversationMinimapView: View {
                 scrollToID: onSelectTarget
               )
             }
-            interactionState.isDragging = false
+            controller.endDrag()
           }
       )
       .help("Click a prompt marker to jump, or drag to scroll")

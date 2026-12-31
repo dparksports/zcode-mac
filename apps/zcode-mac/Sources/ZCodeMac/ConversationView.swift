@@ -8,6 +8,10 @@ struct ConversationView: View {
 
   var body: some View {
     VStack(spacing: 0) {
+      if viewModel.isConversationSearchOpen {
+        ConversationSearchBarView(viewModel: viewModel)
+        Divider()
+      }
       MessageTimelineView(
         viewModel: viewModel,
         streamingBuffer: viewModel.streamingBuffer,
@@ -42,53 +46,94 @@ private struct MessageTimelineView: View {
     } else {
       ScrollViewReader { proxy in
         HStack(spacing: 0) {
-          ScrollView(.vertical, showsIndicators: false) {
-            LazyVStack(alignment: .leading, spacing: 22) {
-              let lastAssistantID = viewModel.messages.last(where: { $0.role == .assistant })?.id
-              ForEach(viewModel.messages) { msg in
-                MessageRowView(
-                  message: msg,
-                  workspacePath: viewModel.effectiveConversationWorkspacePath,
-                  speechOutput: viewModel.speechOutput,
-                  onFork: { viewModel.forkConversation(throughMessageID: msg.id) },
-                  onUndo: (msg.id == lastAssistantID && viewModel.canUndoTurn) ? { viewModel.undoLastTurn() } : nil
-                )
-                .id(msg.id)
-                .background(
-                  GeometryReader { rowGeo in
-                    Color.clear
-                      .onAppear {
-                        scrollController.reportRowHeight(id: msg.id, height: rowGeo.size.height)
-                      }
-                      .onChange(of: rowGeo.size.height) { _, newHeight in
-                        scrollController.reportRowHeight(id: msg.id, height: newHeight)
-                      }
-                  }
-                )
+          GeometryReader { viewportGeo in
+            ScrollView(.vertical, showsIndicators: false) {
+              LazyVStack(alignment: .leading, spacing: 22) {
+                let lastAssistantID = viewModel.messages.last(where: { $0.role == .assistant })?.id
+                ForEach(viewModel.messages) { msg in
+                  let isSearchMatch = viewModel.highlightedSearchMessageID == msg.id
+                  MessageRowView(
+                    message: msg,
+                    workspacePath: viewModel.effectiveConversationWorkspacePath,
+                    speechOutput: viewModel.speechOutput,
+                    onFork: { viewModel.forkConversation(throughMessageID: msg.id) },
+                    onUndo: (msg.id == lastAssistantID && viewModel.canUndoTurn) ? { viewModel.undoLastTurn() } : nil
+                  )
+                  .padding(isSearchMatch ? 6 : 0)
+                  .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                      .fill(isSearchMatch ? Color.accentColor.opacity(0.08) : Color.clear)
+                      .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                          .strokeBorder(isSearchMatch ? Color.accentColor.opacity(0.42) : Color.clear, lineWidth: 1.2)
+                      )
+                  )
+                  .animation(.easeInOut(duration: 0.2), value: isSearchMatch)
+                  .id(msg.id)
+                  .background(
+                    GeometryReader { rowGeo in
+                      Color.clear
+                        .onAppear {
+                          scrollController.reportRowHeight(id: msg.id, height: rowGeo.size.height)
+                        }
+                        .onChange(of: rowGeo.size.height) { _, newHeight in
+                          scrollController.reportRowHeight(id: msg.id, height: newHeight)
+                        }
+                    }
+                  )
+                }
+                if streamingBuffer.isActive {
+                  StreamingMessageRowView(
+                    buffer: streamingBuffer,
+                    workspacePath: viewModel.effectiveConversationWorkspacePath
+                  )
+                  .id("streaming-active-turn")
+                  .background(
+                    GeometryReader { rowGeo in
+                      Color.clear
+                        .onAppear {
+                          scrollController.reportRowHeight(id: "streaming-active-turn", height: rowGeo.size.height)
+                        }
+                        .onChange(of: rowGeo.size.height) { _, newHeight in
+                          scrollController.reportRowHeight(id: "streaming-active-turn", height: newHeight)
+                        }
+                    }
+                  )
+                }
               }
-              if streamingBuffer.isActive {
-                StreamingMessageRowView(
-                  buffer: streamingBuffer,
-                  workspacePath: viewModel.effectiveConversationWorkspacePath
-                )
-                .id("streaming-active-turn")
-                .background(
-                  GeometryReader { rowGeo in
-                    Color.clear
-                      .onAppear {
-                        scrollController.reportRowHeight(id: "streaming-active-turn", height: rowGeo.size.height)
-                      }
-                      .onChange(of: rowGeo.size.height) { _, newHeight in
-                        scrollController.reportRowHeight(id: "streaming-active-turn", height: newHeight)
-                      }
-                  }
-                )
-              }
+              .coordinateSpace(name: "conversation-doc")
+              .padding(.horizontal, 24)
+              .padding(.vertical, 20)
+              .background(
+                GeometryReader { docGeo in
+                  let frame = docGeo.frame(in: .named("conversation-viewport"))
+                  Color.clear
+                    .onAppear {
+                      scrollController.reportViewportGeometry(
+                        scrollOffsetY: -frame.minY,
+                        contentHeight: frame.height,
+                        viewportHeight: viewportGeo.size.height
+                      )
+                    }
+                    .onChange(of: frame) { _, newFrame in
+                      scrollController.reportViewportGeometry(
+                        scrollOffsetY: -newFrame.minY,
+                        contentHeight: newFrame.height,
+                        viewportHeight: viewportGeo.size.height
+                      )
+                    }
+                    .onChange(of: viewportGeo.size.height) { _, newViewportH in
+                      scrollController.reportViewportGeometry(
+                        scrollOffsetY: -frame.minY,
+                        contentHeight: frame.height,
+                        viewportHeight: newViewportH
+                      )
+                    }
+                }
+              )
+              .background(ConversationScrollObserver(controller: scrollController))
             }
-            .coordinateSpace(name: "conversation-doc")
-            .padding(.horizontal, 24)
-            .padding(.vertical, 20)
-            .background(ConversationScrollObserver(controller: scrollController))
+            .coordinateSpace(name: "conversation-viewport")
           }
           .onAppear {
             scrollController.syncMessages(
@@ -97,19 +142,21 @@ private struct MessageTimelineView: View {
               streamingTextLength: streamingBuffer.text.count
             )
           }
-          .onChange(of: viewModel.messages.count) { _, _ in
+          .onChange(of: viewModel.messages.map(\.id)) { _, _ in
             scrollController.syncMessages(
               viewModel.messages,
               isStreamingActive: streamingBuffer.isActive,
               streamingTextLength: streamingBuffer.text.count
             )
-            if streamingBuffer.isActive {
-              withAnimation(.easeOut(duration: 0.14)) {
-                proxy.scrollTo("streaming-active-turn", anchor: .bottom)
-              }
-            } else if let lastID = viewModel.messages.last?.id {
-              withAnimation(.easeOut(duration: 0.16)) {
-                proxy.scrollTo(lastID, anchor: .bottom)
+            if viewModel.pendingScrollToMessageID == nil {
+              if streamingBuffer.isActive {
+                withAnimation(.easeOut(duration: 0.14)) {
+                  proxy.scrollTo("streaming-active-turn", anchor: .bottom)
+                }
+              } else if let lastID = viewModel.messages.last?.id {
+                withAnimation(.easeOut(duration: 0.16)) {
+                  proxy.scrollTo(lastID, anchor: .bottom)
+                }
               }
             }
           }
@@ -125,12 +172,14 @@ private struct MessageTimelineView: View {
               }
             }
           }
-          .onChange(of: viewModel.messages.first?.id) { _, _ in
-            scrollController.syncMessages(
-              viewModel.messages,
-              isStreamingActive: streamingBuffer.isActive,
-              streamingTextLength: streamingBuffer.text.count
-            )
+          .onChange(of: viewModel.pendingScrollToMessageID) { _, targetID in
+            guard let targetID else { return }
+            DispatchQueue.main.async {
+              withAnimation(.easeOut(duration: 0.22)) {
+                proxy.scrollTo(targetID, anchor: .center)
+              }
+              viewModel.pendingScrollToMessageID = nil
+            }
           }
 
           if viewModel.messages.count >= 2 {

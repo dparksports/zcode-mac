@@ -2202,6 +2202,76 @@ struct ZCodeCoreTests {
     #expect(globCompacted.contains("capHit=true"))
     #expect(globCompacted.contains("nextOffset=10"))
   }
+
+  @Test("ConversationSearchEngine supports exact Keyword and hybrid Semantic search across messages")
+  func testConversationSearchEngineKeywordAndSemantic() {
+    let m1 = ChatMessage(
+      role: .user,
+      text: "My OAuth login keeps failing with a vault credential error on startup."
+    )
+    let m2 = ChatMessage(
+      role: .assistant,
+      text: "We fixed the ScrollController viewport lens so scrolling feels smooth at 120Hz."
+    )
+    let m3 = ChatMessage(
+      role: .assistant,
+      text: "Built the signed arm64 DMG release package and tagged v2026.12.30."
+    )
+    let messages = [m1, m2, m3]
+
+    // Keyword mode: exact case-insensitive match
+    let kwHits = ConversationSearchEngine.searchInMessages(
+      messages,
+      sessionID: "s1",
+      sessionTitle: "Test Chat",
+      workspacePath: "/tmp/ws",
+      source: .native,
+      query: "vault credential",
+      mode: .keyword
+    )
+    #expect(kwHits.count == 1)
+    #expect(kwHits.first?.messageID == m1.id)
+    #expect(kwHits.first?.isSemanticMatch == false)
+
+    // Keyword mode: conceptual query that does not appear verbatim should return 0 hits
+    let kwMiss = ConversationSearchEngine.searchInMessages(
+      messages,
+      sessionID: "s1",
+      sessionTitle: "Test Chat",
+      workspacePath: "/tmp/ws",
+      source: .native,
+      query: "signin crash",
+      mode: .keyword
+    )
+    #expect(kwMiss.isEmpty)
+
+    // Semantic mode: conceptual/synonym query ("signin crash") matches OAuth login / error message
+    let semHits = ConversationSearchEngine.searchInMessages(
+      messages,
+      sessionID: "s1",
+      sessionTitle: "Test Chat",
+      workspacePath: "/tmp/ws",
+      source: .native,
+      query: "signin crash",
+      mode: .semantic
+    )
+    #expect(!semHits.isEmpty)
+    #expect(semHits.first?.messageID == m1.id)
+    #expect(semHits.first?.isSemanticMatch == true)
+
+    // Semantic mode: camelCase splitting + concept match ("minimap scrollbar") finds ScrollController message
+    let scrollHits = ConversationSearchEngine.searchInMessages(
+      messages,
+      sessionID: "s1",
+      sessionTitle: "Test Chat",
+      workspacePath: "/tmp/ws",
+      source: .native,
+      query: "minimap scrollbar",
+      mode: .semantic
+    )
+    #expect(!scrollHits.isEmpty)
+    #expect(scrollHits.first?.messageID == m2.id)
+  }
 }
 
 private actor ActorCounter {
