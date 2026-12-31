@@ -284,16 +284,21 @@ private struct MessageTimelineView: View {
       .padding(.top, 4)
 
       if viewModel.preferences.tokenOptimizationMode == .saver {
-        HStack(spacing: 6) {
-          Image(systemName: "bolt.circle.fill")
-            .foregroundStyle(.green)
-          Text("Token Saver active: Bash compaction, Outline tool, parallel disjoint edits, 5-min TTL microcompact")
+        HStack(spacing: 8) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .foregroundStyle(.orange)
+          Text("Token Saver active: long Read/Bash outputs and older tool results are summarized or spilled to .zcode/compact/. Use Standard for verbatim accuracy.")
             .font(.system(size: 12))
             .foregroundStyle(.secondary)
+          Button("Switch to Standard") {
+            viewModel.requestTokenOptimizationMode(.standard)
+          }
+          .buttonStyle(.link)
+          .font(.system(size: 12, weight: .medium))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(Capsule().fill(Color.green.opacity(0.09)))
+        .background(Capsule().fill(Color.orange.opacity(0.10)))
       }
 
       Spacer()

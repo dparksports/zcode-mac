@@ -196,7 +196,11 @@ public final class AppViewModel {
   public var turnLimitReachedTurns: Int?
   public var loopDetectedNotice: String?
   public var quotaAutoResume: QuotaAutoResumeState?
+  public var showTokenSaverWarning: Bool = false
+  public var showSettingsTokenSaverWarning: Bool = false
+  public var dontShowTokenSaverWarningAgain: Bool = false
   private var quotaAutoResumeTask: Task<Void, Never>?
+  private let suppressTokenSaverWarningKey = "zcode.mac.suppressTokenSaverWarning"
 
   // Right-side Scratch Pad (undone prompts + dropped photos/text/PDF/Word files)
   public var scratchPadPrompts: [ScratchPadPrompt] = []
@@ -1504,11 +1508,15 @@ private final class SessionRuntime {
     }
     projects = loadedProjects
 
-    if selectedWorkspacePath.isEmpty || !FileManager.default.fileExists(atPath: selectedWorkspacePath) {
-      if let last = preferences.lastActiveWorkspace, FileManager.default.fileExists(atPath: last) {
+    if selectedWorkspacePath.isEmpty || !Self.directoryExists(at: selectedWorkspacePath) {
+      if let last = preferences.lastActiveWorkspace, Self.directoryExists(at: last) {
         selectedWorkspacePath = URL(fileURLWithPath: last).standardizedFileURL.path
+      } else if let existingProject = loadedProjects.first(where: { Self.directoryExists(at: $0.rootPath) }) {
+        selectedWorkspacePath = existingProject.rootPath
       } else {
-        selectedWorkspacePath = loadedProjects.first?.rootPath ?? FileManager.default.currentDirectoryPath
+        let fallbackURL = ZCodeStoragePaths.defaultWorkspaceURL.standardizedFileURL
+        try? FileManager.default.createDirectory(at: fallbackURL, withIntermediateDirectories: true)
+        selectedWorkspacePath = fallbackURL.path
       }
     }
 
@@ -1516,6 +1524,12 @@ private final class SessionRuntime {
     reloadAllProjectTasks()
     selectWorkspace(selectedWorkspacePath)
     refreshBenchmark()
+  }
+
+  private static func directoryExists(at path: String) -> Bool {
+    guard !path.isEmpty else { return false }
+    var isDir: ObjCBool = false
+    return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
   }
 
   public func selectWorkspace(_ path: String) {
@@ -1854,6 +1868,48 @@ private final class SessionRuntime {
     }
   }
 
+  public var isTokenSaverWarningSuppressed: Bool {
+    defaults.bool(forKey: suppressTokenSaverWarningKey)
+  }
+
+  /// UI entry point for changing Token Optimization Mode.
+  /// Switching to `.standard` applies immediately; switching from `.standard` to `.saver`
+  /// shows a confirmation sheet disclosing truncation/summarization trade-offs unless suppressed.
+  public func requestTokenOptimizationMode(_ mode: TokenOptimizationMode, fromSettingsWindow: Bool = false) {
+    switch mode {
+    case .standard:
+      showTokenSaverWarning = false
+      showSettingsTokenSaverWarning = false
+      setTokenOptimizationMode(.standard)
+    case .saver:
+      guard preferences.tokenOptimizationMode != .saver else { return }
+      if isTokenSaverWarningSuppressed {
+        setTokenOptimizationMode(.saver)
+      } else {
+        dontShowTokenSaverWarningAgain = false
+        if fromSettingsWindow {
+          showSettingsTokenSaverWarning = true
+        } else {
+          showTokenSaverWarning = true
+        }
+      }
+    }
+  }
+
+  public func confirmEnableTokenSaver() {
+    if dontShowTokenSaverWarningAgain {
+      defaults.set(true, forKey: suppressTokenSaverWarningKey)
+    }
+    showTokenSaverWarning = false
+    showSettingsTokenSaverWarning = false
+    setTokenOptimizationMode(.saver)
+  }
+
+  public func cancelEnableTokenSaver() {
+    showTokenSaverWarning = false
+    showSettingsTokenSaverWarning = false
+  }
+
   public func setTokenOptimizationMode(_ mode: TokenOptimizationMode) {
     preferences.tokenOptimizationMode = mode
     persistPreferences()
@@ -1991,11 +2047,22 @@ private final class SessionRuntime {
     detachActiveSessionIfRunning()
     selectedTaskID = task.id
     pendingScrollRestore = uiState.scrollPositions[task.id]
-    activeSessionWorkspacePath = task.workspacePath
-    if task.workspacePath != selectedWorkspacePath && FileManager.default.fileExists(atPath: task.workspacePath) {
-      selectedWorkspacePath = task.workspacePath
-      refreshWorkspaceSnapshot()
-      refreshWorkspaceFiles()
+    let taskWorkspaceMissing = !Self.directoryExists(at: task.workspacePath)
+    if taskWorkspaceMissing {
+      let fallback = Self.directoryExists(at: selectedWorkspacePath)
+        ? selectedWorkspacePath
+        : ZCodeStoragePaths.defaultWorkspaceURL.standardizedFileURL.path
+      try? FileManager.default.createDirectory(atPath: fallback, withIntermediateDirectories: true)
+      activeSessionWorkspacePath = fallback
+      statusBanner = "Original workspace missing (\(task.workspacePath)); using \(URL(fileURLWithPath: fallback).lastPathComponent)."
+      statusBannerIsSuccess = false
+    } else {
+      activeSessionWorkspacePath = task.workspacePath
+      if task.workspacePath != selectedWorkspacePath {
+        selectedWorkspacePath = task.workspacePath
+        refreshWorkspaceSnapshot()
+        refreshWorkspaceFiles()
+      }
     }
     activeSection = .chat
 

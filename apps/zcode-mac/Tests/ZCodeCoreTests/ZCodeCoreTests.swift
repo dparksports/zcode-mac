@@ -162,6 +162,22 @@ struct ZCodeCoreTests {
     #expect(rawObj["toolSearchMode"] as? String == "auto")
   }
 
+  @Test("ZCodeAppPreferences and ZCodeSettingsStore default Token Optimization Mode to .standard")
+  func settingsStoreDefaultsToStandardMode() throws {
+    let defaultPrefs = ZCodeAppPreferences()
+    #expect(defaultPrefs.tokenOptimizationMode == .standard)
+
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-default-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    try #"{"locale":"en-US"}"#.write(to: tmp, atomically: true, encoding: .utf8)
+    let store = ZCodeSettingsStore(fileURL: tmp)
+    #expect(store.load().tokenOptimizationMode == .standard)
+
+    try #"{"tokenOptimizationMode":"saver"}"#.write(to: tmp, atomically: true, encoding: .utf8)
+    #expect(store.load().tokenOptimizationMode == .saver)
+  }
+
   @Test("ZCodeTaskIndexStore reads ZCode tasks-index.sqlite and CLI message history (RO)")
   func taskIndexStoreReadsSQLiteSchema() throws {
     let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-db-\(UUID().uuidString)")
@@ -2470,6 +2486,209 @@ struct ZCodeCoreTests {
     )
     #expect(stripped.strategy == .lineNumberPrefixStripped)
     #expect(stripped.updatedContent.contains("let x = 2"))
+  }
+
+  @Test("GenerationIntegrityChecker flags repeated words, collapsed table rows, and inline loops while skipping code fences")
+  func generationIntegrityCheckerDetectsCorruption() {
+    let clean = """
+      # Summary
+      Everything in this document is verified and well-structured.
+
+      ```swift
+      // the the inside a code fence should be ignored
+      let row = "| same | same | same |"
+      ```
+      """
+    #expect(GenerationIntegrityChecker.inspect(clean).isEmpty)
+
+    let corrupted = """
+      This sentence has the the duplicated word.
+      | Date | Amount | Status |
+      |------|--------|--------|
+      | 2025-04-01 | $1,250.00 | Paid |
+      | 2025-04-01 | $1,250.00 | Paid |
+      | 2025-04-01 | $1,250.00 | Paid |
+      Citation loop: Civ. Code § 1793.22(b)(1) Civ. Code § 1793.22(b)(1) Civ. Code § 1793.22(b)(1)
+      """
+    let findings = GenerationIntegrityChecker.inspect(corrupted)
+    #expect(findings.contains { $0.kind == .repeatedWord })
+    #expect(findings.contains { $0.kind == .repeatedTableRow })
+    #expect(findings.contains { $0.kind == .repeatedInlineFragment })
+    let banner = GenerationIntegrityChecker.advisoryBanner(for: findings)
+    #expect(banner?.contains("NOT auto-modified") == true)
+  }
+
+  @Test("Grep finds matches inside .zcode/scratch when explicitly targeted while ignoring .zcode on default scan")
+  func grepSupportsExplicitZCodePath() async throws {
+    let workspace = FileManager.default.temporaryDirectory
+      .appendingPathComponent("zcode_grep_hidden_\(UUID().uuidString)", isDirectory: true)
+    let scratchDir = workspace.appendingPathComponent(".zcode/scratch", isDirectory: true)
+    try FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: workspace) }
+
+    let invoices = scratchDir.appendingPathComponent("invoices.txt")
+    try "##### 2025-Apr-01.pdf\nInvoice #1001 Total $450\nInvoice #1002 Total $900\n"
+      .write(to: invoices, atomically: true, encoding: .utf8)
+
+    // Explicit file path inside .zcode/scratch should match
+    let fileGrep = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(
+        id: "g1",
+        name: "Grep",
+        argumentsJSON: "{\"pattern\":\"##### 2025-Apr-01.pdf\",\"path\":\".zcode/scratch/invoices.txt\"}"
+      ),
+      workspacePath: workspace.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard
+    )
+    #expect(!fileGrep.isError)
+    #expect(fileGrep.record.rawOutput.contains("2025-Apr-01.pdf"))
+
+    // Explicit directory path inside .zcode/scratch should match
+    let dirGrep = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(
+        id: "g2",
+        name: "Grep",
+        argumentsJSON: #"{"pattern":"Invoice #","path":".zcode/scratch"}"#
+      ),
+      workspacePath: workspace.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard
+    )
+    #expect(!dirGrep.isError)
+    #expect(dirGrep.record.rawOutput.contains("Invoice #1001"))
+    #expect(dirGrep.record.rawOutput.contains("Invoice #1002"))
+
+    // Default workspace-wide grep without explicit path still skips .zcode
+    let defaultGrep = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(
+        id: "g3",
+        name: "Grep",
+        argumentsJSON: #"{"pattern":"Invoice #"}"#
+      ),
+      workspacePath: workspace.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard
+    )
+    #expect(!defaultGrep.isError)
+    #expect(!defaultGrep.record.rawOutput.contains("Invoice #1001"))
+  }
+
+  @Test("WireHistoryCompactor marks evicted Read stubs as NOT SOURCE CONTENT without echoing File line range")
+  func wireHistoryCompactorReadStubIsUnmistakable() throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("zcode_read_stub_\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let readPayload = "File: report.md (lines 1-70 of 209)\n" + String(repeating: "   1 | sample line\n", count: 40)
+    var wire: [AgentWireMessage] = [
+      .toolResults([ToolResultPayload(toolCallID: "r1", toolName: "Read", content: readPayload, isError: false)]),
+      .toolResults([ToolResultPayload(toolCallID: "r2", toolName: "Read", content: "recent 1", isError: false)]),
+      .toolResults([ToolResultPayload(toolCallID: "r3", toolName: "Read", content: "recent 2", isError: false)]),
+    ]
+
+    let reclaimed = WireHistoryCompactor.compactOldToolResults(
+      in: &wire,
+      keepRecentToolWaves: 2,
+      minBytesToCompact: 200,
+      workspacePath: tmpDir.path
+    )
+    #expect(reclaimed > 0)
+    guard case .toolResults(let wave0) = wire[0] else {
+      Issue.record("Expected wave 0 toolResults")
+      return
+    }
+    let stub = wave0[0].content
+    #expect(stub.contains("EVICTED BY TOKEN SAVER — NOT SOURCE CONTENT"))
+    #expect(!stub.contains("File: report.md (lines 1-70 of 209)"))
+    #expect(stub.contains(".zcode/compact/r1-Read.txt"))
+  }
+
+  @Test("Write rejects duplicate workspace root basename path and NativeShellRunner validates missing cwd")
+  func writeDuplicateRootGuardAndBashMissingCwd() async throws {
+    let parent = FileManager.default.temporaryDirectory
+      .appendingPathComponent("zcode_guard_\(UUID().uuidString)", isDirectory: true)
+    let workspace = parent.appendingPathComponent("tesla-case-1227", isDirectory: true)
+    try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: parent) }
+
+    // Duplicate root basename should be rejected with clear hint
+    let badWrite = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(
+        id: "w1",
+        name: "Write",
+        argumentsJSON: #"{"path":"tesla-case-1227/X.md","content":"hello"}"#
+      ),
+      workspacePath: workspace.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard
+    )
+    #expect(badWrite.isError)
+    #expect(badWrite.record.rawOutput.contains("duplicates the workspace root folder name"))
+    #expect(badWrite.record.rawOutput.contains("Use 'X.md'"))
+    #expect(!FileManager.default.fileExists(atPath: workspace.appendingPathComponent("tesla-case-1227/X.md").path))
+
+    // Writing at workspace root succeeds and reports resolved relative path
+    let goodWrite = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(
+        id: "w2",
+        name: "Write",
+        argumentsJSON: #"{"path":"X.md","content":"hello world"}"#
+      ),
+      workspacePath: workspace.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard
+    )
+    #expect(!goodWrite.isError)
+    #expect(goodWrite.record.rawOutput.contains("Wrote X.md"))
+
+    // Missing cwd in NativeShellRunner returns an explicit error naming the missing path
+    let missingDir = parent.appendingPathComponent("deleted-workspace").path
+    let bashRes = await NativeShellRunner.run(command: "pwd", workspacePath: missingDir, tokenMode: .standard)
+    #expect(bashRes.exitCode != 0)
+    #expect(bashRes.rawOutput.contains("does not exist on disk"))
+    #expect(bashRes.rawOutput.contains(missingDir))
+  }
+
+  @Test("NativeImageOCR retry ladder handles tall 1080x2424 screenshot PNGs")
+  func imageOCRTallScreenshotSucceeds() throws {
+    #expect(NativeImageOCR.buildOCRRetryDimensions(startingAt: 1800) == [1800, 1280, 1024])
+
+    let tmpDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("zcode_tall_ocr_\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let pngURL = tmpDir.appendingPathComponent("Screenshot_tall.png")
+    let width = 1080
+    let height = 2424
+    guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+      let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+      )
+    else {
+      Issue.record("Failed to create tall bitmap context")
+      return
+    }
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    if let cgImg = ctx.makeImage(),
+      let dest = CGImageDestinationCreateWithURL(pngURL as CFURL, UTType.png.identifier as CFString, 1, nil)
+    {
+      CGImageDestinationAddImage(dest, cgImg, nil)
+      CGImageDestinationFinalize(dest)
+    }
+
+    let result = try NativeImageOCR.extractText(from: pngURL)
+    #expect(result.width > 0 && result.height > 0)
+    #expect(result.text.contains("Image OCR: Screenshot_tall.png"))
   }
 }
 

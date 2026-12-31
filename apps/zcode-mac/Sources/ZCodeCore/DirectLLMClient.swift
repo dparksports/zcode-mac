@@ -310,6 +310,45 @@ public struct OpenAISSEParser: Sendable {
 // MARK: - Pure Swift URLSession Streaming Client
 
 /// Pure Swift URLSession SSE streaming client (zero Node, zero npm, supports Anthropic + OpenAI tool calling).
+/// Opt-in raw SSE wire capture (`ZCODE_DEBUG_SSE=1`) that writes raw SSE frames and parse
+/// diagnostics to `~/.zcode/native/debug-sse/` so long-generation corruption can be attributed
+/// definitively to upstream model output vs. client-side stream assembly.
+final class SSEDebugTap: @unchecked Sendable {
+  static var isEnabled: Bool {
+    ProcessInfo.processInfo.environment["ZCODE_DEBUG_SSE"] == "1"
+  }
+
+  private let fileHandle: FileHandle?
+
+  init?(provider: String, model: String) {
+    guard Self.isEnabled else { return nil }
+    let dir = ZCodeStoragePaths.zcodeHome.appendingPathComponent("native/debug-sse", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let stamp = Int(Date().timeIntervalSince1970 * 1000)
+    let safeModel = model.replacingOccurrences(of: "/", with: "_")
+    let fileURL = dir.appendingPathComponent("sse-\(stamp)-\(provider)-\(safeModel).jsonl")
+    FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+    self.fileHandle = try? FileHandle(forWritingTo: fileURL)
+  }
+
+  func record(kind: String, payload: String) {
+    guard let fileHandle else { return }
+    let entry: [String: Any] = [
+      "ts": Date().timeIntervalSince1970,
+      "kind": kind,
+      "payload": payload,
+    ]
+    if let data = try? JSONSerialization.data(withJSONObject: entry) {
+      fileHandle.write(data)
+      fileHandle.write(Data([0x0A]))
+    }
+  }
+
+  deinit {
+    try? fileHandle?.close()
+  }
+}
+
 public enum DirectLLMClient {
   /// Persistent HTTP/2-capable session tuned for low-TTFT streaming and connection reuse across turns.
   public static let sharedSession: URLSession = {
@@ -407,6 +446,8 @@ public enum DirectLLMClient {
               throw err
             }
 
+            let debugTap = SSEDebugTap(provider: config.provider.rawValue, model: config.model)
+
             switch config.provider.wireProtocol {
             case .anthropicMessages:
               var parser = AnthropicSSEParser()
@@ -416,9 +457,19 @@ public enum DirectLLMClient {
                 guard line.hasPrefix("data:") else { continue }
                 let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
                 guard !payload.isEmpty else { continue }
+                debugTap?.record(kind: "raw_anthropic", payload: payload)
                 let events = try parser.consumePayload(payload)
+                if events.isEmpty, payload != "[DONE]",
+                  let data = payload.data(using: .utf8),
+                  (try? JSONSerialization.jsonObject(with: data)) == nil
+                {
+                  debugTap?.record(kind: "parse_error", payload: payload)
+                }
                 for ev in events {
-                  if case .completed = ev { emittedCompleted = true }
+                  if case .completed(let reason) = ev {
+                    emittedCompleted = true
+                    debugTap?.record(kind: "completed", payload: reason ?? "nil")
+                  }
                   continuation.yield(ev)
                 }
               }
@@ -426,6 +477,7 @@ public enum DirectLLMClient {
                 continuation.yield(ev)
               }
               if !emittedCompleted {
+                debugTap?.record(kind: "completed_eof", payload: "nil")
                 continuation.yield(.completed(stopReason: nil))
               }
 
@@ -437,9 +489,19 @@ public enum DirectLLMClient {
                 guard line.hasPrefix("data:") else { continue }
                 let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
                 guard !payload.isEmpty else { continue }
+                debugTap?.record(kind: "raw_openai", payload: payload)
                 let events = try parser.consumePayload(payload)
+                if events.isEmpty, payload != "[DONE]",
+                  let data = payload.data(using: .utf8),
+                  (try? JSONSerialization.jsonObject(with: data)) == nil
+                {
+                  debugTap?.record(kind: "parse_error", payload: payload)
+                }
                 for ev in events {
-                  if case .completed = ev { emittedCompleted = true }
+                  if case .completed(let reason) = ev {
+                    emittedCompleted = true
+                    debugTap?.record(kind: "completed", payload: reason ?? "nil")
+                  }
                   continuation.yield(ev)
                 }
                 if payload == "[DONE]" { break }
@@ -448,6 +510,7 @@ public enum DirectLLMClient {
                 continuation.yield(ev)
               }
               if !emittedCompleted {
+                debugTap?.record(kind: "completed_eof", payload: "nil")
                 continuation.yield(.completed(stopReason: nil))
               }
             }

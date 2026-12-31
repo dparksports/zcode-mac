@@ -476,7 +476,7 @@ public struct ZCodeAppPreferences: Sendable, Equatable {
   public var lastActiveWorkspace: String?
 
   public init(
-    tokenOptimizationMode: TokenOptimizationMode = .saver,
+    tokenOptimizationMode: TokenOptimizationMode = .standard,
     toolSearchMode: ToolSearchMode = .off,
     recentProjects: [String] = [],
     lastActiveWorkspace: String? = nil

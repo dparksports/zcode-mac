@@ -36,7 +36,7 @@ struct WorkspaceInspectorView: View {
           VStack(alignment: .leading, spacing: 8) {
             Picker("Mode", selection: Binding(
               get: { viewModel.preferences.tokenOptimizationMode },
-              set: { viewModel.setTokenOptimizationMode($0) }
+              set: { viewModel.requestTokenOptimizationMode($0) }
             )) {
               ForEach(TokenOptimizationMode.allCases) { mode in
                 Text(mode.displayName).tag(mode)

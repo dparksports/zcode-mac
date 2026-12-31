@@ -61,7 +61,7 @@ struct ZCodeMacApp: App {
 
         Button("Toggle Token Saver") {
           let next: TokenOptimizationMode = viewModel.preferences.tokenOptimizationMode == .saver ? .standard : .saver
-          viewModel.setTokenOptimizationMode(next)
+          viewModel.requestTokenOptimizationMode(next)
         }
         .keyboardShortcut("e", modifiers: [.command, .shift])
 
@@ -288,7 +288,7 @@ struct RootWorkspaceView: View {
 
         Button {
           let next: TokenOptimizationMode = viewModel.preferences.tokenOptimizationMode == .saver ? .standard : .saver
-          viewModel.setTokenOptimizationMode(next)
+          viewModel.requestTokenOptimizationMode(next)
         } label: {
           HStack(spacing: 5) {
             Image(systemName: viewModel.preferences.tokenOptimizationMode == .saver ? "bolt.circle.fill" : "bolt.circle")
@@ -323,6 +323,9 @@ struct RootWorkspaceView: View {
     .preferredColorScheme(preferredScheme)
     .environment(\.zcodeFontScale, CGFloat(viewModel.interfaceZoom.scaleFactor))
     .background(WindowFramePersistenceBridge(viewModel: viewModel))
+    .sheet(isPresented: $viewModel.showTokenSaverWarning) {
+      TokenSaverWarningSheet(viewModel: viewModel)
+    }
   }
 
   private var preferredScheme: ColorScheme? {
@@ -476,6 +479,84 @@ private struct WindowFramePersistenceBridge: NSViewRepresentable {
         width: clampedW,
         height: clampedH
       )
+    }
+  }
+}
+
+/// Confirmation sheet shown when enabling Token Saver so users understand its
+/// truncation and summarization trade-offs before turning it on.
+struct TokenSaverWarningSheet: View {
+  @Bindable var viewModel: AppViewModel
+  @Environment(\.colorScheme) private var colorScheme
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      HStack(spacing: 12) {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .font(.system(size: 26))
+          .foregroundStyle(.orange)
+
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Enable Token Saver?")
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(ZCodeTheme.textPrimary(colorScheme))
+          Text("Saves tokens by compacting tool outputs, which can reduce verbatim accuracy.")
+            .font(.system(size: 12.5))
+            .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
+        }
+      }
+
+      VStack(alignment: .leading, spacing: 8) {
+        Text("What Token Saver changes:")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(ZCodeTheme.textPrimary(colorScheme))
+
+        bulletRow("Files over 120 lines are summarized as an outline + preview unless read with an explicit line range.")
+        bulletRow("Bash outputs are capped at 4 KB inline; older multi-turn tool results are spilled to .zcode/compact/ and micro-compacted after 5 minutes idle.")
+        bulletRow("Shortcomings: because the model sees summaries or truncated outputs instead of full raw text, it may miss details or misquote exact lines in long documents.")
+        bulletRow("Recommendation: keep Standard mode (default) for legal/statute citations, financial or compliance audits, and any task requiring verbatim accuracy.")
+      }
+      .padding(12)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+          .fill(ZCodeTheme.elevatedSurface(colorScheme))
+          .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+              .strokeBorder(ZCodeTheme.hairlineBorder(colorScheme), lineWidth: 0.75)
+          )
+      )
+
+      Toggle("Don't show this warning again", isOn: $viewModel.dontShowTokenSaverWarningAgain)
+        .font(.system(size: 12))
+
+      HStack {
+        Spacer()
+        Button("Keep Standard Mode") {
+          viewModel.cancelEnableTokenSaver()
+        }
+        .keyboardShortcut(.cancelAction)
+
+        Button("Enable Token Saver") {
+          viewModel.confirmEnableTokenSaver()
+        }
+        .buttonStyle(.borderedProminent)
+        .keyboardShortcut(.defaultAction)
+      }
+    }
+    .padding(20)
+    .frame(width: 480)
+    .background(ZCodeTheme.canvasBackground(colorScheme))
+  }
+
+  private func bulletRow(_ text: String) -> some View {
+    HStack(alignment: .top, spacing: 8) {
+      Text("•")
+        .foregroundStyle(.secondary)
+      Text(text)
+        .font(.system(size: 12))
+        .foregroundStyle(ZCodeTheme.textSecondary(colorScheme))
+        .fixedSize(horizontal: false, vertical: true)
     }
   }
 }

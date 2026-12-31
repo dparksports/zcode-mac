@@ -39,6 +39,18 @@ public enum NativeShellRunner {
     timeoutSeconds: TimeInterval = 45
   ) async -> ToolCallRecord {
     let started = Date()
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: workspacePath, isDirectory: &isDir), isDir.boolValue else {
+      let msg = "Error: Shell working directory does not exist on disk: \(workspacePath). The workspace folder may have been moved or deleted; select a valid workspace folder."
+      return ToolCallRecord(
+        toolName: "Bash",
+        summary: command,
+        rawOutput: msg,
+        compactedOutput: msg,
+        exitCode: 1,
+        durationMs: 0
+      )
+    }
     return await withCheckedContinuation { continuation in
       DispatchQueue.global(qos: .userInitiated).async {
         let process = Process()
@@ -178,6 +190,7 @@ public enum NativePromptBuilder {
         - Batch independent read-only inspections (`Read`, `Outline`, `Glob`, `Grep`) or disjoint-path `Edit`/`Write` calls in a single turn.
         - For multi-source research or outputs you must cite later, write raw data to a scratch file first and `Grep`/`Read` structured excerpts before quoting.
         - Earlier compacted tool outputs include a spill path under `.zcode/compact/`; use `Read(path, offset, limit)` to inspect full content instead of re-running commands.
+        - Token Saver eviction stubs and outlines are navigation pointers ONLY — never quote, cite, or claim to have verified facts from an eviction stub, digest, or outline without calling `Read(path, offset, limit)` on the actual source lines.
         - Keep responses concise and cite exact workspace-relative file paths and line numbers.
         """
       )
@@ -613,7 +626,10 @@ public enum WireHistoryCompactor {
         // Error exemption: never drop or compact tool error output.
         guard !res.isError else { return res }
         let rawBytes = res.content.utf8.count
-        guard rawBytes >= minBytesToCompact, !res.content.hasPrefix("[Compacted earlier ") else {
+        guard rawBytes >= minBytesToCompact,
+          !res.content.hasPrefix("[Compacted earlier "),
+          !res.content.hasPrefix("[EVICTED BY TOKEN SAVER")
+        else {
           return res
         }
         let digest = firstMeaningfulDigest(in: res.content)
@@ -626,10 +642,16 @@ public enum WireHistoryCompactor {
           )
         }
         let stub: String
-        if let spillRelPath {
-          stub = "[Compacted earlier \(res.toolName) output: \(ByteFormatter.format(rawBytes)) saved to \(spillRelPath) | Digest: \"\(digest)\" | Use Read(path: \"\(spillRelPath)\", offset, limit) to inspect]"
+        if res.toolName == "Read" {
+          if let spillRelPath {
+            stub = "[EVICTED BY TOKEN SAVER — NOT SOURCE CONTENT: earlier Read output (\(ByteFormatter.format(rawBytes))) was removed from context and saved to \(spillRelPath). Do NOT quote or verify facts from this stub; call Read(path: \"\(spillRelPath)\", offset, limit) to inspect exact lines.]"
+          } else {
+            stub = "[EVICTED BY TOKEN SAVER — NOT SOURCE CONTENT: earlier Read output (\(ByteFormatter.format(rawBytes))) was removed from context. Do NOT quote or verify facts from this stub; re-run Read with offset/limit to inspect exact lines.]"
+          }
+        } else if let spillRelPath {
+          stub = "[EVICTED BY TOKEN SAVER — NOT SOURCE CONTENT: earlier \(res.toolName) output (\(ByteFormatter.format(rawBytes))) saved to \(spillRelPath) | First line preview: \"\(digest)\" | Do NOT cite as complete output; call Read(path: \"\(spillRelPath)\", offset, limit) to inspect.]"
         } else {
-          stub = "[Compacted earlier \(res.toolName) output: \(ByteFormatter.format(rawBytes)) omitted | Digest: \"\(digest)\"; re-run if needed]"
+          stub = "[EVICTED BY TOKEN SAVER — NOT SOURCE CONTENT: earlier \(res.toolName) output (\(ByteFormatter.format(rawBytes))) omitted | First line preview: \"\(digest)\"; re-run if needed.]"
         }
         let saved = max(0, rawBytes - stub.utf8.count)
         if saved > 0 {
@@ -855,6 +877,7 @@ public enum NativeAgentEngine {
 
             var turnText = ""
             var turnToolCalls: [ToolCallRequest] = []
+            var turnStopReason: String?
 
             let stream = streamTurn(config, systemPrompt, wireMessages, tools)
             for try await event in stream {
@@ -871,12 +894,26 @@ public enum NativeAgentEngine {
                 turnToolCalls.append(req)
               case .usage(let input, let output, let cacheRead, let cacheWrite):
                 continuation.yield(.usage(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite))
-              case .completed:
-                break
+              case .completed(let reason):
+                if let reason, !reason.isEmpty {
+                  turnStopReason = reason
+                }
               }
             }
 
+            if let reason = turnStopReason, reason == "max_tokens" || reason == "length" {
+              let notice = "\n\n> ⚠️ **Output truncated (`stop_reason: \(reason)`)**: The model reached its output token limit before finishing. Review the ending and ask it to continue if needed."
+              turnText += notice
+              continuation.yield(.textDelta(notice))
+            }
+
             guard !turnToolCalls.isEmpty else {
+              if turnText.utf8.count >= 1200 {
+                let findings = GenerationIntegrityChecker.inspect(turnText)
+                if let advisory = GenerationIntegrityChecker.advisoryBanner(for: findings) {
+                  continuation.yield(.textDelta("\n\n---\n> " + advisory.replacingOccurrences(of: "\n", with: "\n> ")))
+                }
+              }
               continuation.yield(.finished(turns: totalTurns, toolCalls: totalToolsExecuted))
               continuation.finish()
               return

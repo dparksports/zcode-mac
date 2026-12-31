@@ -252,7 +252,7 @@ public enum NativeWorkspaceTools {
       ),
       NativeToolDefinition(
         name: "Grep",
-        description: "Search file contents in the workspace using a regular expression or literal string. Returns matching file:line:text entries.",
+        description: "Search file contents in the workspace using a regular expression or literal string. Returns matching file:line:text entries. Workspace-wide searches ignore .git, .zcode, node_modules, and build directories; pass an explicit path (e.g. '.zcode/scratch') to search inside them.",
         parametersSchema: [
           "type": .string("object"),
           "properties": .object([
@@ -981,7 +981,12 @@ public enum NativeWorkspaceTools {
         return errorResult(tool: "Grep", summary: pattern, message: "Target path does not exist.", started: started)
       }
 
+      let targetedSkipped = explicitlyTargetedSkippedDirs(subPath: subPath)
+      let effectiveSkipped = skippedDirectories.subtracting(targetedSkipped)
+
       func scanFile(_ fileURL: URL) {
+        let stdPath = fileURL.standardizedFileURL.path
+        if stdPath.hasSuffix("/.zcode/native/vault.key") || stdPath.hasSuffix("/.zcode/native/vault.enc") { return }
         let attrs = try? fm.attributesOfItem(atPath: fileURL.path)
         let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
         guard size > 0 && size <= maxSearchFileBytes else { return }
@@ -1013,7 +1018,7 @@ public enum NativeWorkspaceTools {
           let name = url.lastPathComponent
           let entryIsDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
           if entryIsDir {
-            if skippedDirectories.contains(name) { enumerator.skipDescendants() }
+            if effectiveSkipped.contains(name) { enumerator.skipDescendants() }
             continue
           }
           if let fileRegex {
@@ -1071,6 +1076,10 @@ public enum NativeWorkspaceTools {
     let executable: String
     var args: [String] = []
 
+    let targetedSkipped = explicitlyTargetedSkippedDirs(subPath: subPath)
+    let targetsHidden = targetsHiddenPath(subPath: subPath)
+    let effectiveSkipped = skippedDirectories.subtracting(targetedSkipped)
+
     if let rgPath = rgCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
       executable = rgPath
       args = [
@@ -1080,13 +1089,17 @@ public enum NativeWorkspaceTools {
         "--color", "never",
         "--max-filesize", "1M",
       ]
+      if targetsHidden || !targetedSkipped.isEmpty {
+        args.append(contentsOf: ["--hidden", "--no-ignore"])
+      }
       if caseInsensitive { args.append("-i") }
       if let globFilter, !globFilter.isEmpty {
         args.append(contentsOf: ["-g", globFilter])
       }
-      for dir in skippedDirectories {
+      for dir in effectiveSkipped.sorted() {
         args.append(contentsOf: ["-g", "!\(dir)"])
       }
+      args.append(contentsOf: ["-g", "!.zcode/native/vault.key", "-g", "!.zcode/native/vault.enc"])
       args.append(contentsOf: ["--", pattern])
       if let subPath, !subPath.isEmpty {
         args.append(subPath)
@@ -1094,7 +1107,11 @@ public enum NativeWorkspaceTools {
         args.append(".")
       }
     } else if fm.fileExists(atPath: "\(workspacePath)/.git") && fm.isExecutableFile(atPath: "/usr/bin/git") {
-      // Only use git grep when globFilter is absent or simple (combined subPath+globFilter falls back cleanly)
+      // Only use git grep for tracked paths; fall back to pure Swift for hidden/skipped explicit paths
+      // (e.g., `.zcode/scratch`) which are untracked or gitignored.
+      if targetsHidden || !targetedSkipped.isEmpty {
+        return nil
+      }
       if let subPath, !subPath.isEmpty, let globFilter, !globFilter.isEmpty {
         return nil
       }
@@ -1244,20 +1261,72 @@ public enum NativeWorkspaceTools {
       return errorResult(tool: "Write", summary: rawPath, message: "Missing required parameter: content.", started: started)
     }
     do {
+      let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+      let rootURL = URL(fileURLWithPath: workspacePath, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+
+      // Guard against accidental nested duplicate workspace folder (e.g., Write("my-repo/file.md")
+      // when workspacePath is already ".../my-repo" and ".../my-repo/my-repo" does not exist).
+      if !trimmed.hasPrefix("/"), !trimmed.hasPrefix("~") {
+        let components = trimmed.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        let workspaceBasename = rootURL.lastPathComponent
+        if components.count >= 2, components[0] == workspaceBasename {
+          let nestedDir = rootURL.appendingPathComponent(workspaceBasename, isDirectory: true)
+          var nestedIsDir: ObjCBool = false
+          if !(FileManager.default.fileExists(atPath: nestedDir.path, isDirectory: &nestedIsDir) && nestedIsDir.boolValue) {
+            let suggested = components.dropFirst().joined(separator: "/")
+            return errorResult(
+              tool: "Write",
+              summary: rawPath,
+              message: "Path '\(rawPath)' duplicates the workspace root folder name '\(workspaceBasename)/', which would create a nested '\(workspaceBasename)/\(workspaceBasename)/' directory. Use '\(suggested)' to write at the workspace root, or create '\(workspaceBasename)/' explicitly first if a nested directory is intended.",
+              started: started
+            )
+          }
+        }
+      }
+
       let url = try resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: allowOutside)
       try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
       try content.write(to: url, atomically: true, encoding: .utf8)
       readFileStateTracker?.recordWrite(url: url, content: content)
+
+      let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+      let resolvedPath = url.standardizedFileURL.path
+      let displayPath = resolvedPath.hasPrefix(rootPrefix)
+        ? String(resolvedPath.dropFirst(rootPrefix.count))
+        : resolvedPath
       let lineCount = content.split(separator: "\n", omittingEmptySubsequences: false).count
+      var response = "Wrote \(displayPath) (\(ByteFormatter.format(content.utf8.count)), \(lineCount) lines)."
+      if content.utf8.count >= 200 {
+        let findings = GenerationIntegrityChecker.inspect(content)
+        if let advisory = GenerationIntegrityChecker.advisoryBanner(for: findings) {
+          response += "\n\n\(advisory)"
+        }
+      }
       return okResult(
         tool: "Write",
-        summary: rawPath,
-        raw: "Wrote \(rawPath) (\(ByteFormatter.format(content.utf8.count)), \(lineCount) lines).",
+        summary: displayPath,
+        raw: response,
         started: started
       )
     } catch {
       return errorResult(tool: "Write", summary: rawPath, message: error.localizedDescription, started: started)
     }
+  }
+
+  private static func explicitlyTargetedSkippedDirs(subPath: String?) -> Set<String> {
+    guard let subPath, !subPath.isEmpty else { return [] }
+    let components = subPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+    var targeted: Set<String> = []
+    for component in components where skippedDirectories.contains(component) {
+      targeted.insert(component)
+    }
+    return targeted
+  }
+
+  private static func targetsHiddenPath(subPath: String?) -> Bool {
+    guard let subPath, !subPath.isEmpty else { return false }
+    let components = subPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+    return components.contains { $0.hasPrefix(".") && $0 != "." && $0 != ".." }
   }
 
   // MARK: - Helpers

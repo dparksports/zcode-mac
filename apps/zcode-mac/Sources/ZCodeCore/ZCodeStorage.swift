@@ -100,7 +100,7 @@ public struct ZCodeSettingsStore: Sendable {
     }
 
     let tokenMode = (json["tokenOptimizationMode"] as? String)
-      .flatMap(TokenOptimizationMode.init(rawValue:)) ?? .saver
+      .flatMap(TokenOptimizationMode.init(rawValue:)) ?? .standard
     let toolSearch = (json["toolSearchMode"] as? String)
       .flatMap(ToolSearchMode.init(rawValue:)) ?? .off
 

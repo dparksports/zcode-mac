@@ -31,6 +31,7 @@ public struct ImageOCRResult: Sendable, Equatable {
 public enum NativeImageOCRError: Error, LocalizedError, Sendable {
   case unreadableImage(String)
   case encodeFailed(String)
+  case ocrFailed(String, width: Int, height: Int, underlying: String)
 
   public var errorDescription: String? {
     switch self {
@@ -38,6 +39,8 @@ public enum NativeImageOCRError: Error, LocalizedError, Sendable {
       return "Unable to decode image '\(name)'. The file may be missing, corrupted, or an unsupported format."
     case .encodeFailed(let name):
       return "Unable to encode image '\(name)' for vision model upload."
+    case .ocrFailed(let name, let width, let height, let underlying):
+      return "Apple Vision OCR failed on '\(name)' (\(width)x\(height)) after automatic downscale retries: \(underlying)"
     }
   }
 }
@@ -118,19 +121,66 @@ public enum NativeImageOCR {
 
   /// Extracts text from an image file on-device via `ImageIO` (EXIF orientation aware) and `Vision`
   /// (`.accurate`, automatic language detection, Y-proximity row grouping for invoice tables).
+  /// Automatically retries with progressive downscaling and sRGB bitmap normalization when Vision
+  /// fails on tall/high-resolution screenshots (e.g., `CRImageReaderError error 1`).
   public static func extractText(
     from url: URL,
     maxDimension: CGFloat = defaultMaxOCRDimension,
     maxBytes: Int = 24_000
   ) throws -> ImageOCRResult {
     let fileName = url.lastPathComponent
-    guard let cgImage = loadOrientedCGImage(from: url, maxDimension: maxDimension) else {
+    let retryDimensions = buildOCRRetryDimensions(startingAt: maxDimension)
+
+    var recognizedCGImage: CGImage?
+    var recognizedText: String?
+    var lastError: Error?
+    var lastWidth = 0
+    var lastHeight = 0
+
+    for dim in retryDimensions {
+      guard let cgImage = loadOrientedCGImage(from: url, maxDimension: dim) else {
+        continue
+      }
+      lastWidth = cgImage.width
+      lastHeight = cgImage.height
+
+      do {
+        let text = try NativePDFExtractor.recognizeText(in: cgImage, automaticallyDetectsLanguage: true)
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        recognizedCGImage = cgImage
+        recognizedText = text
+        break
+      } catch {
+        lastError = error
+        // Fallback 1 at this dimension: normalize to a clean 8-bit sRGB bitmap and disable
+        // automatic language detection (avoids CRImageReaderError 1 on tall phone screenshots).
+        if let normalized = normalizeToSRGBBitmap(cgImage) {
+          do {
+            let text = try NativePDFExtractor.recognizeText(in: normalized, automaticallyDetectsLanguage: false)
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+            recognizedCGImage = normalized
+            recognizedText = text
+            break
+          } catch {
+            lastError = error
+          }
+        }
+      }
+    }
+
+    guard let cgImage = recognizedCGImage, let recognized = recognizedText else {
+      if let lastError {
+        throw NativeImageOCRError.ocrFailed(
+          fileName,
+          width: lastWidth,
+          height: lastHeight,
+          underlying: lastError.localizedDescription
+        )
+      }
       throw NativeImageOCRError.unreadableImage(fileName)
     }
 
     let sourceBytes = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.intValue ?? 0
-    let recognized = try NativePDFExtractor.recognizeText(in: cgImage)
-      .trimmingCharacters(in: .whitespacesAndNewlines)
 
     let safeMaxBytes = max(256, maxBytes)
     let rawBody = recognized.isEmpty ? "(no recognizable text detected in image)" : recognized
@@ -150,6 +200,40 @@ public enum NativeImageOCR {
       wasTruncated: wasTruncated,
       sourceBytes: sourceBytes
     )
+  }
+
+  static func buildOCRRetryDimensions(startingAt maxDimension: CGFloat) -> [CGFloat] {
+    let candidates: [CGFloat] = [maxDimension, 1280, 1024]
+    var result: [CGFloat] = []
+    for dim in candidates {
+      let clamped = max(256, dim)
+      if clamped <= max(256, maxDimension), !result.contains(where: { abs($0 - clamped) < 1 }) {
+        result.append(clamped)
+      }
+    }
+    return result.isEmpty ? [max(256, maxDimension)] : result
+  }
+
+  static func normalizeToSRGBBitmap(_ image: CGImage) -> CGImage? {
+    let width = image.width
+    let height = image.height
+    guard width > 0, height > 0 else { return nil }
+    guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    guard let ctx = CGContext(
+      data: nil,
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bytesPerRow: 0,
+      space: colorSpace,
+      bitmapInfo: bitmapInfo
+    ) else {
+      return nil
+    }
+    ctx.interpolationQuality = .high
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return ctx.makeImage()
   }
 
   /// Returns a vision-API-compatible base64 payload. Standard web formats (`png`, `jpg`, `webp`, `gif`)

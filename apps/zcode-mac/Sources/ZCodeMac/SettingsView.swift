@@ -22,6 +22,9 @@ struct SettingsView: View {
         }
     }
     .frame(width: 580, height: 500)
+    .sheet(isPresented: $viewModel.showSettingsTokenSaverWarning) {
+      TokenSaverWarningSheet(viewModel: viewModel)
+    }
   }
 
   private var engineTab: some View {
@@ -188,7 +191,7 @@ struct SettingsView: View {
       Section("Token Optimization Mode") {
         Picker("Mode", selection: Binding(
           get: { viewModel.preferences.tokenOptimizationMode },
-          set: { viewModel.setTokenOptimizationMode($0) }
+          set: { viewModel.requestTokenOptimizationMode($0, fromSettingsWindow: true) }
         )) {
           ForEach(TokenOptimizationMode.allCases) { mode in
             Text(mode.displayName).tag(mode)
@@ -198,14 +201,18 @@ struct SettingsView: View {
 
         if viewModel.preferences.tokenOptimizationMode == .saver {
           VStack(alignment: .leading, spacing: 6) {
-            capabilityRow("Bash output compaction & ±2-line error hydration")
+            capabilityRow("Read >120 lines outline + preview; Bash 4 KB inline cap")
             capabilityRow("Native read-only Outline tool (Swift, TS, Python, Go, Rust, MD, JSON)")
             capabilityRow("Disjoint-path parallel Edit/Write & read-only Bash scheduling")
-            capabilityRow("≤1 KB workspace snapshot + 5-min cache-TTL microcompact")
+            capabilityRow("≤1 KB workspace snapshot + .zcode/compact/ spill + 5-min TTL microcompact")
+            Text("Trade-off: summarized or truncated tool outputs can reduce verbatim accuracy. Use Standard for legal, financial, or exact-quote tasks.")
+              .font(.system(size: 11.5))
+              .foregroundStyle(.orange)
+              .padding(.top, 2)
           }
           .padding(.vertical, 4)
         } else {
-          Text("Standard preserves full raw outputs and default scheduling. Switch to Token Saver to cut redundant input/output tokens while protecting prompt-cache prefixes.")
+          Text("Standard (default) preserves full raw outputs and v4.2.0 behavior. Switch to Token Saver to cut redundant tokens when verbatim tool outputs aren't required.")
             .font(.system(size: 12))
             .foregroundStyle(.secondary)
         }

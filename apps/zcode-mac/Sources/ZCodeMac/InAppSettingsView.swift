@@ -321,13 +321,21 @@ struct InAppSettingsView: View {
       settingsCard(title: "Token Optimization & Tool Discovery") {
         Picker("Token Mode", selection: Binding(
           get: { viewModel.preferences.tokenOptimizationMode },
-          set: { viewModel.setTokenOptimizationMode($0) }
+          set: { viewModel.requestTokenOptimizationMode($0) }
         )) {
           ForEach(TokenOptimizationMode.allCases) { mode in
             Text(mode.displayName).tag(mode)
           }
         }
         .pickerStyle(.segmented)
+
+        Text(
+          viewModel.preferences.tokenOptimizationMode == .saver
+            ? "Token Saver active: long Read/Bash outputs and older tool results are summarized or spilled to .zcode/compact/. Switch to Standard for verbatim accuracy."
+            : "Standard mode (default) preserves full raw tool outputs without summarization."
+        )
+        .font(.system(size: 11.5))
+        .foregroundStyle(viewModel.preferences.tokenOptimizationMode == .saver ? .orange : .secondary)
 
         Picker("Tool Search", selection: Binding(
           get: { viewModel.preferences.toolSearchMode },

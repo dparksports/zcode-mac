@@ -318,17 +318,26 @@ public enum NativePDFExtractor {
     return context.makeImage()
   }
 
-  static func recognizeText(in cgImage: CGImage) throws -> String {
-    try recognizeWithConfidence(in: cgImage).text
+  static func recognizeText(
+    in cgImage: CGImage,
+    automaticallyDetectsLanguage: Bool = true
+  ) throws -> String {
+    try recognizeWithConfidence(
+      in: cgImage,
+      automaticallyDetectsLanguage: automaticallyDetectsLanguage
+    ).text
   }
 
   /// Runs accurate on-device Vision OCR and returns row-grouped text plus confidence metrics
   /// so callers can decide whether local OCR is clean enough or should escalate to cloud vision.
-  public static func recognizeWithConfidence(in cgImage: CGImage) throws -> OCRRecognitionOutput {
+  public static func recognizeWithConfidence(
+    in cgImage: CGImage,
+    automaticallyDetectsLanguage: Bool = true
+  ) throws -> OCRRecognitionOutput {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = true
-    request.automaticallyDetectsLanguage = true
+    request.automaticallyDetectsLanguage = automaticallyDetectsLanguage
 
     let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
     try handler.perform([request])
