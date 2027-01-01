@@ -543,8 +543,9 @@ public enum DirectLLMClient {
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.setValue("ZCode/2026.12.26", forHTTPHeaderField: "User-Agent")
-    request.setValue("Z Code@native", forHTTPHeaderField: "X-Title")
+    for (header, value) in ZCodeClientIdentity.sourceHeaders(appVersion: ZCodeClientIdentity.appVersion) {
+      request.setValue(value, forHTTPHeaderField: header)
+    }
     request.timeoutInterval = 180
 
     switch config.provider.wireProtocol {

@@ -561,6 +561,38 @@ struct ZCodeCoreTests {
     #expect(paths.filter { $0.hasSuffix("/access_tokens") }.count == 2)
   }
 
+  @Test("ZCodeClientIdentity mirrors the installed ZCode.app version in model and mint requests")
+  func clientIdentityMatchesInstalledZCode() throws {
+    #expect(ZCodeClientIdentity.installedAppVersion(bundlePath: "/nonexistent/ZCode.app") == nil)
+    if let installed = ZCodeClientIdentity.installedAppVersion(bundlePath: "/Applications/ZCode.app") {
+      #expect(installed.split(separator: ".").count == 3)
+      #expect(ZCodeClientIdentity.appVersion == installed)
+    } else {
+      #expect(ZCodeClientIdentity.appVersion == ZCodeClientIdentity.lastVerifiedZCodeVersion)
+    }
+    #expect(ZCodeClientIdentity.appVersion != "2026.12.26")
+
+    let headers = ZCodeClientIdentity.sourceHeaders(appVersion: "4.2.4")
+    #expect(headers["User-Agent"] == "ZCode/4.2.4")
+    #expect(headers["X-ZCode-App-Version"] == "4.2.4")
+    #expect(headers["HTTP-Referer"] == "https://zcode.z.ai")
+    #expect(headers["X-Title"] == "Z Code@native")
+
+    let cfg = DirectLLMConfig(provider: .zaiCodingPlan, model: "GLM-5.4", apiKey: "k", reasoningEffort: .high)
+    let request = try DirectLLMClient.buildRequest(
+      url: URL(string: cfg.endpointURL)!,
+      config: cfg,
+      apiKey: "k",
+      systemPrompt: "sys",
+      messages: [.user("hi")],
+      tools: []
+    )
+    #expect(request.value(forHTTPHeaderField: "User-Agent") == "ZCode/\(ZCodeClientIdentity.appVersion)")
+    #expect(request.value(forHTTPHeaderField: "X-ZCode-App-Version") == ZCodeClientIdentity.appVersion)
+    #expect(request.value(forHTTPHeaderField: "HTTP-Referer") == "https://zcode.z.ai")
+    #expect(request.value(forHTTPHeaderField: "X-Title") == "Z Code@native")
+  }
+
   @Test("NativeWorkspaceTools supports Read, Outline, Glob, Grep, Edit, Write and enforces safety")
   func workspaceToolsAndSafetyGuards() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-tools-\(UUID().uuidString)")

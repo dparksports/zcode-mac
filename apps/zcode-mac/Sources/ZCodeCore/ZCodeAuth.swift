@@ -759,7 +759,7 @@ public actor CodingPlanPATResolver {
 
   public init(
     session: URLSession = .shared,
-    clientVersion: String = "2026.12.26",
+    clientVersion: String = ZCodeClientIdentity.appVersion,
     locationStore: any ProjectKeyLocationStore = VaultProjectKeyLocationStore()
   ) {
     self.session = session

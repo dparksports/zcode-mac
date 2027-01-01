@@ -84,6 +84,7 @@ Supported built-in presets in `DirectProviderKind`:
   - Fetches 5-hour & Weekly limits via `GET {origin}/api/monitor/usage/quota/limit` (bare `Authorization: <PAT or API Key>`, supporting both `TOKENS_LIMIT` and `CREDIT_LIMIT`, envelope `code`/`msg` validation, and automatic Team Plan `?type=2` + `bigmodel-organization`/`bigmodel-project` fallback).
   - Fetches daily **ZCode MCP** quota in parallel via `GET https://zcode.z.ai/api/v1/mcp/usage` (`Authorization: Bearer <zcodeJwt>`, `X-Bigmodel-Authorization: Bearer <loginToken>`, `Bigmodel-Target-Type`), falling back to `TIME_LIMIT` when `zcodeJwt` is absent.
   - Automatically runs a non-sensitive login & quota probe upon sign-in/import/settings save and exposes `zcode-swift probe` for read-only diagnostics (never logs tokens or secrets).
+- **Client Identity (`ZCodeClientIdentity.swift`):** model-API requests (`DirectLLMClient.buildRequest`) and the Coding Plan PAT mint (`clientVersion`) identify as the installed `ZCode.app` — the client whose credentials and quota are in use — by reading `CFBundleShortVersionString` from `/Applications/ZCode.app` (then `ZCode Preview.app`), falling back to the highest ZCode release this build was verified against (`4.2.4`). Headers mirror upstream's `buildZCodeSourceHeadersFromContext`: `User-Agent: ZCode/<appVersion>`, `X-ZCode-App-Version: <appVersion>`, `HTTP-Referer: https://zcode.z.ai`; `X-Title` stays the honest `Z Code@native` (upstream default `Z Code@electron`). ZCode parses and compares these versions (e.g. `isWebRemoteControlV4AppVersion`), so a hard-coded date string must not be sent.
 - **One-Click Read-Only Import from `~/.zcode/v2/credentials.json` (`ZCodeCredentialCipher`):**
   - Pure Swift `CryptoKit` (`AES.GCM`, `SHA256`) implementation matching `packages/shared/src/credential-security/systemCredentialCipher.ts`:
     - `enc:v2:os:<24-hex-fp>:<iv>.<tag>.<ct>` (32-byte base64url key from macOS Keychain service `"ZCode Credential Encryption"`, account `SHA256(resolvedPath)`).
@@ -108,6 +109,7 @@ apps/zcode-mac/
 │   ├── ZCodeCore/                     # Pure Swift 6 library (0 external packages)
 │   │   ├── Models.swift               # Shared Sendable/Codable value types, provider presets, agent events
 │   │   ├── ZCodeAuth.swift            # CryptoKit AES-256-GCM cipher, Browser OAuth, Coding Plan PAT resolver
+│   │   ├── ZCodeClientIdentity.swift  # Installed-ZCode.app version → upstream-equivalent User-Agent / source headers
 │   │   ├── OutputCompactor.swift      # ANSI/spinner strip, pass folding, ±2-line error hydration
 │   │   ├── StructuralOutliner.swift   # Multi-language symbol outline extractor
 │   │   ├── WorkspaceSnapshotter.swift # ≤1 KB 2-level layout & scripts snapshot
@@ -171,6 +173,7 @@ apps/zcode-mac/
    - `OutputCompactor`, `StructuralOutliner`, `WorkspaceSnapshotter`, `ParallelToolScheduler`, `Microcompactor`, `TokenBenchmarkAnalyzer`, `ZCodeSettingsStore` (never writes `setting.json`; Mac-owned keys round-trip through an injected `UserDefaults`, upstream keys are read as defaults, legacy `tokenOptimizationMode` migrates once).
    - `ZCodeCredentialCipher` AES-256-GCM decryption & round-trip for `enc:v2:os:`, `enc:v2:env:`, and legacy `enc:v1:` envelopes, fingerprint mismatch rejection, and invalid ciphertext error handling.
    - `project-key-location:v2` pointer parsing (personal vs team scope, provider family mapping, origin match) and `CodingPlanPATResolver` pointer-first minting (exactly one `access_tokens` request, no discovery heuristics, `404` falls back to discovery).
+   - `ZCodeClientIdentity` header set (`User-Agent`, `X-ZCode-App-Version`, `HTTP-Referer`, `X-Title`) on every `DirectLLMClient.buildRequest` request, with the installed-bundle version lookup and its fallback.
    - `NativeWorkspaceTools` (`Read` incl. PDF text extraction + Vision OCR fallback, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, mode-aware workspace boundary access — vault files always blocked, `.plan` workspace-scoped, `.askBeforeChanges`/`.autonomous` approval-gated outside workspace, `.fullAccess` direct — read-only Bash safety classification, and `.ask`/`.plan`/`.build` mode gating).
    - `DirectLLMClient` Anthropic and OpenAI SSE stream parsing (text deltas, reasoning deltas, incremental `tool_use`/`tool_calls` JSON assembly, usage counters).
    - `NativeAgentEngine` multi-turn tool-calling execution loop with `ParallelToolScheduler` disjoint-path batching and `TokenOptimizationMode.saver` compaction.
