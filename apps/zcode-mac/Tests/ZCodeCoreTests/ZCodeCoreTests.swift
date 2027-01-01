@@ -339,6 +339,201 @@ struct ZCodeCoreTests {
     #expect(try ZCodeCredentialCipher.decrypt(nodeCiphertext, osKey: nodeKey) == "hello-from-node-zcode")
   }
 
+  // MARK: - ZCode 4.2.x project-key-location pointer + pointer-first PAT resolution
+
+  /// Builds the key exactly like ZCode: `project-key-location:v2:${encodeURIComponent(JSON.stringify([...]))}`.
+  private func projectKeyLocationKey(
+    origin: String,
+    family: String,
+    accountID: String?,
+    team: [String: Any]? = nil
+  ) throws -> String {
+    var payload: [Any] = [origin, family, accountID.map { $0 as Any } ?? NSNull(), team.map { $0 as Any } ?? NSNull(), 1, "non-team"]
+    let json = String(data: try JSONSerialization.data(withJSONObject: payload), encoding: .utf8)!
+    // JS encodeURIComponent leaves A-Z a-z 0-9 - _ . ! ~ * ' ( ) unescaped.
+    let allowed = CharacterSet(charactersIn: "-_.!~*'()").union(.alphanumerics)
+    let encoded = json.addingPercentEncoding(withAllowedCharacters: allowed)!
+    return ZCodeSharedCredentialImporter.projectKeyLocationPrefix + encoded
+  }
+
+  final class InMemoryProjectKeyLocationStore: ProjectKeyLocationStore, @unchecked Sendable {
+    var locations: [ZCodeOAuthProvider: CodingPlanKeyLocation]
+    var cleared = Set<ZCodeOAuthProvider>()
+
+    init(_ locations: [ZCodeOAuthProvider: CodingPlanKeyLocation]) {
+      self.locations = locations
+    }
+
+    func loadLocation(for provider: ZCodeOAuthProvider) -> CodingPlanKeyLocation? { locations[provider] }
+
+    func saveLocation(_ location: CodingPlanKeyLocation, for provider: ZCodeOAuthProvider) {
+      locations[provider] = location
+    }
+
+    func clearLocation(for provider: ZCodeOAuthProvider) {
+      locations[provider] = nil
+      cleared.insert(provider)
+    }
+  }
+
+  final class StubURLProtocol: URLProtocol {
+    nonisolated(unsafe) private static var handlerStorage: ((URLRequest) -> (Int, Data))?
+    nonisolated(unsafe) private static var requestStorage: [URLRequest] = []
+    private static let lock = NSLock()
+
+    static var handler: ((URLRequest) -> (Int, Data))? {
+      get { lock.lock(); defer { lock.unlock() }; return handlerStorage }
+      set { lock.lock(); defer { lock.unlock() }; handlerStorage = newValue }
+    }
+
+    static var requests: [URLRequest] {
+      lock.lock(); defer { lock.unlock() }; return requestStorage
+    }
+
+    static func reset() {
+      lock.lock(); defer { lock.unlock() }
+      handlerStorage = nil
+      requestStorage = []
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+      Self.lock.lock()
+      Self.requestStorage.append(request)
+      let handler = Self.handlerStorage
+      Self.lock.unlock()
+      let (status, data) = handler?(request) ?? (500, Data())
+      let response = HTTPURLResponse(
+        url: request.url!,
+        statusCode: status,
+        httpVersion: nil,
+        headerFields: ["Content-Type": "application/json"]
+      )!
+      client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+      client?.urlProtocol(self, didLoad: data)
+      client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+  }
+
+  @Test("ZCode 4.2.x project-key-location:v2 pointers parse personal scopes and reject team, foreign, or malformed entries")
+  func projectKeyLocationPointerParsing() throws {
+    let value = #"{"organizationId":"org-1","projectId":"proj-7","apiKeyId":"key-9"}"#
+    let personal = try projectKeyLocationKey(origin: "https://api.z.ai", family: "zai", accountID: "acct-1")
+    let parsed = ZCodeSharedCredentialImporter.parseProjectKeyLocation(key: personal, value: value)
+    #expect(parsed?.provider == .zai)
+    #expect(parsed?.origin == "https://api.z.ai")
+    #expect(parsed?.accountID == "acct-1")
+    #expect(
+      parsed?.location
+        == CodingPlanKeyLocation(organizationID: "org-1", projectID: "proj-7", apiKeyID: "key-9", accountID: "acct-1")
+    )
+
+    let bigmodel = try projectKeyLocationKey(origin: "https://open.bigmodel.cn", family: "bigmodel", accountID: "acct-1")
+    #expect(ZCodeSharedCredentialImporter.parseProjectKeyLocation(key: bigmodel, value: value)?.provider == .bigmodel)
+
+    let team = try projectKeyLocationKey(
+      origin: "https://api.z.ai",
+      family: "zai",
+      accountID: "acct-1",
+      team: ["organizationId": "org-1", "projectId": "proj-7"]
+    )
+    #expect(ZCodeSharedCredentialImporter.parseProjectKeyLocation(key: team, value: value) == nil)
+
+    let foreign = try projectKeyLocationKey(origin: "https://api.chatglm.site", family: "zai", accountID: "acct-1")
+    #expect(ZCodeSharedCredentialImporter.parseProjectKeyLocation(key: foreign, value: value) == nil)
+
+    #expect(ZCodeSharedCredentialImporter.parseProjectKeyLocation(key: "project-key-location:v1:%5B%5D", value: value) == nil)
+    #expect(ZCodeSharedCredentialImporter.parseProjectKeyLocation(key: personal, value: #"{"organizationId":"org-1"}"#) == nil)
+  }
+
+  @Test("Read-only credentials import surfaces ZCode 4.2.x project key locations")
+  func importerSurfacesProjectKeyLocations() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-creds-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let url = tmpDir.appendingPathComponent("credentials.json")
+    let json: [String: Any] = [
+      "oauth:active_provider": "zai",
+      "oauth:zai:access_token": "plain-token",
+      "oauth:zai:user_info": #"{"user_id":"acct-1","email":"dev@example.com"}"#,
+      try projectKeyLocationKey(origin: "https://api.z.ai", family: "zai", accountID: "acct-1"):
+        #"{"organizationId":"org-1","projectId":"proj-7","apiKeyId":"key-9"}"#,
+    ]
+    try JSONSerialization.data(withJSONObject: json).write(to: url)
+
+    let imported = try ZCodeSharedCredentialImporter.importReadOnly(credentialsURL: url, env: [:])
+    #expect(imported.failedCount == 0)
+    #expect(imported.zaiAccessToken == "plain-token")
+    #expect(
+      imported.projectKeyLocations[.zai]
+        == CodingPlanKeyLocation(organizationID: "org-1", projectID: "proj-7", apiKeyID: "key-9", accountID: "acct-1")
+    )
+  }
+
+  @Test("CodingPlanPATResolver mints against ZCode's persisted key location without discovery and falls back on 404")
+  func patResolverUsesPersistedKeyLocationFirst() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [StubURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    StubURLProtocol.reset()
+    defer { StubURLProtocol.reset() }
+
+    let stored = CodingPlanKeyLocation(organizationID: "org-1", projectID: "proj-7", apiKeyID: "key-9", accountID: "acct-1")
+
+    // Pointer present: exactly one request, straight to the mint endpoint — no getCustomerInfo, no name heuristics.
+    let store = InMemoryProjectKeyLocationStore([.zai: stored])
+    let resolver = CodingPlanPATResolver(session: session, clientVersion: "test", locationStore: store)
+    StubURLProtocol.handler = { request in
+      if request.url?.path.hasSuffix("/api_keys/key-9/access_tokens") == true {
+        return (200, Data(#"{"data":{"accessToken":"pat-1","expiresAt":9999999999999}}"#.utf8))
+      }
+      return (500, Data())
+    }
+    #expect(try await resolver.resolvePAT(provider: .zai, loginToken: "login-token") == "pat-1")
+    #expect(StubURLProtocol.requests.count == 1)
+    #expect(
+      StubURLProtocol.requests.first?.url?.path
+        == "/api/biz/v1/organization/org-1/projects/proj-7/api_keys/key-9/access_tokens"
+    )
+    #expect(store.cleared.isEmpty)
+
+    // 404 on the persisted key: discard it, rediscover exactly once, and persist the replacement.
+    StubURLProtocol.reset()
+    let store2 = InMemoryProjectKeyLocationStore([.zai: stored])
+    let resolver2 = CodingPlanPATResolver(session: session, clientVersion: "test", locationStore: store2)
+    StubURLProtocol.handler = { request in
+      let path = request.url?.path ?? ""
+      if path.hasSuffix("/api_keys/key-9/access_tokens") { return (404, Data()) }
+      if path.hasSuffix("/api/biz/customer/getCustomerInfo") {
+        return (
+          200,
+          Data(
+            #"{"data":{"organizations":[{"organizationId":"org-2","organizationName":"默认机构","projects":[{"projectId":"proj-2","projectName":"默认项目"}]}]}}"#.utf8
+          )
+        )
+      }
+      if path.hasSuffix("/api_keys"), request.httpMethod == "GET" {
+        return (200, Data(#"{"data":[{"name":"zcode-api-key","apiKey":"key-2"}]}"#.utf8))
+      }
+      if path.hasSuffix("/api_keys/key-2/access_tokens") {
+        return (200, Data(#"{"data":{"accessToken":"pat-2","expiresAt":9999999999999}}"#.utf8))
+      }
+      return (500, Data())
+    }
+    #expect(try await resolver2.resolvePAT(provider: .zai, loginToken: "login-token") == "pat-2")
+    #expect(store2.cleared == [.zai])
+    #expect(store2.locations[.zai]?.apiKeyID == "key-2")
+    let paths = StubURLProtocol.requests.compactMap { $0.url?.path }
+    #expect(paths.contains { $0.hasSuffix("/getCustomerInfo") })
+    #expect(paths.filter { $0.hasSuffix("/access_tokens") }.count == 2)
+  }
+
   @Test("NativeWorkspaceTools supports Read, Outline, Glob, Grep, Edit, Write and enforces safety")
   func workspaceToolsAndSafetyGuards() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-tools-\(UUID().uuidString)")

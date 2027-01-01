@@ -397,6 +397,38 @@ public struct ZCodeOAuthAccount: Codable, Sendable, Equatable {
   }
 }
 
+/// Coding Plan project key location that ZCode 4.2.x resolves once at login and persists in
+/// `~/.zcode/v2/credentials.json` as `project-key-location:v2:<urlencoded JSON>` (value `{"organizationId","projectId","apiKeyId"}`).
+/// Non-secret identifiers only.
+public struct CodingPlanKeyLocation: Codable, Sendable, Equatable {
+  public let organizationID: String
+  public let projectID: String
+  public let apiKeyID: String
+  /// Account the location was resolved for; a location bound to another account is never reused.
+  public var accountID: String?
+
+  public init(organizationID: String, projectID: String, apiKeyID: String, accountID: String? = nil) {
+    self.organizationID = organizationID
+    self.projectID = projectID
+    self.apiKeyID = apiKeyID
+    self.accountID = accountID
+  }
+
+  public init?(jsonObject: [String: Any]) {
+    guard let organizationID = jsonObject["organizationId"] as? String, !organizationID.isEmpty,
+      let projectID = jsonObject["projectId"] as? String, !projectID.isEmpty,
+      let apiKeyID = jsonObject["apiKeyId"] as? String, !apiKeyID.isEmpty
+    else {
+      return nil
+    }
+    self.init(organizationID: organizationID, projectID: projectID, apiKeyID: apiKeyID)
+  }
+
+  public var isValid: Bool {
+    !organizationID.isEmpty && !projectID.isEmpty && !apiKeyID.isEmpty
+  }
+}
+
 public enum DirectProviderKind: String, Codable, Sendable, CaseIterable, Identifiable {
   case zaiCodingPlan
   case bigmodelCodingPlan

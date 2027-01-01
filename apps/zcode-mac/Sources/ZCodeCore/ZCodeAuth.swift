@@ -251,6 +251,8 @@ public struct ImportedZCodeCredentials: Sendable, Equatable {
   public var bigmodelAccessToken: String?
   public var zcodeJwtToken: String?
   public var apiKeysByProvider: [DirectProviderKind: String]
+  /// Personal Coding Plan key locations persisted by ZCode 4.2.x (`project-key-location:v2:*`), per provider.
+  public var projectKeyLocations: [ZCodeOAuthProvider: CodingPlanKeyLocation]
   public var decryptedCount: Int
   public var failedCount: Int
 
@@ -262,6 +264,7 @@ public struct ImportedZCodeCredentials: Sendable, Equatable {
     bigmodelAccessToken: String? = nil,
     zcodeJwtToken: String? = nil,
     apiKeysByProvider: [DirectProviderKind: String] = [:],
+    projectKeyLocations: [ZCodeOAuthProvider: CodingPlanKeyLocation] = [:],
     decryptedCount: Int = 0,
     failedCount: Int = 0
   ) {
@@ -272,6 +275,7 @@ public struct ImportedZCodeCredentials: Sendable, Equatable {
     self.bigmodelAccessToken = bigmodelAccessToken
     self.zcodeJwtToken = zcodeJwtToken
     self.apiKeysByProvider = apiKeysByProvider
+    self.projectKeyLocations = projectKeyLocations
     self.decryptedCount = decryptedCount
     self.failedCount = failedCount
   }
@@ -362,7 +366,65 @@ public enum ZCodeSharedCredentialImporter {
       }
     }
 
+    // ZCode 4.2.x pins the Coding Plan org/project/key per account; reuse it instead of re-discovering by name.
+    for (key, value) in decrypted where key.hasPrefix(Self.projectKeyLocationPrefix) {
+      if let pointer = Self.parseProjectKeyLocation(key: key, value: value) {
+        result.projectKeyLocations[pointer.provider] = pointer.location
+      }
+    }
+
     return result
+  }
+
+  public static let projectKeyLocationPrefix = "project-key-location:v2:"
+
+  public struct ProjectKeyLocationPointer: Sendable, Equatable {
+    public let provider: ZCodeOAuthProvider
+    public let origin: String
+    public let accountID: String?
+    public let location: CodingPlanKeyLocation
+  }
+
+  /// Parses ZCode 4.2.x's `project-key-location:v2:<urlencoded JSON>` entry. The key payload is
+  /// `[origin, family, accountId, team|null, usageScene, selection]` and the decrypted value is
+  /// `{"organizationId","projectId","apiKeyId"}`. Returns nil for team-scoped pointers (separate
+  /// resolution path upstream), foreign origins, unknown families, or malformed entries.
+  public static func parseProjectKeyLocation(key: String, value: String) -> ProjectKeyLocationPointer? {
+    guard key.hasPrefix(projectKeyLocationPrefix) else { return nil }
+    let encoded = String(key.dropFirst(projectKeyLocationPrefix.count))
+    guard let decoded = encoded.removingPercentEncoding,
+      let payload = try? JSONSerialization.jsonObject(with: Data(decoded.utf8)) as? [Any],
+      payload.count >= 3,
+      let origin = payload[0] as? String, !origin.isEmpty,
+      let family = payload[1] as? String,
+      let provider = provider(forCredentialFamily: family),
+      origin == provider.apiOrigin,
+      payload.count <= 3 || payload[3] is NSNull,
+      let valueObject = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any],
+      let location = CodingPlanKeyLocation(jsonObject: valueObject)
+    else {
+      return nil
+    }
+    let accountID = (payload[2] as? String).flatMap { $0.isEmpty ? nil : $0 }
+    return ProjectKeyLocationPointer(
+      provider: provider,
+      origin: origin,
+      accountID: accountID,
+      location: CodingPlanKeyLocation(
+        organizationID: location.organizationID,
+        projectID: location.projectID,
+        apiKeyID: location.apiKeyID,
+        accountID: accountID
+      )
+    )
+  }
+
+  static func provider(forCredentialFamily family: String) -> ZCodeOAuthProvider? {
+    switch family.lowercased() {
+    case "zai": return .zai
+    case "bigmodel", "zai_cn": return .bigmodel
+    default: return nil
+    }
   }
 
   private static func parseUserInfo(_ raw: String?, provider: ZCodeOAuthProvider) -> ZCodeOAuthAccount {
@@ -638,6 +700,30 @@ public enum CodingPlanPATError: Error, LocalizedError {
   }
 }
 
+/// Read/write access to the persisted Coding Plan key location for a provider.
+public protocol ProjectKeyLocationStore: Sendable {
+  func loadLocation(for provider: ZCodeOAuthProvider) -> CodingPlanKeyLocation?
+  func saveLocation(_ location: CodingPlanKeyLocation, for provider: ZCodeOAuthProvider)
+  func clearLocation(for provider: ZCodeOAuthProvider)
+}
+
+/// Default store backed by `ZCode Mac`'s owner-only encrypted vault, account-bound via `ZCodeNativeAuthStore`.
+public struct VaultProjectKeyLocationStore: ProjectKeyLocationStore {
+  public init() {}
+
+  public func loadLocation(for provider: ZCodeOAuthProvider) -> CodingPlanKeyLocation? {
+    ZCodeNativeAuthStore.loadProjectKeyLocation(provider: provider)
+  }
+
+  public func saveLocation(_ location: CodingPlanKeyLocation, for provider: ZCodeOAuthProvider) {
+    _ = ZCodeNativeAuthStore.saveProjectKeyLocation(location, for: provider)
+  }
+
+  public func clearLocation(for provider: ZCodeOAuthProvider) {
+    ZCodeNativeAuthStore.clearProjectKeyLocation(for: provider)
+  }
+}
+
 /// Pure Swift actor matching `ProjectAccessTokenClient` (`packages/shared/src/project-access-token-client.ts`).
 /// Mints and caches short-lived Coding Plan PATs in memory, refreshing 120 seconds before expiry.
 public actor CodingPlanPATResolver {
@@ -645,6 +731,16 @@ public actor CodingPlanPATResolver {
     let organizationID: String
     let projectID: String
     let apiKeyID: String
+
+    init(organizationID: String, projectID: String, apiKeyID: String) {
+      self.organizationID = organizationID
+      self.projectID = projectID
+      self.apiKeyID = apiKeyID
+    }
+
+    init(_ stored: CodingPlanKeyLocation) {
+      self.init(organizationID: stored.organizationID, projectID: stored.projectID, apiKeyID: stored.apiKeyID)
+    }
   }
 
   private struct CachedPAT: Sendable {
@@ -655,17 +751,26 @@ public actor CodingPlanPATResolver {
 
   private var locations: [String: KeyLocation] = [:]
   private var cachedPATs: [String: CachedPAT] = [:]
+  /// Providers whose persisted location was rejected by the mint endpoint during this process.
+  private var discardedStoredLocations = Set<ZCodeOAuthProvider>()
   private let session: URLSession
   private let clientVersion: String
+  private let locationStore: any ProjectKeyLocationStore
 
-  public init(session: URLSession = .shared, clientVersion: String = "2026.12.26") {
+  public init(
+    session: URLSession = .shared,
+    clientVersion: String = "2026.12.26",
+    locationStore: any ProjectKeyLocationStore = VaultProjectKeyLocationStore()
+  ) {
     self.session = session
     self.clientVersion = clientVersion
+    self.locationStore = locationStore
   }
 
   public func clear() {
     locations.removeAll()
     cachedPATs.removeAll()
+    discardedStoredLocations.removeAll()
   }
 
   public func resolvePAT(
@@ -692,8 +797,24 @@ public actor CodingPlanPATResolver {
     let location: KeyLocation
     if !forceRefresh, let existing = locations[scopeKey] {
       location = existing
+    } else if !discardedStoredLocations.contains(provider), let stored = locationStore.loadLocation(for: provider) {
+      // Prefer the exact org/project/key ZCode 4.2.x resolved at login over the discovery heuristics below.
+      location = KeyLocation(stored)
+      locations[scopeKey] = location
+    } else if let existing = locations[scopeKey] {
+      // A forced refresh only needs a new PAT; keep the known location instead of re-discovering it.
+      location = existing
     } else {
-      location = try await fetchOrCreateKeyLocation(provider: provider, origin: origin, loginToken: cleaned)
+      let discovered = try await fetchOrCreateKeyLocation(provider: provider, origin: origin, loginToken: cleaned)
+      locationStore.saveLocation(
+        CodingPlanKeyLocation(
+          organizationID: discovered.organizationID,
+          projectID: discovered.projectID,
+          apiKeyID: discovered.apiKeyID
+        ),
+        for: provider
+      )
+      location = discovered
       locations[scopeKey] = location
     }
 
@@ -713,7 +834,10 @@ public actor CodingPlanPATResolver {
     let (body, resp) = try await session.data(for: req)
     guard let http = resp as? HTTPURLResponse else { throw CodingPlanPATError.invalidResponse }
     if http.statusCode == 404 {
+      // The key behind this location no longer exists: drop the persisted pointer and rediscover.
       locations.removeValue(forKey: scopeKey)
+      discardedStoredLocations.insert(provider)
+      locationStore.clearLocation(for: provider)
       if !forceRefresh {
         return try await resolvePAT(provider: provider, loginToken: cleaned, forceRefresh: true)
       }
@@ -878,10 +1002,17 @@ public enum ZCodeNativeAuthStore {
       if let jwtToken = jwtToken?.trimmingCharacters(in: .whitespacesAndNewlines), !jwtToken.isEmpty {
         vault["oauth_zcode_jwt"] = jwtToken
       }
+      // A different account signing in invalidates the key location resolved for the previous one.
+      if let raw = vault[projectKeyLocationAccount(account.provider)],
+        let previous = Self.decodeProjectKeyLocation(raw),
+        let bound = previous.accountID, !bound.isEmpty, bound != account.userID
+      {
+        vault[projectKeyLocationAccount(account.provider)] = nil
+      }
     }
   }
 
-  /// Saves all imported OAuth tokens, JWT, and API keys in ONE atomic Keychain write.
+  /// Saves all imported OAuth tokens, JWT, API keys, and Coding Plan key locations in ONE atomic Keychain write.
   public static func saveImportedCredentials(_ imported: ImportedZCodeCredentials) -> Bool {
     if let acct = imported.zaiAccount, let data = try? JSONEncoder().encode(acct) {
       profileDefaults().set(data, forKey: profileDefaultsKey(.zai))
@@ -902,7 +1033,64 @@ public enum ZCodeNativeAuthStore {
       for (provider, key) in imported.apiKeysByProvider {
         vault["direct_api_key_\(provider.rawValue)"] = key
       }
+      for (provider, location) in imported.projectKeyLocations {
+        if let raw = Self.encodeProjectKeyLocation(location) {
+          vault[projectKeyLocationAccount(provider)] = raw
+        }
+      }
     }
+  }
+
+  // MARK: Coding Plan project key location (non-secret org/project/key ids, ZCode 4.2.x `project-key-location:v2`)
+
+  private static func projectKeyLocationAccount(_ provider: ZCodeOAuthProvider) -> String {
+    "project_key_location_\(provider.rawValue)"
+  }
+
+  private static func encodeProjectKeyLocation(_ location: CodingPlanKeyLocation) -> String? {
+    guard location.isValid, let data = try? JSONEncoder().encode(location) else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+
+  private static func decodeProjectKeyLocation(_ raw: String) -> CodingPlanKeyLocation? {
+    guard let data = raw.data(using: .utf8),
+      let location = try? JSONDecoder().decode(CodingPlanKeyLocation.self, from: data),
+      location.isValid
+    else {
+      return nil
+    }
+    return location
+  }
+
+  /// Key location copied from ZCode's `project-key-location:v2` pointer (or discovered by `ZCode Mac`).
+  /// Returns nil when absent, malformed, or bound to an account other than the one currently signed in.
+  public static func loadProjectKeyLocation(provider: ZCodeOAuthProvider) -> CodingPlanKeyLocation? {
+    guard let raw = KeychainSecretStore.load(account: projectKeyLocationAccount(provider)),
+      let location = Self.decodeProjectKeyLocation(raw)
+    else {
+      return nil
+    }
+    if let bound = location.accountID, !bound.isEmpty,
+      let current = loadOAuthAccount(provider: provider)?.userID, !current.isEmpty, current != bound
+    {
+      return nil
+    }
+    return location
+  }
+
+  /// Locations discovered by `ZCode Mac` itself are stamped with the signed-in account so a later
+  /// account switch cannot reuse them.
+  public static func saveProjectKeyLocation(_ location: CodingPlanKeyLocation, for provider: ZCodeOAuthProvider) -> Bool {
+    var stamped = location
+    if stamped.accountID == nil {
+      stamped.accountID = loadOAuthAccount(provider: provider)?.userID
+    }
+    guard let raw = Self.encodeProjectKeyLocation(stamped) else { return false }
+    return KeychainSecretStore.updateBatch { $0[projectKeyLocationAccount(provider)] = raw }
+  }
+
+  public static func clearProjectKeyLocation(for provider: ZCodeOAuthProvider) {
+    _ = KeychainSecretStore.updateBatch { $0[projectKeyLocationAccount(provider)] = nil }
   }
 
   public static func saveZCodeJWT(_ jwt: String) -> Bool {
@@ -935,6 +1123,7 @@ public enum ZCodeNativeAuthStore {
     profileDefaults().removeObject(forKey: profileDefaultsKey(provider))
     _ = KeychainSecretStore.updateBatch { vault in
       vault["oauth_access_token_\(provider.rawValue)"] = nil
+      vault[projectKeyLocationAccount(provider)] = nil
     }
   }
 
