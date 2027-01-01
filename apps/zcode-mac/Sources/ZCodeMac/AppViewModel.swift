@@ -2082,6 +2082,17 @@ private final class SessionRuntime {
         ]
       } else {
         messages = historical
+        // ZCode 4.2.x sessions routinely run far past the retained window; say so instead of looking truncated.
+        let storedCount = taskStore.cliSessionMessageCount(sessionID: task.id)
+        if storedCount > ZCodeTaskIndexStore.cliHistoryMessageLimit {
+          messages.insert(
+            ChatMessage(
+              role: .system,
+              text: "Showing the most recent \(historical.count) of \(storedCount) messages in **\(task.title)** — earlier turns remain in ZCode."
+            ),
+            at: 0
+          )
+        }
       }
       contextUsage = ContextUsageState()
       contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: directModel)

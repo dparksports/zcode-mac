@@ -270,9 +270,13 @@ public struct ZCodeTaskIndexStore: Sendable {
     return tasks
   }
 
+  /// Default number of most-recent CLI messages loaded per session.
+  public static let cliHistoryMessageLimit = 80
+
   /// Read-only loader for historical conversation messages from `~/.zcode/cli/db/db.sqlite`.
   /// Never mutates the CLI SQLite database or triggers its 76 purge/sequence triggers.
-  public func loadCLISessionMessages(sessionID: String, limit: Int = 80) -> [ChatMessage] {
+  /// Retains the newest `limit` messages (ZCode 4.2.x sessions routinely exceed this) and returns them chronologically.
+  public func loadCLISessionMessages(sessionID: String, limit: Int = ZCodeTaskIndexStore.cliHistoryMessageLimit) -> [ChatMessage] {
     guard FileManager.default.fileExists(atPath: cliDatabaseURL.path) else { return [] }
     var db: OpaquePointer?
     guard sqlite3_open_v2(cliDatabaseURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
@@ -281,12 +285,12 @@ public struct ZCodeTaskIndexStore: Sendable {
     }
     defer { sqlite3_close(db) }
 
-    // 1. Load messages in chronological sequence
+    // 1. Select the newest `limit` messages, then restore chronological order below.
     let msgSQL = """
       SELECT id, time_created, data
       FROM message
       WHERE session_id = ?
-      ORDER BY COALESCE(sequence, 0) ASC, time_created ASC, id ASC
+      ORDER BY COALESCE(sequence, 0) DESC, time_created DESC, id DESC
       LIMIT ?;
       """
     var msgStmt: OpaquePointer?
@@ -312,12 +316,18 @@ public struct ZCodeTaskIndexStore: Sendable {
       rawMessages.append(RawMsg(id: id, role: role, timestamp: Date(timeIntervalSince1970: seconds)))
     }
     guard !rawMessages.isEmpty else { return [] }
+    rawMessages.reverse()
 
-    // 2. Load parts for this session
+    // 2. Load parts only for the retained messages (same newest-window subquery), in per-message order.
     let partSQL = """
       SELECT message_id, data
       FROM part
-      WHERE session_id = ?
+      WHERE session_id = ? AND message_id IN (
+        SELECT id FROM message
+        WHERE session_id = ?
+        ORDER BY COALESCE(sequence, 0) DESC, time_created DESC, id DESC
+        LIMIT ?
+      )
       ORDER BY COALESCE(sequence, 0) ASC, time_created ASC, id ASC;
       """
     var partStmt: OpaquePointer?
@@ -325,6 +335,8 @@ public struct ZCodeTaskIndexStore: Sendable {
     if sqlite3_prepare_v2(db, partSQL, -1, &partStmt, nil) == SQLITE_OK, let partStmt {
       defer { sqlite3_finalize(partStmt) }
       sqlite3_bind_text(partStmt, 1, sessionID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+      sqlite3_bind_text(partStmt, 2, sessionID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+      sqlite3_bind_int(partStmt, 3, Int32(limit))
       while sqlite3_step(partStmt) == SQLITE_ROW {
         guard let msgID = Self.columnText(partStmt, 0),
           let partStr = Self.columnText(partStmt, 1),
@@ -391,6 +403,27 @@ public struct ZCodeTaskIndexStore: Sendable {
   private static func columnText(_ stmt: OpaquePointer, _ index: Int32) -> String? {
     guard let cStr = sqlite3_column_text(stmt, index) else { return nil }
     return String(cString: cStr)
+  }
+
+  /// Total number of CLI messages stored for a session (0 when the database or session is unavailable),
+  /// so callers can tell when `loadCLISessionMessages` retained only the newest window.
+  public func cliSessionMessageCount(sessionID: String) -> Int {
+    guard FileManager.default.fileExists(atPath: cliDatabaseURL.path) else { return 0 }
+    var db: OpaquePointer?
+    guard sqlite3_open_v2(cliDatabaseURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+      if let db { sqlite3_close(db) }
+      return 0
+    }
+    defer { sqlite3_close(db) }
+
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, "SELECT count(*) FROM message WHERE session_id = ?;", -1, &stmt, nil) == SQLITE_OK, let stmt else {
+      return 0
+    }
+    defer { sqlite3_finalize(stmt) }
+    sqlite3_bind_text(stmt, 1, sessionID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+    guard sqlite3_step(stmt) == SQLITE_ROW else { return 0 }
+    return Int(sqlite3_column_int64(stmt, 0))
   }
 }
 

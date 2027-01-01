@@ -232,6 +232,46 @@ struct ZCodeCoreTests {
     #expect(history[1].reasoning == "Checking repo")
   }
 
+  @Test("ZCodeTaskIndexStore keeps the newest messages of long 4.2.x sessions in chronological order")
+  func taskIndexStoreKeepsNewestMessagesForLongSessions() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-long-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let cliDB = tmpDir.appendingPathComponent("db.sqlite")
+    var cdb: OpaquePointer?
+    #expect(sqlite3_open(cliDB.path, &cdb) == SQLITE_OK)
+    var cliSQL = """
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, sequence INTEGER);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT, sequence INTEGER);
+      """
+    for i in 0..<100 {
+      let role = i % 2 == 0 ? "user" : "assistant"
+      let ts = 1_735_200_000_000 + Int64(i) * 1000
+      cliSQL += "\nINSERT INTO message VALUES ('m\(i)', 'sess_long', \(ts), \(ts), '{\"role\":\"\(role)\"}', \(i));"
+      cliSQL += "\nINSERT INTO part VALUES ('p\(i)', 'm\(i)', 'sess_long', \(ts), \(ts), '{\"type\":\"text\",\"text\":\"turn \(i)\"}', 0);"
+    }
+    #expect(sqlite3_exec(cdb, cliSQL, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(cdb)
+
+    let store = ZCodeTaskIndexStore(
+      databaseURL: tmpDir.appendingPathComponent("missing-tasks-index.sqlite"),
+      cliDatabaseURL: cliDB
+    )
+    #expect(store.cliSessionMessageCount(sessionID: "sess_long") == 100)
+    #expect(store.cliSessionMessageCount(sessionID: "sess_missing") == 0)
+
+    let history = store.loadCLISessionMessages(sessionID: "sess_long")
+    #expect(history.count == 80)
+    #expect(history.first?.text == "turn 20")
+    #expect(history.last?.text == "turn 99")
+    #expect(history.first?.role == .user)
+    #expect(zip(history, history.dropFirst()).allSatisfy { $0.0.timestamp <= $0.1.timestamp })
+
+    let tail = store.loadCLISessionMessages(sessionID: "sess_long", limit: 3)
+    #expect(tail.map(\.text) == ["turn 97", "turn 98", "turn 99"])
+  }
+
   @Test("ZCodeCredentialCipher decrypts v2:os, v2:env, and legacy v1 AES-256-GCM envelopes")
   func credentialCipherRoundTripsAndRejectsMismatch() throws {
     let osKey = ZCodeCredentialCipher.sha256Data(Data("test-master-os-key-32-bytes".utf8))
