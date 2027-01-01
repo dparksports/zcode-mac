@@ -1428,6 +1428,70 @@ private struct ReasoningEffortSlider: View {
   }
 }
 
+/// Attachments ZCode 4.2.x stored as `file` parts on a user message. Attachments whose original
+/// local file still exists reuse the deliverable chip strip (lens preview, reveal, open); files
+/// ZCode copied into its artifact store, or that no longer exist, appear as inert name chips.
+private struct ImportedAttachmentChips: View {
+  let attachments: [ChatAttachment]
+  let workspacePath: String
+
+  private var deliverables: [GeneratedDeliverable] {
+    var seen = Set<String>()
+    return attachments.compactMap { attachment in
+      guard let path = attachment.filePath, !seen.contains(path),
+        FileManager.default.fileExists(atPath: path)
+      else { return nil }
+      seen.insert(path)
+      let url = URL(fileURLWithPath: path)
+      let ext = url.pathExtension.lowercased()
+      return GeneratedDeliverable(
+        url: url,
+        wasCreated: false,
+        isDocument: ["md", "markdown", "html", "htm", "pdf", "svg", "txt"].contains(ext),
+        isExternal: true
+      )
+    }
+  }
+
+  private var unavailable: [ChatAttachment] {
+    let localPaths = Set(deliverables.map(\.url.path))
+    return attachments.filter { $0.filePath.map(localPaths.contains) != true }
+  }
+
+  var body: some View {
+    HStack {
+      Spacer(minLength: 72)
+      VStack(alignment: .trailing, spacing: 6) {
+        let local = deliverables
+        if !local.isEmpty {
+          GeneratedFilesChipStrip(deliverables: local, workspacePath: workspacePath)
+            .frame(maxWidth: 420, alignment: .trailing)
+        }
+        let missing = unavailable
+        if !missing.isEmpty {
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+              ForEach(missing) { attachment in
+                HStack(spacing: 5) {
+                  Image(systemName: attachment.isImage ? "photo" : "doc")
+                  Text(attachment.fileName).lineLimit(1)
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.06)))
+                .help(attachment.mimeType ?? "Attachment (original file unavailable)")
+              }
+            }
+          }
+          .frame(maxWidth: 360, alignment: .trailing)
+        }
+      }
+    }
+  }
+}
+
 private struct UserPromptBubbleView: View {
   @Environment(\.zcodeFontScale) private var fontScale
   @Environment(\.zcodeSearchHighlightTerms) private var searchHighlightTerms
@@ -1513,7 +1577,12 @@ private struct MessageRowView: View {
   var body: some View {
     switch message.role {
     case .user:
-      UserPromptBubbleView(text: message.text)
+      VStack(alignment: .trailing, spacing: 6) {
+        if !message.attachments.isEmpty {
+          ImportedAttachmentChips(attachments: message.attachments, workspacePath: workspacePath)
+        }
+        UserPromptBubbleView(text: message.text)
+      }
 
     case .system:
       HStack(spacing: 8) {

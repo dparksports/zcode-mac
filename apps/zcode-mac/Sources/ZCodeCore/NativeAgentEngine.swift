@@ -849,7 +849,11 @@ public enum NativeAgentEngine {
           var wireMessages: [AgentWireMessage] = history.compactMap { msg in
             switch msg.role {
             case .user:
-              return .user(msg.text)
+              var text = msg.text
+              if let note = ChatAttachment.wireNote(for: msg.attachments) {
+                text = text.isEmpty ? note : "\(text)\n\n\(note)"
+              }
+              return .user(text)
             case .assistant:
               let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
               guard !trimmed.isEmpty else { return nil }

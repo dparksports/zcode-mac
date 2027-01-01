@@ -1000,6 +1000,52 @@ public enum AssistantTurnSegment: Identifiable, Codable, Hashable, Sendable {
   }
 }
 
+/// File attachment ZCode 4.2.x stores as a `file` part on a user message (`url`, `mime`, `filename`,
+/// `source.path`). `url` is a `zcode-artifact://…` reference when ZCode copied the file into its artifact store.
+public struct ChatAttachment: Codable, Hashable, Sendable, Identifiable {
+  public var id: String { "\(fileName)|\(filePath ?? remoteURL ?? "")" }
+  public let fileName: String
+  public let mimeType: String?
+  /// Original local path when the file was attached from disk; it may no longer exist.
+  public let filePath: String?
+  /// Raw `url` from the part (local path, `zcode-artifact://…`, or remote URL).
+  public let remoteURL: String?
+
+  public init(fileName: String, mimeType: String?, filePath: String? = nil, remoteURL: String? = nil) {
+    self.fileName = fileName
+    self.mimeType = mimeType
+    self.filePath = filePath
+    self.remoteURL = remoteURL
+  }
+
+  public var isImage: Bool {
+    (mimeType ?? "").lowercased().hasPrefix("image/")
+  }
+
+  init?(filePart part: [String: Any]) {
+    let source = part["source"] as? [String: Any]
+    let sourcePath = (source?["type"] as? String) == "file" ? source?["path"] as? String : nil
+    let url = part["url"] as? String
+    let name = ((part["filename"] as? String).flatMap { $0.isEmpty ? nil : $0 })
+      ?? sourcePath.map { ($0 as NSString).lastPathComponent }
+      ?? url.map { ($0 as NSString).lastPathComponent }
+    guard let name, !name.isEmpty else { return nil }
+    self.init(
+      fileName: name,
+      mimeType: part["mime"] as? String,
+      filePath: sourcePath.flatMap { $0.isEmpty ? nil : $0 },
+      remoteURL: url.flatMap { $0.isEmpty ? nil : $0 }
+    )
+  }
+
+  /// Compact note appended to replayed user text so the model knows which files the user attached.
+  public static func wireNote(for attachments: [ChatAttachment]) -> String? {
+    let names = attachments.map(\.fileName).filter { !$0.isEmpty }
+    guard !names.isEmpty else { return nil }
+    return "[Attachments: \(names.joined(separator: ", "))]"
+  }
+}
+
 public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
   public let id: String
   public let role: ChatRole
@@ -1013,6 +1059,7 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
   public let timestamp: Date
   public var isStreaming: Bool
   public var compactedPlaceholder: Bool
+  public var attachments: [ChatAttachment]
 
   public init(
     id: String = UUID().uuidString,
@@ -1026,7 +1073,8 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     wasInterrupted: Bool = false,
     timestamp: Date = Date(),
     isStreaming: Bool = false,
-    compactedPlaceholder: Bool = false
+    compactedPlaceholder: Bool = false,
+    attachments: [ChatAttachment] = []
   ) {
     self.id = id
     self.role = role
@@ -1040,9 +1088,10 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     self.timestamp = timestamp
     self.isStreaming = isStreaming
     self.compactedPlaceholder = compactedPlaceholder
+    self.attachments = attachments
   }
 
-  /// Backwards-compatible decoding for sessions saved before `segments`/`durationMs`/`wasInterrupted` existed.
+  /// Backwards-compatible decoding for sessions saved before `segments`/`durationMs`/`wasInterrupted`/`attachments` existed.
   public init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     id = try container.decode(String.self, forKey: .id)
@@ -1057,6 +1106,7 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     timestamp = try container.decode(Date.self, forKey: .timestamp)
     isStreaming = try container.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
     compactedPlaceholder = try container.decodeIfPresent(Bool.self, forKey: .compactedPlaceholder) ?? false
+    attachments = try container.decodeIfPresent([ChatAttachment].self, forKey: .attachments) ?? []
   }
 
   /// Ordered chronological segments (falls back to synthesizing segments from legacy flat fields).

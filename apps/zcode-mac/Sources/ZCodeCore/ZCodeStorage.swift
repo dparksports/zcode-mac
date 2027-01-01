@@ -352,6 +352,7 @@ public struct ZCodeTaskIndexStore: Sendable {
       var textSegments: [String] = []
       var reasoningSegments: [String] = []
       var toolCalls: [ToolCallRecord] = []
+      var attachments: [ChatAttachment] = []
 
       for part in parts {
         let type = part["type"] as? String
@@ -363,6 +364,10 @@ public struct ZCodeTaskIndexStore: Sendable {
         } else if type == "reasoning" {
           if let text = part["text"] as? String, !text.isEmpty {
             reasoningSegments.append(text)
+          }
+        } else if type == "file" {
+          if let attachment = ChatAttachment(filePart: part) {
+            attachments.append(attachment)
           }
         } else if type == "tool" {
           let toolName = (part["tool"] as? String) ?? "Tool"
@@ -385,7 +390,7 @@ public struct ZCodeTaskIndexStore: Sendable {
 
       let combinedText = textSegments.joined(separator: "\n")
       let combinedReasoning = reasoningSegments.isEmpty ? nil : reasoningSegments.joined(separator: "\n")
-      guard !combinedText.isEmpty || !toolCalls.isEmpty else { continue }
+      guard !combinedText.isEmpty || !toolCalls.isEmpty || !attachments.isEmpty else { continue }
       loaded.append(
         ChatMessage(
           id: raw.id,
@@ -393,7 +398,8 @@ public struct ZCodeTaskIndexStore: Sendable {
           text: combinedText,
           reasoning: combinedReasoning,
           toolCalls: toolCalls,
-          timestamp: raw.timestamp
+          timestamp: raw.timestamp,
+          attachments: attachments
         )
       )
     }

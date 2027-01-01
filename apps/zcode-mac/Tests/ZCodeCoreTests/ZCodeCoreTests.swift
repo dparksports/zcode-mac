@@ -210,6 +210,8 @@ struct ZCodeCoreTests {
       INSERT INTO part VALUES ('p2', 'm2', 'sess_1', 1735200001000, 1735200001000, '{"type":"reasoning","text":"Checking repo"}', 0);
       INSERT INTO part VALUES ('p3', 'm2', 'sess_1', 1735200001000, 1735200001000, '{"type":"text","text":"Two items remain."}', 1);
       INSERT INTO part VALUES ('p4', 'm2', 'sess_1', 1735200001000, 1735200001000, '{"type":"text","text":"hidden","synthetic":true}', 2);
+      INSERT INTO part VALUES ('p5', 'm1', 'sess_1', 1735200000000, 1735200000000, '{"type":"file","url":"zcode-artifact://sess_1/shot.png","mime":"image/png","filename":"shot.png","source":{"type":"file","path":"/tmp/shot.png"}}', 1);
+      INSERT INTO part VALUES ('p6', 'm1', 'sess_1', 1735200000000, 1735200000000, '{"type":"file","url":"/tmp/notes.txt","mime":"text/plain","source":{"type":"file","path":"/tmp/notes.txt"}}', 2);
       """
     #expect(sqlite3_exec(cdb, cliSQL, nil, nil, nil) == SQLITE_OK)
     sqlite3_close(cdb)
@@ -230,6 +232,19 @@ struct ZCodeCoreTests {
     #expect(history[1].role == .assistant)
     #expect(history[1].text == "Two items remain.")
     #expect(history[1].reasoning == "Checking repo")
+
+    // ZCode 4.2.x `file` parts decode into attachments (never dropped), in part order.
+    #expect(history[0].attachments.count == 2)
+    #expect(history[0].attachments[0].fileName == "shot.png")
+    #expect(history[0].attachments[0].mimeType == "image/png")
+    #expect(history[0].attachments[0].filePath == "/tmp/shot.png")
+    #expect(history[0].attachments[0].remoteURL == "zcode-artifact://sess_1/shot.png")
+    #expect(history[0].attachments[0].isImage)
+    #expect(history[0].attachments[1].fileName == "notes.txt")
+    #expect(history[0].attachments[1].isImage == false)
+    #expect(ChatAttachment.wireNote(for: history[0].attachments) == "[Attachments: shot.png, notes.txt]")
+    #expect(ChatAttachment.wireNote(for: []) == nil)
+    #expect(ChatAttachment(filePart: ["type": "file", "mime": "application/pdf"]) == nil)
   }
 
   @Test("ZCodeTaskIndexStore keeps the newest messages of long 4.2.x sessions in chronological order")
