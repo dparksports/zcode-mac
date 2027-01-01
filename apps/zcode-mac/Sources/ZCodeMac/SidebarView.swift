@@ -54,6 +54,14 @@ struct SidebarView: View {
       .padding(.top, 10)
       .padding(.bottom, 8)
 
+      if let notice = viewModel.compatibilityNotice {
+        CompatibilityNoticeBanner(notice: notice, report: viewModel.compatibilityReport) {
+          viewModel.copyCompatibilityReport()
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
+      }
+
       Divider()
         .opacity(0.5)
 
@@ -834,5 +842,49 @@ private struct UserAccountPopoverView: View {
     .padding(.horizontal, 8)
     .padding(.vertical, 5.5)
     .contentShape(Rectangle())
+  }
+}
+
+@MainActor
+@Observable
+private final class CompatibilityBannerState {
+  var copied = false
+}
+
+/// Shown when ZCode's on-disk schema is newer than this build was verified with, so an updated ZCode
+/// never degrades into a quietly empty sidebar. Offers the plain-text compatibility report for bug reports.
+private struct CompatibilityNoticeBanner: View {
+  let notice: String
+  let report: ZCodeCompatibilityReport
+  let onCopyReport: () -> Void
+  private let state = CompatibilityBannerState()
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 8) {
+      Image(systemName: "exclamationmark.triangle.fill")
+        .font(.system(size: 12))
+        .foregroundStyle(.orange)
+        .padding(.top, 1)
+      VStack(alignment: .leading, spacing: 6) {
+        Text(notice)
+          .font(.system(size: 11))
+          .lineSpacing(1.5)
+          .fixedSize(horizontal: false, vertical: true)
+        Button {
+          onCopyReport()
+          state.copied = true
+        } label: {
+          Label(state.copied ? "Report copied" : "Copy report", systemImage: state.copied ? "checkmark" : "doc.on.doc")
+            .font(.system(size: 11, weight: .medium))
+        }
+        .buttonStyle(.link)
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, 10)
+    .padding(.vertical, 8)
+    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.10)))
+    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
+    .help(report.plainText)
   }
 }

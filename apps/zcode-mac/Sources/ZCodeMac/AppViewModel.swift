@@ -195,6 +195,9 @@ public final class AppViewModel {
   public var pendingToolApproval: ToolApprovalRequest?
   public var turnLimitReachedTurns: Int?
   public var loopDetectedNotice: String?
+  /// Set when ZCode's on-disk schema is newer than this build was verified with (`ZCodeCompatibility`).
+  public var compatibilityNotice: String?
+  public var compatibilityReport = ZCodeCompatibilityReport()
   public var quotaAutoResume: QuotaAutoResumeState?
   public var showTokenSaverWarning: Bool = false
   public var showSettingsTokenSaverWarning: Bool = false
@@ -1444,7 +1447,16 @@ private final class SessionRuntime {
     }
   }
 
+  /// Copies the plain-text compatibility report (versions + migration ids, never credentials) for bug reports.
+  public func copyCompatibilityReport() {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(compatibilityReport.plainText, forType: .string)
+  }
+
   public func reloadFromDisk() {
+    let report = ZCodeCompatibility.check()
+    compatibilityReport = report
+    compatibilityNotice = report.notice
     preferences = settingsStore.load()
     let hiddenPaths = nativeSessionStore.loadHiddenProjectPaths()
     removedProjects = nativeSessionStore.loadRemovedProjects()

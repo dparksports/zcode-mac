@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import Security
 import SQLite3
 
@@ -162,6 +163,172 @@ public struct ZCodeSettingsStore: @unchecked Sendable {
   }
 }
 
+/// Diagnostic log for reads of ZCode-owned files. Failures here used to surface as silent empty lists.
+enum ZCodeStorageLog {
+  static let logger = Logger(subsystem: "com.dparksports.zcode.mac", category: "zcode-storage")
+
+  static func error(_ message: String) {
+    logger.error("\(message, privacy: .public)")
+  }
+}
+
+/// Result of checking ZCode's on-disk schemas against the ones this build was verified with.
+public struct ZCodeCompatibilityReport: Sendable, Equatable {
+  public enum Issue: Sendable, Equatable {
+    /// ZCode applied a migration this build has never seen; readers may return incomplete data.
+    case newerMigration(database: String, id: String)
+    case unreadable(database: String, detail: String)
+  }
+
+  public var issues: [Issue] = []
+  public var tasksIndexMigrations: [String] = []
+  public var cliMigrations: [String] = []
+
+  public init(
+    issues: [Issue] = [],
+    tasksIndexMigrations: [String] = [],
+    cliMigrations: [String] = []
+  ) {
+    self.issues = issues
+    self.tasksIndexMigrations = tasksIndexMigrations
+    self.cliMigrations = cliMigrations
+  }
+
+  public var newerZCodeMigrations: [Issue] {
+    issues.filter {
+      if case .newerMigration = $0 { return true }
+      return false
+    }
+  }
+
+  /// One-line user-facing banner text, or nil when nothing is wrong.
+  public var notice: String? {
+    let newer = newerZCodeMigrations
+    if !newer.isEmpty {
+      let ids = Set(newer.compactMap { issue -> String? in
+        if case .newerMigration(_, let id) = issue { return id }
+        return nil
+      }).sorted()
+      return "ZCode was updated (\(ids.joined(separator: ", "))). ZCode Mac may need an update to read everything."
+    }
+    let unreadable = issues.contains {
+      if case .unreadable = $0 { return true }
+      return false
+    }
+    if unreadable {
+      return "ZCode Mac couldn't read ZCode's local data. Copy the compatibility report for details."
+    }
+    return nil
+  }
+
+  /// Plain-text report for bug reports. Contains versions and migration ids only — never credentials.
+  public var plainText: String {
+    var lines = [
+      "ZCode Mac compatibility report",
+      "ZCode Mac: \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")",
+      "Installed ZCode: \(ZCodeClientIdentity.installedAppBundlePaths.compactMap(ZCodeClientIdentity.installedAppVersion(bundlePath:)).first ?? "not found") (verified against \(ZCodeCompatibility.verifiedZCodeVersion))",
+      "",
+    ]
+    if issues.isEmpty {
+      lines.append("Issues: none")
+    } else {
+      lines.append("Issues:")
+      for issue in issues {
+        switch issue {
+        case .newerMigration(let database, let id):
+          lines.append("  - newer migration in \(database): \(id)")
+        case .unreadable(let database, let detail):
+          lines.append("  - unreadable \(database): \(detail)")
+        }
+      }
+    }
+    lines.append("tasks-index migrations: \(tasksIndexMigrations.joined(separator: ", "))")
+    lines.append("cli db migrations: \(cliMigrations.joined(separator: ", "))")
+    return lines.joined(separator: "\n")
+  }
+}
+
+/// Compares the migration ids ZCode recorded in its databases with the ZCode `4.2.4` set so an updated
+/// ZCode produces a visible banner instead of quietly empty task lists.
+public enum ZCodeCompatibility {
+  public static let verifiedZCodeVersion = ZCodeClientIdentity.lastVerifiedZCodeVersion
+
+  public static let knownTasksIndexMigrations: Set<String> = [
+    "0001_adopt_task_schema", "0002_provider_selection", "0003_official_glm_selection",
+    "0004_project_execution_scopes", "0005_projects", "0006_default_workspace_tasks",
+    "0006_task_group_admissions", "0007_initial_workspace_order", "0007_task_permanent_deletion",
+    "0008_remote_entry_deleted_cache", "0009_session_creation_commands", "0010_remote_task_ownership",
+    "0010_task_worktree_root", "0011_task_unarchived_at", "0012_task_organization_revisions",
+  ]
+
+  public static let knownCLIMigrations: Set<String> = [
+    "0001_base_session_store", "0002_local_setting", "0003_backfill_permission_local_setting",
+    "0004_session_target", "0005_session_target_accounting", "0006_input_history_attachments",
+    "0007_workflow_script_runtime", "0008_workflow_definition_scope", "0009_session_title_metadata",
+    "0010_usage_observability", "0011_session_target_summary_title", "0012_session_trace_id",
+    "0013_session_target_active_run_accounting", "0014_message_part_sequence",
+    "0015_message_part_sequence_backfill_and_guard", "0016_session_input_ledger",
+    "0017_session_input_start_now_delivery", "0018_session_input_failed_status", "0019_dwf_journal",
+    "0020_provider_model_selection", "0021_official_glm_selection", "0022_backfilled_session_reasoning",
+    "0023_session_soft_delete_outcome", "0024_session_database_identity", "0025_session_permanent_deletion",
+    "0026_dwf_run_parent_session_index", "0027_session_owner_project_path", "0028_dwf_run_quota_resume",
+  ]
+
+  public static func check(
+    tasksIndexURL: URL = ZCodeStoragePaths.tasksIndexURL,
+    cliDatabaseURL: URL = ZCodeStoragePaths.cliDatabaseURL
+  ) -> ZCodeCompatibilityReport {
+    var report = ZCodeCompatibilityReport()
+
+    let index = migrationIDs(
+      from: tasksIndexURL, tables: ["tasks_schema_migration", "schema_migration"], database: "the task index"
+    )
+    report.issues += index.issues
+    report.tasksIndexMigrations = index.ids.sorted()
+    report.issues += index.ids.filter { !knownTasksIndexMigrations.contains($0) }
+      .map { .newerMigration(database: "the task index", id: $0) }
+
+    let cli = migrationIDs(from: cliDatabaseURL, tables: ["schema_migration"], database: "the session database")
+    report.issues += cli.issues
+    report.cliMigrations = cli.ids.sorted()
+    report.issues += cli.ids.filter { !knownCLIMigrations.contains($0) }
+      .map { .newerMigration(database: "the session database", id: $0) }
+    return report
+  }
+
+  /// Reads `id` rows from each migration table (read-only). A missing database or table is not an issue;
+  /// a database that exists but cannot be read is.
+  private static func migrationIDs(
+    from url: URL,
+    tables: [String],
+    database: String
+  ) -> (ids: Set<String>, issues: [ZCodeCompatibilityReport.Issue]) {
+    guard FileManager.default.fileExists(atPath: url.path) else { return ([], []) }
+    guard let db = ZCodeTaskIndexStore.openReadOnly(url, label: "migrations") else {
+      return ([], [.unreadable(database: database, detail: "open failed")])
+    }
+    defer { sqlite3_close(db) }
+
+    var ids = Set<String>()
+    var issues: [ZCodeCompatibilityReport.Issue] = []
+    for table in tables {
+      let sql = "SELECT id FROM \(table);"
+      var stmt: OpaquePointer?
+      guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+        // Table absent: an older ZCode that predates it.
+        continue
+      }
+      defer { sqlite3_finalize(stmt) }
+      while sqlite3_step(stmt) == SQLITE_ROW {
+        if let id = ZCodeTaskIndexStore.columnText(stmt, 0) {
+          ids.insert(id)
+        }
+      }
+    }
+    return (ids, issues)
+  }
+}
+
 /// Safe read-only SQLite3 reader over ZCode's `~/.zcode/v2/tasks-index.sqlite`
 /// and `~/.zcode/cli/db/db.sqlite` using Apple's system libsqlite3.
 public struct ZCodeTaskIndexStore: Sendable {
@@ -178,11 +345,7 @@ public struct ZCodeTaskIndexStore: Sendable {
 
   public func loadProjects() -> [WorkspaceProject] {
     guard FileManager.default.fileExists(atPath: databaseURL.path) else { return [] }
-    var db: OpaquePointer?
-    guard sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
-      if let db { sqlite3_close(db) }
-      return []
-    }
+    guard let db = Self.openReadOnly(databaseURL, label: "tasks-index") else { return [] }
     defer { sqlite3_close(db) }
 
     let sql = """
@@ -193,8 +356,7 @@ public struct ZCodeTaskIndexStore: Sendable {
       ORDER BY p.pinned DESC, p.position ASC, p.updated_at DESC
       LIMIT 64;
       """
-    var stmt: OpaquePointer?
-    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+    guard let stmt = Self.prepare(db, sql, label: "projects") else { return [] }
     defer { sqlite3_finalize(stmt) }
 
     var projects: [WorkspaceProject] = []
@@ -211,11 +373,7 @@ public struct ZCodeTaskIndexStore: Sendable {
 
   public func loadTasks(workspacePath: String? = nil, limit: Int = 60) -> [TaskRecord] {
     guard FileManager.default.fileExists(atPath: databaseURL.path) else { return [] }
-    var db: OpaquePointer?
-    guard sqlite3_open_v2(databaseURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
-      if let db { sqlite3_close(db) }
-      return []
-    }
+    guard let db = Self.openReadOnly(databaseURL, label: "tasks-index") else { return [] }
     defer { sqlite3_close(db) }
 
     let sql: String
@@ -243,8 +401,7 @@ public struct ZCodeTaskIndexStore: Sendable {
         """
     }
 
-    var stmt: OpaquePointer?
-    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+    guard let stmt = Self.prepare(db, sql, label: "tasks") else { return [] }
     defer { sqlite3_finalize(stmt) }
 
     if let workspacePath {
@@ -294,11 +451,7 @@ public struct ZCodeTaskIndexStore: Sendable {
   /// Retains the newest `limit` messages (ZCode 4.2.x sessions routinely exceed this) and returns them chronologically.
   public func loadCLISessionMessages(sessionID: String, limit: Int = ZCodeTaskIndexStore.cliHistoryMessageLimit) -> [ChatMessage] {
     guard FileManager.default.fileExists(atPath: cliDatabaseURL.path) else { return [] }
-    var db: OpaquePointer?
-    guard sqlite3_open_v2(cliDatabaseURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
-      if let db { sqlite3_close(db) }
-      return []
-    }
+    guard let db = Self.openReadOnly(cliDatabaseURL, label: "session-db") else { return [] }
     defer { sqlite3_close(db) }
 
     // 1. Select the newest `limit` messages, then restore chronological order below.
@@ -309,8 +462,7 @@ public struct ZCodeTaskIndexStore: Sendable {
       ORDER BY COALESCE(sequence, 0) DESC, time_created DESC, id DESC
       LIMIT ?;
       """
-    var msgStmt: OpaquePointer?
-    guard sqlite3_prepare_v2(db, msgSQL, -1, &msgStmt, nil) == SQLITE_OK, let msgStmt else { return [] }
+    guard let msgStmt = Self.prepare(db, msgSQL, label: "history messages") else { return [] }
     defer { sqlite3_finalize(msgStmt) }
 
     sqlite3_bind_text(msgStmt, 1, sessionID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
@@ -346,9 +498,8 @@ public struct ZCodeTaskIndexStore: Sendable {
       )
       ORDER BY COALESCE(sequence, 0) ASC, time_created ASC, id ASC;
       """
-    var partStmt: OpaquePointer?
     var partsByMessage: [String: [[String: Any]]] = [:]
-    if sqlite3_prepare_v2(db, partSQL, -1, &partStmt, nil) == SQLITE_OK, let partStmt {
+    if let partStmt = Self.prepare(db, partSQL, label: "history parts") {
       defer { sqlite3_finalize(partStmt) }
       sqlite3_bind_text(partStmt, 1, sessionID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
       sqlite3_bind_text(partStmt, 2, sessionID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
@@ -422,7 +573,29 @@ public struct ZCodeTaskIndexStore: Sendable {
     return loaded
   }
 
-  private static func columnText(_ stmt: OpaquePointer, _ index: Int32) -> String? {
+  /// Opens a ZCode-owned database read-only, logging the failure instead of failing silently.
+  static func openReadOnly(_ url: URL, label: String) -> OpaquePointer? {
+    var db: OpaquePointer?
+    let rc = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil)
+    guard rc == SQLITE_OK, let db else {
+      ZCodeStorageLog.error("open \(label) failed (rc=\(rc)): \(url.lastPathComponent)")
+      if let db { sqlite3_close(db) }
+      return nil
+    }
+    return db
+  }
+
+  /// Prepares a statement, logging `sqlite3_errmsg` (e.g. a column renamed by a newer ZCode) on failure.
+  static func prepare(_ db: OpaquePointer, _ sql: String, label: String) -> OpaquePointer? {
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+      ZCodeStorageLog.error("query \(label) failed: \(String(cString: sqlite3_errmsg(db)))")
+      return nil
+    }
+    return stmt
+  }
+
+  static func columnText(_ stmt: OpaquePointer, _ index: Int32) -> String? {
     guard let cStr = sqlite3_column_text(stmt, index) else { return nil }
     return String(cString: cStr)
   }
@@ -431,15 +604,10 @@ public struct ZCodeTaskIndexStore: Sendable {
   /// so callers can tell when `loadCLISessionMessages` retained only the newest window.
   public func cliSessionMessageCount(sessionID: String) -> Int {
     guard FileManager.default.fileExists(atPath: cliDatabaseURL.path) else { return 0 }
-    var db: OpaquePointer?
-    guard sqlite3_open_v2(cliDatabaseURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
-      if let db { sqlite3_close(db) }
-      return 0
-    }
+    guard let db = Self.openReadOnly(cliDatabaseURL, label: "session-db") else { return 0 }
     defer { sqlite3_close(db) }
 
-    var stmt: OpaquePointer?
-    guard sqlite3_prepare_v2(db, "SELECT count(*) FROM message WHERE session_id = ?;", -1, &stmt, nil) == SQLITE_OK, let stmt else {
+    guard let stmt = Self.prepare(db, "SELECT count(*) FROM message WHERE session_id = ?;", label: "history count") else {
       return 0
     }
     defer { sqlite3_finalize(stmt) }

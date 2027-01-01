@@ -593,6 +593,61 @@ struct ZCodeCoreTests {
     #expect(request.value(forHTTPHeaderField: "X-Title") == "Z Code@native")
   }
 
+  @Test("ZCodeCompatibility flags newer ZCode migrations and tolerates missing or older databases")
+  func compatibilityCheckFlagsNewerMigrations() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-compat-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let tasksDB = tmpDir.appendingPathComponent("tasks-index.sqlite")
+    let cliDB = tmpDir.appendingPathComponent("db.sqlite")
+
+    func exec(_ url: URL, _ sql: String) throws {
+      var db: OpaquePointer?
+      guard sqlite3_open(url.path, &db) == SQLITE_OK, let db else { throw NSError(domain: "sqlite", code: 1) }
+      defer { sqlite3_close(db) }
+      guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+        throw NSError(domain: "sqlite", code: 2, userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errmsg(db))])
+      }
+    }
+
+    // Fresh install: no databases is not an issue.
+    let empty = ZCodeCompatibility.check(tasksIndexURL: tasksDB, cliDatabaseURL: cliDB)
+    #expect(empty.issues.isEmpty)
+    #expect(empty.notice == nil)
+
+    // ZCode 4.2.4 layout with known ids only → compatible, ids listed.
+    try exec(
+      tasksDB,
+      """
+      CREATE TABLE tasks_schema_migration (id text primary key, checksum text not null, time_applied integer not null);
+      CREATE TABLE schema_migration (id text primary key, checksum text not null, app_version text, applied_at integer not null);
+      INSERT INTO tasks_schema_migration VALUES ('0007_task_permanent_deletion', 'c', 1);
+      INSERT INTO schema_migration VALUES ('0012_task_organization_revisions', 'c', '4.1.2', 1);
+      """
+    )
+    try exec(
+      cliDB,
+      "CREATE TABLE schema_migration (id TEXT PRIMARY KEY, checksum TEXT NOT NULL, app_version TEXT, time_applied INTEGER NOT NULL);"
+        + " INSERT INTO schema_migration VALUES ('0028_dwf_run_quota_resume', 'c', '4.2.4', 1);"
+    )
+    let compatible = ZCodeCompatibility.check(tasksIndexURL: tasksDB, cliDatabaseURL: cliDB)
+    #expect(compatible.issues.isEmpty)
+    #expect(compatible.notice == nil)
+    #expect(compatible.tasksIndexMigrations == ["0012_task_organization_revisions", "0007_task_permanent_deletion"].sorted())
+    #expect(compatible.cliMigrations == ["0028_dwf_run_quota_resume"])
+    #expect(compatible.plainText.contains("Issues: none"))
+
+    // A newer ZCode applies an unknown migration → visible banner, reported per database.
+    try exec(tasksDB, "INSERT INTO schema_migration VALUES ('0099_future_change', 'c', '4.3.0', 2);")
+    try exec(cliDB, "INSERT INTO schema_migration VALUES ('0029_future', 'c', '4.3.0', 2);")
+    let newer = ZCodeCompatibility.check(tasksIndexURL: tasksDB, cliDatabaseURL: cliDB)
+    #expect(newer.newerZCodeMigrations.count == 2)
+    #expect(newer.notice?.contains("0099_future_change") == true)
+    #expect(newer.notice?.contains("0029_future") == true)
+    #expect(newer.plainText.contains("newer migration in the task index: 0099_future_change"))
+    #expect(newer.plainText.contains("newer migration in the session database: 0029_future"))
+  }
+
   @Test("NativeWorkspaceTools supports Read, Outline, Glob, Grep, Edit, Write and enforces safety")
   func workspaceToolsAndSafetyGuards() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-tools-\(UUID().uuidString)")
