@@ -348,16 +348,26 @@ public struct ZCodeTaskIndexStore: Sendable {
     guard let db = Self.openReadOnly(databaseURL, label: "tasks-index") else { return [] }
     defer { sqlite3_close(db) }
 
-    let sql = """
+    // ZCode 4.1+ indexes projects for every configured host; only the local host's paths exist on this machine.
+    var sql = """
       SELECT p.project_id, p.name, pr.root_path, p.pinned
       FROM projects p
       JOIN project_roots pr ON pr.project_id = p.project_id AND pr.is_primary = 1
       WHERE p.deleted = 0
-      ORDER BY p.pinned DESC, p.position ASC, p.updated_at DESC
-      LIMIT 64;
       """
+    var localHostIDs: [String]? = nil
+    if Self.columns(db, table: "projects").contains("host_id") {
+      let ids = Self.localHostIDs(db) ?? []
+      localHostIDs = ids
+      sql += " AND p.host_id IN (\(Self.placeholders(ids.count)))"
+    }
+    // Multi-line literals drop their trailing newline, so the tail is joined explicitly.
+    sql += "\nORDER BY p.pinned DESC, p.position ASC, p.updated_at DESC\nLIMIT 64;"
     guard let stmt = Self.prepare(db, sql, label: "projects") else { return [] }
     defer { sqlite3_finalize(stmt) }
+    if let localHostIDs {
+      Self.bindTexts(stmt, localHostIDs, startingAt: 1)
+    }
 
     var projects: [WorkspaceProject] = []
     while sqlite3_step(stmt) == SQLITE_ROW {
@@ -376,6 +386,14 @@ public struct ZCodeTaskIndexStore: Sendable {
     guard let db = Self.openReadOnly(databaseURL, label: "tasks-index") else { return [] }
     defer { sqlite3_close(db) }
 
+    // `task_id` is only unique per host, so rows from other hosts must never be mistaken for local ones.
+    var localHostIDs: [String]? = nil
+    if Self.columns(db, table: "tasks").contains("host_id") {
+      localHostIDs = Self.localHostIDs(db) ?? []
+    }
+    // Legacy rows that predate multi-host support carry no host and live on this machine.
+    let hostClause = localHostIDs.map { " AND (host_id IS NULL OR host_id IN (\(Self.placeholders($0.count))))" } ?? ""
+
     let sql: String
     if workspacePath != nil {
       sql = """
@@ -384,7 +402,7 @@ public struct ZCodeTaskIndexStore: Sendable {
                COALESCE(mode, 'build'), model, provider, pinned, archived,
                COALESCE(updated_at, created_at, 0)
         FROM tasks
-        WHERE deleted = 0 AND COALESCE(cli_deleted, 0) = 0 AND workspace_path = ?
+        WHERE deleted = 0 AND COALESCE(cli_deleted, 0) = 0 AND workspace_path = ?\(hostClause)
         ORDER BY pinned DESC, updated_at DESC
         LIMIT ?;
         """
@@ -395,7 +413,7 @@ public struct ZCodeTaskIndexStore: Sendable {
                COALESCE(mode, 'build'), model, provider, pinned, archived,
                COALESCE(updated_at, created_at, 0)
         FROM tasks
-        WHERE deleted = 0 AND COALESCE(cli_deleted, 0) = 0
+        WHERE deleted = 0 AND COALESCE(cli_deleted, 0) = 0\(hostClause)
         ORDER BY pinned DESC, updated_at DESC
         LIMIT ?;
         """
@@ -404,12 +422,16 @@ public struct ZCodeTaskIndexStore: Sendable {
     guard let stmt = Self.prepare(db, sql, label: "tasks") else { return [] }
     defer { sqlite3_finalize(stmt) }
 
+    var nextParameter: Int32 = 1
     if let workspacePath {
-      sqlite3_bind_text(stmt, 1, workspacePath, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-      sqlite3_bind_int(stmt, 2, Int32(limit))
-    } else {
-      sqlite3_bind_int(stmt, 1, Int32(limit))
+      sqlite3_bind_text(stmt, nextParameter, workspacePath, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+      nextParameter += 1
     }
+    if let localHostIDs {
+      Self.bindTexts(stmt, localHostIDs, startingAt: nextParameter)
+      nextParameter += Int32(localHostIDs.count)
+    }
+    sqlite3_bind_int(stmt, nextParameter, Int32(limit))
 
     var tasks: [TaskRecord] = []
     while sqlite3_step(stmt) == SQLITE_ROW {
@@ -598,6 +620,44 @@ public struct ZCodeTaskIndexStore: Sendable {
   static func columnText(_ stmt: OpaquePointer, _ index: Int32) -> String? {
     guard let cStr = sqlite3_column_text(stmt, index) else { return nil }
     return String(cString: cStr)
+  }
+
+  /// Column names of `table` (empty when the table is absent), so readers adapt to older ZCode layouts.
+  static func columns(_ db: OpaquePointer, table: String) -> Set<String> {
+    guard let stmt = prepare(db, "PRAGMA table_info(\"\(table)\");", label: "columns \(table)") else { return [] }
+    defer { sqlite3_finalize(stmt) }
+    var names = Set<String>()
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      if let name = columnText(stmt, 1) {
+        names.insert(name)
+      }
+    }
+    return names
+  }
+
+  /// `host_id`s of ZCode's local host; nil when the database predates multi-host support.
+  static func localHostIDs(_ db: OpaquePointer) -> [String]? {
+    let hostColumns = columns(db, table: "hosts")
+    guard hostColumns.contains("host_id"), hostColumns.contains("kind") else { return nil }
+    guard let stmt = prepare(db, "SELECT host_id FROM hosts WHERE kind = 'local';", label: "local hosts") else { return [] }
+    defer { sqlite3_finalize(stmt) }
+    var ids: [String] = []
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      if let id = columnText(stmt, 0), !id.isEmpty {
+        ids.append(id)
+      }
+    }
+    return ids
+  }
+
+  static func placeholders(_ count: Int) -> String {
+    Array(repeating: "?", count: max(count, 0)).joined(separator: ",")
+  }
+
+  static func bindTexts(_ stmt: OpaquePointer, _ values: [String], startingAt start: Int32) {
+    for (offset, value) in values.enumerated() {
+      sqlite3_bind_text(stmt, start + Int32(offset), value, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+    }
   }
 
   /// Total number of CLI messages stored for a session (0 when the database or session is unavailable),

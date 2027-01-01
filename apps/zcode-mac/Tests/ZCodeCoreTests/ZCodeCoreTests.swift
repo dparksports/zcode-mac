@@ -259,6 +259,45 @@ struct ZCodeCoreTests {
     #expect(ChatAttachment(filePart: ["type": "file", "mime": "application/pdf"]) == nil)
   }
 
+  @Test("ZCodeTaskIndexStore excludes projects and tasks that belong to non-local hosts")
+  func taskIndexStoreFiltersNonLocalHosts() throws {
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-hosts-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+    let tasksDB = tmpDir.appendingPathComponent("tasks-index.sqlite")
+    var db: OpaquePointer?
+    #expect(sqlite3_open(tasksDB.path, &db) == SQLITE_OK)
+    let setupSQL = """
+      CREATE TABLE hosts (host_id TEXT PRIMARY KEY, kind TEXT NOT NULL);
+      INSERT INTO hosts VALUES ('local', 'local');
+      INSERT INTO hosts VALUES ('ssh-studio', 'ssh');
+      CREATE TABLE projects (project_id TEXT PRIMARY KEY, host_id TEXT NOT NULL, name TEXT, position INTEGER, pinned INTEGER, deleted INTEGER, updated_at INTEGER);
+      CREATE TABLE project_roots (project_id TEXT, root_path TEXT, is_primary INTEGER);
+      INSERT INTO projects VALUES ('p-local', 'local', 'Local repo', 0, 0, 0, 1);
+      INSERT INTO projects VALUES ('p-remote', 'ssh-studio', 'Remote repo', 1, 0, 0, 2);
+      INSERT INTO project_roots VALUES ('p-local', '/tmp/zcode', 1);
+      INSERT INTO project_roots VALUES ('p-remote', '/tmp/zcode', 1);
+      CREATE TABLE tasks (workspace_key TEXT, workspace_path TEXT, task_id TEXT, host_id TEXT, title TEXT, cli_title TEXT, task_status TEXT, cli_last_outcome TEXT, mode TEXT, model TEXT, provider TEXT, pinned INTEGER, archived INTEGER, deleted INTEGER, cli_deleted INTEGER, created_at INTEGER, updated_at INTEGER);
+      INSERT INTO tasks VALUES ('/tmp/zcode', '/tmp/zcode', 'sess_local', 'local', 'Local task', NULL, 'completed', NULL, 'build', 'GLM-5.4', 'zai', 0, 0, 0, 0, 1, 3);
+      INSERT INTO tasks VALUES ('/tmp/zcode', '/tmp/zcode', 'sess_legacy', NULL, 'Legacy task', NULL, 'completed', NULL, 'build', 'GLM-5.4', 'zai', 0, 0, 0, 0, 1, 2);
+      INSERT INTO tasks VALUES ('ssh-studio:/tmp/zcode', '/tmp/zcode', 'sess_local', 'ssh-studio', 'Remote task', NULL, 'completed', NULL, 'build', 'GLM-5.4', 'zai', 0, 0, 0, 0, 1, 9);
+      """
+    #expect(sqlite3_exec(db, setupSQL, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(db)
+
+    let store = ZCodeTaskIndexStore(
+      databaseURL: tasksDB,
+      cliDatabaseURL: tmpDir.appendingPathComponent("missing.sqlite")
+    )
+    #expect(store.loadProjects().map(\.name) == ["Local repo"])
+    // Both hosts hold a task with the same id (task_id is unique per host) and the same workspace path.
+    let tasks = store.loadTasks(workspacePath: "/tmp/zcode")
+    #expect(tasks.map(\.title).sorted() == ["Legacy task", "Local task"])
+    #expect(tasks.filter { $0.id == "sess_local" }.map(\.title) == ["Local task"])
+    #expect(store.loadTasks().map(\.title).sorted() == ["Legacy task", "Local task"])
+  }
+
   @Test("ZCodeTaskIndexStore keeps the newest messages of long 4.2.x sessions in chronological order")
   func taskIndexStoreKeepsNewestMessagesForLongSessions() throws {
     let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-long-\(UUID().uuidString)")
