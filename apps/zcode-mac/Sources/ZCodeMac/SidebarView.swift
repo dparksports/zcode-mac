@@ -615,7 +615,7 @@ struct SidebarView: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .help("\(task.title)\n\(task.mode) · updated \(RelativeAgeFormatter.ago(task.updatedAt))")
+    .help("\(task.title)\n\(AgentInteractionMode.displayLabel(forTaskMode: task.mode, source: task.source)) · updated \(RelativeAgeFormatter.ago(task.updatedAt))")
     .contextMenu {
       if task.source == .native {
         Button(role: .destructive) {

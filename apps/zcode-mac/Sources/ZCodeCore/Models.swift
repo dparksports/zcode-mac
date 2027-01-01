@@ -97,7 +97,9 @@ public enum AgentInteractionMode: String, Codable, Sendable, CaseIterable, Ident
     }
   }
 
-  /// Decodes both current raw values and legacy `"build"` / `"ask"` values seamlessly.
+  /// Decodes ZCode Mac's **own** stored raw values, including the legacy `"build"` (= autonomous) / `"ask"`
+  /// values written by older ZCode Mac builds. This is not ZCode's CLI vocabulary, whose `build` means
+  /// "pauses for approval before changes" — see `fromZCodeMode(_:)`.
   public static func fromStoredRawValue(_ raw: String) -> AgentInteractionMode? {
     if let exact = AgentInteractionMode(rawValue: raw) {
       return exact
@@ -106,6 +108,30 @@ public enum AgentInteractionMode: String, Codable, Sendable, CaseIterable, Ident
     case "build": return .autonomous
     case "ask": return .askBeforeChanges
     default: return nil
+    }
+  }
+
+  /// Maps ZCode 4.2.x CLI permission modes (`build`, `edit`, `plan`, `yolo`, `guarded`) onto ZCode Mac's
+  /// interaction modes. Anything unrecognized falls back to the conservative `.askBeforeChanges`.
+  public static func fromZCodeMode(_ raw: String) -> AgentInteractionMode {
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "plan": return .plan
+    case "yolo": return .fullAccess
+    case "edit", "guarded": return .autonomous
+    default: return .askBeforeChanges
+    }
+  }
+
+  /// Label for a task's stored `mode`. ZCode-indexed tasks hold the CLI vocabulary (annotated with the
+  /// upstream value when it differs), native tasks hold ZCode Mac's own raw value.
+  public static func displayLabel(forTaskMode raw: String, source: TaskSource) -> String {
+    switch source {
+    case .zcodeIndex:
+      let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let equivalent = fromZCodeMode(normalized)
+      return normalized == equivalent.rawValue ? equivalent.displayName : "\(equivalent.displayName) · ZCode `\(raw)`"
+    case .native:
+      return fromStoredRawValue(raw)?.displayName ?? raw
     }
   }
 

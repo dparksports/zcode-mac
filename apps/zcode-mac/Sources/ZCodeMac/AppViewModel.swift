@@ -2089,7 +2089,7 @@ private final class SessionRuntime {
         messages = [
           ChatMessage(
             role: .system,
-            text: "Loaded ZCode task **\(task.title)** (`\(task.mode)` · `\(task.model ?? "default")`). Send a follow-up message or run `/outline`, `/snapshot`, `/compact`, `/benchmark`, or `!<shell cmd>`."
+            text: "Loaded ZCode task **\(task.title)** (`\(AgentInteractionMode.displayLabel(forTaskMode: task.mode, source: task.source))` · `\(task.model ?? "default")`). Send a follow-up message or run `/outline`, `/snapshot`, `/compact`, `/benchmark`, or `!<shell cmd>`."
           ),
         ]
       } else {

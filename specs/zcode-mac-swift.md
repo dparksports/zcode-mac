@@ -98,6 +98,8 @@ Supported built-in presets in `DirectProviderKind`:
 
 **Permission mode forwarding (4.2.x `--mode`):** ZCode's CLI runs headless `--prompt` requests as `yolo` (full-automatic) unless `--mode` is supplied, so the bridge always forwards the active `AgentInteractionMode.cliPermissionMode` — `.plan → plan`, `.askBeforeChanges → build` (pauses for approval before changes), `.autonomous → guarded` (yolo except recognized dangerous shell commands), `.fullAccess → yolo` — honoring the Plan / Ask before changes selection on this backend instead of silently bypassing it. `ZCodeCLIBridge.promptArguments(...)` is the single source of the `--prompt` argument list and is unit-tested.
 
+**Decoding ZCode's mode vocabulary:** ZCode `4.2.x` stores task `mode` values from the CLI enum `build | edit | plan | yolo | guarded`. `AgentInteractionMode.fromZCodeMode(_:)` maps them for display (`plan → .plan`, `build → .askBeforeChanges`, `edit`/`guarded → .autonomous`, `yolo → .fullAccess`, anything else → the conservative `.askBeforeChanges`) and round-trips with `cliPermissionMode`; `AgentInteractionMode.displayLabel(forTaskMode:source:)` labels sidebar tooltips and the "Loaded ZCode task" notice. `fromStoredRawValue(_:)` keeps decoding only ZCode Mac's **own** legacy values (`build` = autonomous, `ask`), because ZCode's `build` has the opposite meaning.
+
 ---
 
 ## 4. Architecture & Modules (`apps/zcode-mac`)
@@ -179,7 +181,7 @@ apps/zcode-mac/
    - `DirectLLMClient` Anthropic and OpenAI SSE stream parsing (text deltas, reasoning deltas, incremental `tool_use`/`tool_calls` JSON assembly, usage counters).
    - `NativeAgentEngine` multi-turn tool-calling execution loop with `ParallelToolScheduler` disjoint-path batching and `TokenOptimizationMode.saver` compaction.
    - `NativeSessionStore` CRUD persistence and read-only `ZCodeTaskIndexStore` CLI message history loading, including newest-window retention (a session longer than the limit returns its latest messages in chronological order and reports the true total) and `file` part decoding into `ChatAttachment` entries (filename/MIME/local path/artifact URL fallbacks).
-   - `ZCodeCLIBridge` direct-Node preference over `mise` shims and explicit `--mode` forwarding of all four interaction modes (never inheriting the CLI's `yolo` default).
+   - `ZCodeCLIBridge` direct-Node preference over `mise` shims and explicit `--mode` forwarding of all four interaction modes (never inheriting the CLI's `yolo` default), plus `AgentInteractionMode.fromZCodeMode` decoding of the ZCode `build | edit | plan | yolo | guarded` vocabulary and its round trip with `cliPermissionMode`.
 2. `bash apps/zcode-mac/scripts/build-dmg.sh` produces:
    - `apps/zcode-mac/dist/ZCode Mac.app` (signed with `codesign --force --deep --sign -` and verified with `codesign --verify --deep --strict`, `< 15 MB`).
    - `apps/zcode-mac/dist/ZCode-Mac-<version>-mac-arm64.dmg` (`< 10 MB`).

@@ -893,6 +893,32 @@ struct ZCodeCoreTests {
     #expect(AgentInteractionMode.fullAccess.cliPermissionMode == "yolo")
   }
 
+  @Test("AgentInteractionMode decodes ZCode 4.2.x permission modes without conflating them with ZCode Mac's legacy values")
+  func interactionModeDecodesZCodeVocabulary() {
+    #expect(AgentInteractionMode.fromZCodeMode("plan") == .plan)
+    #expect(AgentInteractionMode.fromZCodeMode("build") == .askBeforeChanges)
+    #expect(AgentInteractionMode.fromZCodeMode("edit") == .autonomous)
+    #expect(AgentInteractionMode.fromZCodeMode("guarded") == .autonomous)
+    #expect(AgentInteractionMode.fromZCodeMode("yolo") == .fullAccess)
+    #expect(AgentInteractionMode.fromZCodeMode("default") == .askBeforeChanges)
+    #expect(AgentInteractionMode.fromZCodeMode("") == .askBeforeChanges)
+    #expect(AgentInteractionMode.fromZCodeMode(" YOLO ") == .fullAccess)
+
+    // ZCode Mac's own legacy "build" keeps its original meaning and never borrows ZCode's.
+    #expect(AgentInteractionMode.fromStoredRawValue("build") == .autonomous)
+    #expect(AgentInteractionMode.fromStoredRawValue("ask") == .askBeforeChanges)
+    #expect(AgentInteractionMode.fromStoredRawValue("yolo") == nil)
+
+    // Mac → CLI → Mac is the identity.
+    for mode in AgentInteractionMode.allCases {
+      #expect(AgentInteractionMode.fromZCodeMode(mode.cliPermissionMode) == mode)
+    }
+
+    #expect(AgentInteractionMode.displayLabel(forTaskMode: "build", source: .zcodeIndex) == "Ask before changes · ZCode `build`")
+    #expect(AgentInteractionMode.displayLabel(forTaskMode: "plan", source: .zcodeIndex) == "Plan mode")
+    #expect(AgentInteractionMode.displayLabel(forTaskMode: "autonomous", source: .native) == "Autonomous mode")
+  }
+
   @Test("ZCodeCLIBridge prefers direct mise Node binary over mise shim")
   func cliBridgePrefersDirectNodeOverShim() throws {
     let fakeHome = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-fake-home-\(UUID().uuidString)")
