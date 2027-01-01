@@ -151,7 +151,6 @@ public enum ZCodeCLIBridge {
     endpoint: CLIBridgeEndpoint,
     prompt: String,
     workspacePath: String,
-    tokenMode: TokenOptimizationMode,
     toolSearchMode: ToolSearchMode,
     interactionMode: AgentInteractionMode
   ) -> AsyncThrowingStream<CLIBridgeEvent, Error> {
@@ -171,7 +170,6 @@ public enum ZCodeCLIBridge {
 
       var env = ProcessInfo.processInfo.environment
       env["PATH"] = NativeShellRunner.buildEnhancedPATH(existing: env["PATH"])
-      env["ZCODE_TOKEN_OPTIMIZATION_MODE"] = tokenMode.rawValue
       for (k, v) in endpoint.environmentOverrides {
         env[k] = v
       }

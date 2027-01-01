@@ -136,30 +136,38 @@ struct ZCodeCoreTests {
     #expect(abs(summary.cacheHitRate - 0.9) < 0.01)
   }
 
-  @Test("ZCodeSettingsStore preserves unknown upstream keys")
-  func settingsStorePreservesUnknownKeys() throws {
+  @Test("ZCodeSettingsStore never writes setting.json and keeps ZCode Mac's own keys in UserDefaults")
+  func settingsStoreNeverWritesUpstreamFile() throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-settings-\(UUID().uuidString).json")
     defer { try? FileManager.default.removeItem(at: tmp) }
+    let suite = "zcode-mac-tests-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
 
-    try #"{"locale":"en-US","customUpstreamFlag":true,"tokenOptimizationMode":"standard"}"#.write(
-      to: tmp,
-      atomically: true,
-      encoding: .utf8
-    )
+    let upstream =
+      #"{"locale":"en-US","customUpstreamFlag":true,"toolSearchMode":"local","lastActiveWorkspace":{"kind":"local","workspacePath":"/tmp/zcode"},"recentProjects":["/tmp/a"]}"#
+    try upstream.write(to: tmp, atomically: true, encoding: .utf8)
 
-    let store = ZCodeSettingsStore(fileURL: tmp)
+    // No Mac-owned values yet: upstream keys are read as defaults.
+    let store = ZCodeSettingsStore(fileURL: tmp, defaults: defaults)
     var prefs = store.load()
     #expect(prefs.tokenOptimizationMode == .standard)
+    #expect(prefs.toolSearchMode == .local)
+    #expect(prefs.lastActiveWorkspace == "/tmp/zcode")
+    #expect(prefs.recentProjects == ["/tmp/a"])
+
     prefs.tokenOptimizationMode = .saver
     prefs.toolSearchMode = .auto
-    try store.save(prefs)
+    prefs.lastActiveWorkspace = "/tmp/other"
+    store.save(prefs)
 
-    let rawData = try Data(contentsOf: tmp)
-    let rawObj = try #require(JSONSerialization.jsonObject(with: rawData) as? [String: Any])
-    #expect(rawObj["locale"] as? String == "en-US")
-    #expect(rawObj["customUpstreamFlag"] as? Bool == true)
-    #expect(rawObj["tokenOptimizationMode"] as? String == "saver")
-    #expect(rawObj["toolSearchMode"] as? String == "auto")
+    // setting.json is byte-for-byte untouched; the Mac-owned choices round-trip via UserDefaults.
+    #expect(try String(contentsOf: tmp, encoding: .utf8) == upstream)
+    let reloaded = ZCodeSettingsStore(fileURL: tmp, defaults: defaults).load()
+    #expect(reloaded.tokenOptimizationMode == .saver)
+    #expect(reloaded.toolSearchMode == .auto)
+    #expect(reloaded.lastActiveWorkspace == "/tmp/other")
+    #expect(reloaded.recentProjects == ["/tmp/a"])
   }
 
   @Test("ZCodeAppPreferences and ZCodeSettingsStore default Token Optimization Mode to .standard")
@@ -169,11 +177,15 @@ struct ZCodeCoreTests {
 
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-default-\(UUID().uuidString).json")
     defer { try? FileManager.default.removeItem(at: tmp) }
+    let suite = "zcode-mac-tests-\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
 
     try #"{"locale":"en-US"}"#.write(to: tmp, atomically: true, encoding: .utf8)
-    let store = ZCodeSettingsStore(fileURL: tmp)
+    let store = ZCodeSettingsStore(fileURL: tmp, defaults: defaults)
     #expect(store.load().tokenOptimizationMode == .standard)
 
+    // Legacy builds persisted the Token Saver choice in setting.json; it migrates once, read-only.
     try #"{"tokenOptimizationMode":"saver"}"#.write(to: tmp, atomically: true, encoding: .utf8)
     #expect(store.load().tokenOptimizationMode == .saver)
   }

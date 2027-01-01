@@ -83,26 +83,51 @@ public enum ZCodeTaskGrouping {
   }
 }
 
-/// Preserves every existing key in `~/.zcode/v2/setting.json` while reading/updating
-/// Token Saver, Tool Search, and workspace preferences cleanly.
-public struct ZCodeSettingsStore: Sendable {
-  public let fileURL: URL
+/// `UserDefaults` keys owned by ZCode Mac. They deliberately do not live in ZCode's
+/// `~/.zcode/v2/setting.json`: ZCode Electron rewrites that file wholesale, so a read-merge-write from
+/// here could clobber a concurrent upstream change, and `tokenOptimizationMode` is not a ZCode key at all.
+public enum ZCodeMacPreferenceKey {
+  public static let tokenOptimizationMode = "zcode.mac.prefs.tokenOptimizationMode"
+  public static let toolSearchMode = "zcode.mac.prefs.toolSearchMode"
+  public static let lastActiveWorkspace = "zcode.mac.prefs.lastActiveWorkspace"
+}
 
-  public init(fileURL: URL = ZCodeStoragePaths.settingsURL) {
+/// Reads upstream preferences from `~/.zcode/v2/setting.json` **read-only** and persists ZCode Mac's own
+/// Token Saver / Tool Search / last-workspace choices in `UserDefaults` (thread-safe, but not `Sendable`-annotated).
+public struct ZCodeSettingsStore: @unchecked Sendable {
+  public let fileURL: URL
+  public let defaults: UserDefaults
+
+  public init(
+    fileURL: URL = ZCodeStoragePaths.settingsURL,
+    defaults: UserDefaults = ZCodeSettingsStore.standardDefaults
+  ) {
     self.fileURL = fileURL
+    self.defaults = defaults
   }
 
-  public func load() -> ZCodeAppPreferences {
-    guard let data = try? Data(contentsOf: fileURL),
-      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    else {
-      return ZCodeAppPreferences()
+  /// Same domain as the rest of ZCode Mac's local config (app bundle and `zcode-swift` alike).
+  public static var standardDefaults: UserDefaults {
+    if Bundle.main.bundleIdentifier == "com.dparksports.zcode.mac" {
+      return .standard
     }
+    return UserDefaults(suiteName: "com.dparksports.zcode.mac") ?? .standard
+  }
 
-    let tokenMode = (json["tokenOptimizationMode"] as? String)
-      .flatMap(TokenOptimizationMode.init(rawValue:)) ?? .standard
-    let toolSearch = (json["toolSearchMode"] as? String)
-      .flatMap(ToolSearchMode.init(rawValue:)) ?? .off
+  /// Mac-owned keys come from `defaults`; upstream keys are read-only defaults when no Mac value exists yet.
+  /// A legacy `tokenOptimizationMode` left in `setting.json` by older builds is read once and never written back.
+  public func load() -> ZCodeAppPreferences {
+    let json = (try? Data(contentsOf: fileURL))
+      .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+
+    let tokenMode = defaults.string(forKey: ZCodeMacPreferenceKey.tokenOptimizationMode)
+      .flatMap(TokenOptimizationMode.init(rawValue:))
+      ?? (json["tokenOptimizationMode"] as? String).flatMap(TokenOptimizationMode.init(rawValue:))
+      ?? .standard
+    let toolSearch = defaults.string(forKey: ZCodeMacPreferenceKey.toolSearchMode)
+      .flatMap(ToolSearchMode.init(rawValue:))
+      ?? (json["toolSearchMode"] as? String).flatMap(ToolSearchMode.init(rawValue:))
+      ?? .off
 
     var recent: [String] = []
     if let list = json["recentProjects"] as? [String] {
@@ -111,8 +136,10 @@ public struct ZCodeSettingsStore: Sendable {
       recent = objList.compactMap { ($0["path"] as? String) ?? ($0["workspacePath"] as? String) }
     }
 
-    let lastActive = (json["lastActiveWorkspace"] as? String)
+    let upstreamLastActive = (json["lastActiveWorkspace"] as? String)
       ?? ((json["lastActiveWorkspace"] as? [String: Any])?["workspacePath"] as? String)
+    let lastActive = defaults.string(forKey: ZCodeMacPreferenceKey.lastActiveWorkspace)
+      .flatMap { $0.isEmpty ? nil : $0 } ?? upstreamLastActive
 
     return ZCodeAppPreferences(
       tokenOptimizationMode: tokenMode,
@@ -122,27 +149,16 @@ public struct ZCodeSettingsStore: Sendable {
     )
   }
 
-  public func save(_ preferences: ZCodeAppPreferences) throws {
-    let fm = FileManager.default
-    try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-
-    var merged: [String: Any] = [:]
-    if let existingData = try? Data(contentsOf: fileURL),
-      let existingObj = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any]
-    {
-      merged = existingObj
-    }
-
-    merged["tokenOptimizationMode"] = preferences.tokenOptimizationMode.rawValue
-    merged["toolSearchMode"] = preferences.toolSearchMode.rawValue
+  /// Persists only ZCode Mac's own keys; `setting.json` is never written.
+  /// `recentProjects` is upstream-owned and stays runtime-only.
+  public func save(_ preferences: ZCodeAppPreferences) {
+    defaults.set(preferences.tokenOptimizationMode.rawValue, forKey: ZCodeMacPreferenceKey.tokenOptimizationMode)
+    defaults.set(preferences.toolSearchMode.rawValue, forKey: ZCodeMacPreferenceKey.toolSearchMode)
     if let lastActive = preferences.lastActiveWorkspace, !lastActive.isEmpty {
-      if merged["lastActiveWorkspace"] is String || merged["lastActiveWorkspace"] == nil {
-        merged["lastActiveWorkspace"] = lastActive
-      }
+      defaults.set(lastActive, forKey: ZCodeMacPreferenceKey.lastActiveWorkspace)
+    } else {
+      defaults.removeObject(forKey: ZCodeMacPreferenceKey.lastActiveWorkspace)
     }
-
-    let encoded = try JSONSerialization.data(withJSONObject: merged, options: [.prettyPrinted, .sortedKeys])
-    try encoded.write(to: fileURL, options: [.atomic])
   }
 }
 

@@ -1932,7 +1932,7 @@ private final class SessionRuntime {
   }
 
   public func persistPreferences() {
-    try? settingsStore.save(preferences)
+    settingsStore.save(preferences)
   }
 
   public func refreshWorkspaceSnapshot() {
@@ -2865,7 +2865,6 @@ private final class SessionRuntime {
             endpoint: endpoint,
             prompt: prompt,
             workspacePath: workspace,
-            tokenMode: tokenMode,
             toolSearchMode: toolSearch,
             interactionMode: currentInteractionMode
           )
