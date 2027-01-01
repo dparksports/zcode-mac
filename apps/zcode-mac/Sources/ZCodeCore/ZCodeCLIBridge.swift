@@ -109,12 +109,8 @@ public enum ZCodeCLIBridge {
       return CLIBridgeEndpoint(executablePath: path, prefixArgs: [], label: path)
     }
 
-    // 2. Local repo / installed app bundled `zcode.cjs` paired with a direct Node binary
+    // 2. Installed app bundled `zcode.cjs` paired with a direct Node binary
     var cjsCandidates: [String] = []
-    if let workspacePath {
-      cjsCandidates.append("\(workspacePath)/apps/zcode-cli/packages/cli/dist/zcode.cjs")
-      cjsCandidates.append("\(workspacePath)/packages/desktop/bundled-agents/darwin-arm64/glm/zcode.cjs")
-    }
     cjsCandidates.append("/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs")
     cjsCandidates.append("/Applications/ZCode Preview.app/Contents/Resources/glm/zcode.cjs")
 

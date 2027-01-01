@@ -4,6 +4,8 @@ Status: Approved for phased implementation
 Owner: ZCode Runtime & Desktop/Web UX  
 Related References: `AGENTS.md`, `DESIGN.md`, `CONTEXT.md`, `architecture-policy.yaml`
 
+> Note: this fork no longer vendors the CLI TypeScript source. Paths below under `apps/zcode-cli/` refer to upstream [zai-org/ZCode](https://github.com/zai-org/ZCode) (synced through v4.2.0); the Swift equivalents live in `apps/zcode-mac/Sources/ZCodeCore/`.
+
 ---
 
 ## 1. Background & Product Goals
