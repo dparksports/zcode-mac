@@ -371,9 +371,8 @@ public enum NativeWorkspaceTools {
     workspacePath: String
   ) -> ToolRiskLevel {
     let args = request.parsedArguments
-    switch request.name {
-    case "Read", "Outline":
-      let rawPath = (args["path"] as? String) ?? ""
+    switch request.name {    case "Read", "Outline":
+      let rawPath = Self.pathArgument(args)
       if !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         if isProtectedVaultPath(rawPath, workspacePath: workspacePath) {
           return .blocked(reason: "Access to ZCode Mac encrypted vault files is always blocked.")
@@ -419,7 +418,7 @@ public enum NativeWorkspaceTools {
       let profile = NativeCapabilitiesStore.resolveSubagentProfile(named: args["subagent_type"] as? String)
       return profile.isReadOnly ? .readOnly : .workspaceMutation
     case "Edit", "Write":
-      let rawPath = (args["path"] as? String) ?? ""
+      let rawPath = Self.pathArgument(args)
       if isProtectedVaultPath(rawPath, workspacePath: workspacePath) {
         return .blocked(reason: "Access to ZCode Mac encrypted vault files is always blocked.")
       }
@@ -1181,6 +1180,11 @@ public enum NativeWorkspaceTools {
       }
     }
     return (hits: hits, totalMatches: totalMatches)
+  }
+
+  /// File-path argument for the tools advertised with `file_path` (ZCode 4.2.x) that still accept `path`.
+  static func pathArgument(_ args: [String: Any]) -> String {
+    (args["file_path"] as? String) ?? (args["path"] as? String) ?? ""
   }
 
   /// ZCode 4.2.x coerces `replace_all` from booleans, numbers (`1`/`0`), and the strings

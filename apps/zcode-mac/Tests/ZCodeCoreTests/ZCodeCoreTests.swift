@@ -2364,6 +2364,40 @@ struct ZCodeCoreTests {
     #expect(vaultExec.record.compactedOutput.contains("vault"))
   }
 
+  @Test("Risk classification honors file_path (ZCode 4.2.x) for Read/Edit/Write exactly like path")
+  func riskClassificationAcceptsFilePathArgument() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-risk-filepath-\(UUID().uuidString)")
+    let workspace = base.appendingPathComponent("ws", isDirectory: true)
+    let external = base.appendingPathComponent("ext", isDirectory: true)
+    try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: external, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: base) }
+    try "a\n".write(to: workspace.appendingPathComponent("in.txt"), atomically: true, encoding: .utf8)
+    try "note\n".write(to: external.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
+
+    // In-workspace mutations stay .workspaceMutation (no spurious approval in Autonomous mode).
+    let insideEdit = ToolCallRequest(
+      id: "e",
+      name: "Edit",
+      argumentsJSON: #"{"file_path":"in.txt","old_string":"a","new_string":"b"}"#
+    )
+    #expect(NativeWorkspaceTools.classifyRisk(request: insideEdit, workspacePath: workspace.path) == .workspaceMutation)
+    let insideWrite = ToolCallRequest(id: "w", name: "Write", argumentsJSON: #"{"file_path":"out.txt","content":"x"}"#)
+    #expect(NativeWorkspaceTools.classifyRisk(request: insideWrite, workspacePath: workspace.path) == .workspaceMutation)
+
+    // Outside-workspace and vault paths are still caught through file_path.
+    let outsideRead = ToolCallRequest(
+      id: "r",
+      name: "Read",
+      argumentsJSON: #"{"file_path":"\#(external.appendingPathComponent("note.txt").path)"}"#
+    )
+    let outsideRisk = NativeWorkspaceTools.classifyRisk(request: outsideRead, workspacePath: workspace.path)
+    if case .risky = outsideRisk {} else { Issue.record("Expected external Read via file_path to be .risky, got \(outsideRisk)") }
+    let vaultRead = ToolCallRequest(id: "v", name: "Read", argumentsJSON: #"{"file_path":"~/.zcode/native/vault.key"}"#)
+    let vaultRisk = NativeWorkspaceTools.classifyRisk(request: vaultRead, workspacePath: workspace.path)
+    if case .blocked = vaultRisk {} else { Issue.record("Expected vault.key Read via file_path to be .blocked, got \(vaultRisk)") }
+  }
+
   @Test("NativeImageOCR extracts text from PNG, supports Read tool, and transcodes TIFF to JPEG for Vision Supervisor")
   func nativeImageOCRExtractionAndVisionTranscode() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-img-ocr-\(UUID().uuidString)")
