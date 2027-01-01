@@ -740,6 +740,77 @@ struct ZCodeCoreTests {
     #expect(BashSafetyClassifier.destructiveReason(for: "sudo rm -rf /tmp/x") != nil)
   }
 
+  @Test("Read/Edit/Write advertise file_path like ZCode 4.2.x, still accept path, and coerce replace_all")
+  func toolSchemasMatchZCode42xParameterNames() async throws {
+    let defs = NativeWorkspaceTools.definitions(for: .autonomous, tokenMode: .standard)
+    func def(_ name: String) -> NativeToolDefinition? { defs.first { $0.name == name } }
+    func propertyNames(_ d: NativeToolDefinition) -> Set<String> {
+      guard case .object(let props)? = d.parametersSchema["properties"] else { return [] }
+      return Set(props.keys)
+    }
+    func required(_ d: NativeToolDefinition) -> [String] {
+      guard case .array(let items)? = d.parametersSchema["required"] else { return [] }
+      return items.compactMap { if case .string(let s) = $0 { return s } else { return nil } }
+    }
+    for name in ["Read", "Edit", "Write"] {
+      let d = try #require(def(name))
+      #expect(propertyNames(d).contains("file_path"))
+      #expect(propertyNames(d).contains("path") == false)
+      #expect(required(d).first == "file_path")
+    }
+    // Glob/Grep keep `path`, exactly as upstream (Outline is Token Saver-only).
+    #expect(propertyNames(try #require(def("Grep"))).contains("path"))
+
+    // Coercion mirrors ZCode 4.2.x's `replace_all` preprocessing.
+    #expect(NativeWorkspaceTools.coerceBool(true) == true)
+    #expect(NativeWorkspaceTools.coerceBool(1) == true)
+    #expect(NativeWorkspaceTools.coerceBool(NSNumber(value: 0)) == false)
+    #expect(NativeWorkspaceTools.coerceBool("true") == true)
+    #expect(NativeWorkspaceTools.coerceBool(" YES ") == true)
+    #expect(NativeWorkspaceTools.coerceBool("on") == true)
+    #expect(NativeWorkspaceTools.coerceBool("0") == false)
+    #expect(NativeWorkspaceTools.coerceBool("off") == false)
+    #expect(NativeWorkspaceTools.coerceBool("maybe") == nil)
+    #expect(NativeWorkspaceTools.coerceBool(nil) == nil)
+
+    // Executors accept both names; a string replace_all replaces every occurrence.
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-schema-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    try "a = 1\nb = 1\n".write(to: tmp.appendingPathComponent("f.txt"), atomically: true, encoding: .utf8)
+
+    let write = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "w", name: "Write", argumentsJSON: #"{"file_path":"g.txt","content":"x = 1\n"}"#),
+      workspacePath: tmp.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard
+    )
+    #expect(!write.isError)
+    #expect(try String(contentsOf: tmp.appendingPathComponent("g.txt"), encoding: .utf8) == "x = 1\n")
+
+    let read = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "r", name: "Read", argumentsJSON: #"{"file_path":"g.txt"}"#),
+      workspacePath: tmp.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard
+    )
+    #expect(!read.isError)
+    #expect(read.record.rawOutput.contains("x = 1"))
+
+    let edit = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(
+        id: "e",
+        name: "Edit",
+        argumentsJSON: #"{"path":"f.txt","old_string":"1","new_string":"2","replace_all":"true"}"#
+      ),
+      workspacePath: tmp.path,
+      interactionMode: .autonomous,
+      tokenMode: .standard
+    )
+    #expect(!edit.isError)
+    #expect(try String(contentsOf: tmp.appendingPathComponent("f.txt"), encoding: .utf8) == "a = 2\nb = 2\n")
+  }
+
   @Test("Anthropic & OpenAI SSE parsers assemble incremental tool calls and reasoning")
   func sseParsersAssembleToolCalls() throws {
     var anth = AnthropicSSEParser()

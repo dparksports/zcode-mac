@@ -215,11 +215,11 @@ public enum NativeWorkspaceTools {
         parametersSchema: [
           "type": .string("object"),
           "properties": .object([
-            "path": .object(["type": .string("string"), "description": .string("Relative path inside the workspace (or absolute path inside workspace).")]),
+            "file_path": .object(["type": .string("string"), "description": .string("The absolute path to the file to read (a path inside the workspace may also be relative).")]),
             "offset": .object(["type": .string("integer"), "description": .string("1-based starting line number (default 1).")]),
             "limit": .object(["type": .string("integer"), "description": .string("Maximum number of lines to return (default 200, max 800).")]),
           ]),
-          "required": .array([.string("path")]),
+          "required": .array([.string("file_path")]),
         ],
         isReadOnly: true
       ),
@@ -305,12 +305,12 @@ public enum NativeWorkspaceTools {
         parametersSchema: [
           "type": .string("object"),
           "properties": .object([
-            "path": .object(["type": .string("string"), "description": .string("Relative path inside the workspace.")]),
-            "old_string": .object(["type": .string("string"), "description": .string("Exact existing text to replace.")]),
-            "new_string": .object(["type": .string("string"), "description": .string("Replacement text.")]),
-            "replace_all": .object(["type": .string("boolean"), "description": .string("Replace every occurrence instead of requiring a unique match (default false).")]),
+            "file_path": .object(["type": .string("string"), "description": .string("The absolute path to the file (a path inside the workspace may also be relative).")]),
+            "old_string": .object(["type": .string("string"), "description": .string("The text to replace.")]),
+            "new_string": .object(["type": .string("string"), "description": .string("The text to replace it with (must be different from old_string).")]),
+            "replace_all": .object(["type": .string("boolean"), "description": .string("Replace all occurrences of old_string (default false).")]),
           ]),
-          "required": .array([.string("path"), .string("old_string"), .string("new_string")]),
+          "required": .array([.string("file_path"), .string("old_string"), .string("new_string")]),
         ],
         isReadOnly: false
       ),
@@ -320,10 +320,10 @@ public enum NativeWorkspaceTools {
         parametersSchema: [
           "type": .string("object"),
           "properties": .object([
-            "path": .object(["type": .string("string"), "description": .string("Relative path inside the workspace.")]),
+            "file_path": .object(["type": .string("string"), "description": .string("The absolute path to the file (a path inside the workspace may also be relative).")]),
             "content": .object(["type": .string("string"), "description": .string("Full UTF-8 file contents to write.")]),
           ]),
-          "required": .array([.string("path"), .string("content")]),
+          "required": .array([.string("file_path"), .string("content")]),
         ],
         isReadOnly: false
       ),
@@ -689,7 +689,7 @@ public enum NativeWorkspaceTools {
     readFileStateTracker: NativeReadFileStateTracker? = nil,
     started: Date
   ) -> NativeToolExecutionResult {
-    let rawPath = (args["path"] as? String) ?? ""
+    let rawPath = (args["file_path"] as? String) ?? (args["path"] as? String) ?? ""
     do {
       let url = try resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: allowOutside)
 
@@ -1183,6 +1183,25 @@ public enum NativeWorkspaceTools {
     return (hits: hits, totalMatches: totalMatches)
   }
 
+  /// ZCode 4.2.x coerces `replace_all` from booleans, numbers (`1`/`0`), and the strings
+  /// `true`/`1`/`yes`/`y`/`on` (+ negatives); a string must not silently become `false`.
+  static func coerceBool(_ value: Any?) -> Bool? {
+    switch value {
+    case let bool as Bool:
+      return bool
+    case let number as NSNumber:
+      return number.doubleValue == 1 ? true : (number.doubleValue == 0 ? false : nil)
+    case let string as String:
+      switch string.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+      case "true", "1", "yes", "y", "on": return true
+      case "false", "0", "no", "n", "off": return false
+      default: return nil
+      }
+    default:
+      return nil
+    }
+  }
+
   private static func runEdit(
     args: [String: Any],
     workspacePath: String,
@@ -1190,13 +1209,13 @@ public enum NativeWorkspaceTools {
     readFileStateTracker: NativeReadFileStateTracker? = nil,
     started: Date
   ) -> NativeToolExecutionResult {
-    let rawPath = (args["path"] as? String) ?? (args["file_path"] as? String) ?? ""
+    let rawPath = (args["file_path"] as? String) ?? (args["path"] as? String) ?? ""
     guard let oldStr = (args["old_string"] as? String) ?? (args["oldString"] as? String), !oldStr.isEmpty,
       let newStr = (args["new_string"] as? String) ?? (args["newString"] as? String)
     else {
       return errorResult(tool: "Edit", summary: rawPath, message: "Missing required parameters: old_string and new_string.", started: started)
     }
-    let replaceAll = (args["replace_all"] as? Bool) ?? (args["replaceAll"] as? Bool) ?? false
+    let replaceAll = Self.coerceBool(args["replace_all"]) ?? Self.coerceBool(args["replaceAll"]) ?? false
 
     do {
       let url = try resolvePath(rawPath, workspacePath: workspacePath, allowOutsideWorkspace: allowOutside)
@@ -1256,7 +1275,7 @@ public enum NativeWorkspaceTools {
     readFileStateTracker: NativeReadFileStateTracker? = nil,
     started: Date
   ) -> NativeToolExecutionResult {
-    let rawPath = (args["path"] as? String) ?? (args["file_path"] as? String) ?? ""
+    let rawPath = (args["file_path"] as? String) ?? (args["path"] as? String) ?? ""
     guard let content = args["content"] as? String else {
       return errorResult(tool: "Write", summary: rawPath, message: "Missing required parameter: content.", started: started)
     }
