@@ -69,6 +69,17 @@ public enum AgentInteractionMode: String, Codable, Sendable, CaseIterable, Ident
     self == .fullAccess
   }
 
+  /// ZCode CLI `--mode` value (4.2.x vocabulary) equivalent to this interaction mode.
+  /// The CLI runs headless `--prompt` requests as `yolo` unless told otherwise, so the bridge must always pass this.
+  public var cliPermissionMode: String {
+    switch self {
+    case .plan: return "plan"
+    case .askBeforeChanges: return "build"
+    case .autonomous: return "guarded"
+    case .fullAccess: return "yolo"
+    }
+  }
+
   public var allowsFileMutations: Bool {
     self != .plan
   }

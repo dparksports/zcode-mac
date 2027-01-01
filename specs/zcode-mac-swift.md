@@ -92,6 +92,8 @@ Supported built-in presets in `DirectProviderKind`:
 
 `ZCodeCLIBridge` remains available as an opt-in backend in **Settings → Engine & API** (not the default). When selected, Node discovery prefers **direct binaries** (`~/.local/share/mise/installs/node/latest/bin/node`, highest semver under `~/.local/share/mise/installs/node/*/bin/node`, `nvm`, `fnm`, `/opt/homebrew/bin/node`, `/usr/local/bin/node`) and Electron's embedded runtime (`/Applications/ZCode.app/Contents/MacOS/ZCode` with `ELECTRON_RUN_AS_NODE=1`) before ever falling back to `~/.local/share/mise/shims/node`, preventing `mise ERROR No version is set for shim: node` across arbitrary workspaces.
 
+**Permission mode forwarding (4.2.x `--mode`):** ZCode's CLI runs headless `--prompt` requests as `yolo` (full-automatic) unless `--mode` is supplied, so the bridge always forwards the active `AgentInteractionMode.cliPermissionMode` — `.plan → plan`, `.askBeforeChanges → build` (pauses for approval before changes), `.autonomous → guarded` (yolo except recognized dangerous shell commands), `.fullAccess → yolo` — honoring the Plan / Ask before changes selection on this backend instead of silently bypassing it. `ZCodeCLIBridge.promptArguments(...)` is the single source of the `--prompt` argument list and is unit-tested.
+
 ---
 
 ## 4. Architecture & Modules (`apps/zcode-mac`)
@@ -168,7 +170,7 @@ apps/zcode-mac/
    - `DirectLLMClient` Anthropic and OpenAI SSE stream parsing (text deltas, reasoning deltas, incremental `tool_use`/`tool_calls` JSON assembly, usage counters).
    - `NativeAgentEngine` multi-turn tool-calling execution loop with `ParallelToolScheduler` disjoint-path batching and `TokenOptimizationMode.saver` compaction.
    - `NativeSessionStore` CRUD persistence and read-only `ZCodeTaskIndexStore` CLI message history loading, including newest-window retention (a session longer than the limit returns its latest messages in chronological order and reports the true total).
-   - `ZCodeCLIBridge` direct-Node preference over `mise` shims.
+   - `ZCodeCLIBridge` direct-Node preference over `mise` shims and explicit `--mode` forwarding of all four interaction modes (never inheriting the CLI's `yolo` default).
 2. `bash apps/zcode-mac/scripts/build-dmg.sh` produces:
    - `apps/zcode-mac/dist/ZCode Mac.app` (signed with `codesign --force --deep --sign -` and verified with `codesign --verify --deep --strict`, `< 15 MB`).
    - `apps/zcode-mac/dist/ZCode-Mac-<version>-mac-arm64.dmg` (`< 10 MB`).

@@ -2866,7 +2866,8 @@ private final class SessionRuntime {
             prompt: prompt,
             workspacePath: workspace,
             tokenMode: tokenMode,
-            toolSearchMode: toolSearch
+            toolSearchMode: toolSearch,
+            interactionMode: currentInteractionMode
           )
           for try await event in stream {
             switch event {

@@ -567,6 +567,23 @@ struct ZCodeCoreTests {
     #expect(!store.loadHiddenProjectPaths().contains("/tmp/alpha"))
   }
 
+  @Test("ZCodeCLIBridge forwards the interaction mode as --mode instead of the CLI's yolo default")
+  func cliBridgeForwardsPermissionMode() {
+    for mode in AgentInteractionMode.allCases {
+      let args = ZCodeCLIBridge.promptArguments(prompt: "list files", toolSearchMode: .off, interactionMode: mode)
+      let modeIndex = args.firstIndex(of: "--mode")
+      #expect(modeIndex != nil)
+      #expect(args[modeIndex! + 1] == mode.cliPermissionMode)
+      #expect(args.contains("--prompt") && args.contains("list files"))
+      #expect(args.contains("--output-format") && args.contains("stream-json"))
+      #expect(args.contains("--toolsearch-mode") && args.contains("off"))
+    }
+    #expect(AgentInteractionMode.plan.cliPermissionMode == "plan")
+    #expect(AgentInteractionMode.askBeforeChanges.cliPermissionMode == "build")
+    #expect(AgentInteractionMode.autonomous.cliPermissionMode == "guarded")
+    #expect(AgentInteractionMode.fullAccess.cliPermissionMode == "yolo")
+  }
+
   @Test("ZCodeCLIBridge prefers direct mise Node binary over mise shim")
   func cliBridgePrefersDirectNodeOverShim() throws {
     let fakeHome = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-fake-home-\(UUID().uuidString)")

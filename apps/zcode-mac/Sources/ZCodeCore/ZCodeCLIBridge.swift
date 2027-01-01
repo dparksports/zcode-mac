@@ -132,22 +132,40 @@ public enum ZCodeCLIBridge {
     return nil
   }
 
+  /// Argument list appended after the endpoint's prefix args for a headless prompt (single source, unit-tested).
+  /// `--mode` is always sent because ZCode's CLI runs `--prompt` as `yolo` unless told otherwise.
+  public static func promptArguments(
+    prompt: String,
+    toolSearchMode: ToolSearchMode,
+    interactionMode: AgentInteractionMode
+  ) -> [String] {
+    [
+      "--prompt", prompt,
+      "--mode", interactionMode.cliPermissionMode,
+      "--output-format", "stream-json",
+      "--toolsearch-mode", toolSearchMode.rawValue,
+    ]
+  }
+
   public static func runPrompt(
     endpoint: CLIBridgeEndpoint,
     prompt: String,
     workspacePath: String,
     tokenMode: TokenOptimizationMode,
-    toolSearchMode: ToolSearchMode
+    toolSearchMode: ToolSearchMode,
+    interactionMode: AgentInteractionMode
   ) -> AsyncThrowingStream<CLIBridgeEvent, Error> {
     AsyncThrowingStream { continuation in
       let process = Process()
       process.executableURL = URL(fileURLWithPath: endpoint.executablePath)
       var args = endpoint.prefixArgs
-      args.append(contentsOf: [
-        "--prompt", prompt,
-        "--output-format", "stream-json",
-        "--toolsearch-mode", toolSearchMode.rawValue,
-      ])
+      args.append(
+        contentsOf: promptArguments(
+          prompt: prompt,
+          toolSearchMode: toolSearchMode,
+          interactionMode: interactionMode
+        )
+      )
       process.arguments = args
       process.currentDirectoryURL = URL(fileURLWithPath: workspacePath)
 
