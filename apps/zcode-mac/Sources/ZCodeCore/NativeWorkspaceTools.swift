@@ -280,7 +280,7 @@ public enum NativeWorkspaceTools {
         ],
         isReadOnly: true
       ),
-    ]
+    ] + planTools(availableSkills: NativeSkillLibrary.availableSkillNames())
 
     let bashTool = NativeToolDefinition(
       name: "Bash",
@@ -365,6 +365,68 @@ public enum NativeWorkspaceTools {
     return result
   }
 
+  /// ZCode 4.2.x parity tools that only touch in-memory plan state or read installed skills (all read-only).
+  static func planTools(availableSkills: [String]) -> [NativeToolDefinition] {
+    let skillList = availableSkills.isEmpty
+      ? ""
+      : " Available skills: \(availableSkills.joined(separator: ", "))."
+    return [
+      NativeToolDefinition(
+        name: "TodoWrite",
+        description: "Create and manage a structured task list for the current coding session. Use it for multi-step work: lay out the steps before starting, keep exactly one item `in_progress` while working on it, and mark items `completed` as you finish them. Each call replaces the whole list.",
+        parametersSchema: [
+          "type": .string("object"),
+          "properties": .object([
+            "todos": .object([
+              "type": .string("array"),
+              "items": .object([
+                "type": .string("object"),
+                "properties": .object([
+                  "content": .object(["type": .string("string"), "description": .string("Brief description of the task")]),
+                  "status": .object([
+                    "type": .string("string"),
+                    "enum": .array([.string("pending"), .string("in_progress"), .string("completed")]),
+                    "description": .string("Current status of the task"),
+                  ]),
+                  "priority": .object([
+                    "type": .string("string"),
+                    "enum": .array([.string("high"), .string("medium"), .string("low")]),
+                    "description": .string("Optional priority of the task"),
+                  ]),
+                  "activeForm": .object(["type": .string("string"), "description": .string("Optional present-tense title shown while the task is in progress")]),
+                  "id": .object(["type": .string("string"), "description": .string("Optional stable id for the task")]),
+                ]),
+                "required": .array([.string("content"), .string("status")]),
+              ]),
+              "description": .string("The todo list to update (replaces the previous list)."),
+            ]),
+          ]),
+          "required": .array([.string("todos")]),
+        ],
+        isReadOnly: true
+      ),
+      NativeToolDefinition(
+        name: "TodoRead",
+        description: "Return the current todo list for the session.",
+        parametersSchema: ["type": .string("object"), "properties": .object([:]), "required": .array([])],
+        isReadOnly: true
+      ),
+      NativeToolDefinition(
+        name: "Skill",
+        description: "Load a skill's instructions from the installed ZCode plugins (read-only) and follow them." + skillList,
+        parametersSchema: [
+          "type": .string("object"),
+          "properties": .object([
+            "skill": .object(["type": .string("string"), "description": .string("The name of a skill from the available-skills list. Do not guess names.")]),
+            "args": .object(["type": .string("string"), "description": .string("Optional arguments for the skill")]),
+          ]),
+          "required": .array([.string("skill")]),
+        ],
+        isReadOnly: true
+      ),
+    ]
+  }
+
   /// Classifies the risk level of a tool call for mode-based approval gating.
   public static func classifyRisk(
     request: ToolCallRequest,
@@ -417,6 +479,8 @@ public enum NativeWorkspaceTools {
     case "Agent":
       let profile = NativeCapabilitiesStore.resolveSubagentProfile(named: args["subagent_type"] as? String)
       return profile.isReadOnly ? .readOnly : .workspaceMutation
+    case "TodoWrite", "TodoRead", "Skill":
+      return .readOnly
     case "Edit", "Write":
       let rawPath = Self.pathArgument(args)
       if isProtectedVaultPath(rawPath, workspacePath: workspacePath) {
@@ -532,13 +596,16 @@ public enum NativeWorkspaceTools {
     interactionMode: AgentInteractionMode,
     tokenMode: TokenOptimizationMode,
     allowApprovedExternalPaths: Bool = false,
-    readFileStateTracker: NativeReadFileStateTracker? = nil
+    readFileStateTracker: NativeReadFileStateTracker? = nil,
+    todoTracker: NativeTodoTracker? = nil
   ) async -> NativeToolExecutionResult {
     let started = Date()
     let args = request.parsedArguments
     let allowOutside = allowApprovedExternalPaths || interactionMode == .fullAccess
 
     switch request.name {
+    case "TodoWrite", "TodoRead", "Skill":
+      return NativePlanTools.execute(request: request, todoTracker: todoTracker, workspacePath: workspacePath, started: started)
     case "Read":
       return runRead(
         args: args,

@@ -735,19 +735,22 @@ public struct NativeCapabilitiesStore: Sendable {
 
   public static func discoverSkills(workspacePath: String) -> [DiscoveredCapabilityItem] {
     let fm = FileManager.default
-    let home = fm.homeDirectoryForCurrentUser
-    let roots = [
-      URL(fileURLWithPath: workspacePath).appendingPathComponent(".agents/skills"),
-      home.appendingPathComponent(".zcode/cli/plugins/data"),
-      ZCodeStoragePaths.nativeSessionsURL.deletingLastPathComponent().appendingPathComponent("plugins"),
-    ]
+    let roots = NativeSkillLibrary.roots(workspacePath: workspacePath)
     var items: [DiscoveredCapabilityItem] = []
     var seen = Set<String>()
     for root in roots {
       guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
         continue
       }
-      for case let url as URL in enumerator where url.lastPathComponent == "SKILL.md" {
+      // Plugin cache layout is <marketplace>/<plugin>/<version>/skills/<skill>/SKILL.md (depth 6);
+      // never descend into a skill's own assets and prune anything unusually deep.
+      while let entry = enumerator.nextObject() {
+        if enumerator.level > 7 {
+          enumerator.skipDescendants()
+          continue
+        }
+        guard let url = entry as? URL, url.lastPathComponent == "SKILL.md" else { continue }
+        enumerator.skipDescendants()
         let name = url.deletingLastPathComponent().lastPathComponent
         guard !seen.contains(url.path) else { continue }
         seen.insert(url.path)

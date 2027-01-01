@@ -820,7 +820,7 @@ public struct SubagentProfile: Identifiable, Codable, Hashable, Sendable {
 
   public var id: String { name.lowercased() }
 
-  public static let readOnlyToolNames: Set<String> = ["Read", "Outline", "Glob", "Grep"]
+  public static let readOnlyToolNames: Set<String> = ["Read", "Outline", "Glob", "Grep", "TodoWrite", "TodoRead", "Skill"]
 
   public var isReadOnly: Bool {
     if let tools = allowedTools, !tools.isEmpty {

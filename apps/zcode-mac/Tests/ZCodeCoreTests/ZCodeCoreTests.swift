@@ -811,6 +811,146 @@ struct ZCodeCoreTests {
     #expect(try String(contentsOf: tmp.appendingPathComponent("f.txt"), encoding: .utf8) == "a = 2\nb = 2\n")
   }
 
+  @Test("TodoWrite/TodoRead/Skill match ZCode 4.2.x shapes, round-trip through history, and load skills read-only")
+  func planToolsMatchZCode42x() async throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-mac-plan-\(UUID().uuidString)")
+    let ws = tmp.appendingPathComponent("ws", isDirectory: true)
+    try FileManager.default.createDirectory(at: ws.appendingPathComponent(".agents/skills/release"), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    try "---\nname: release\n---\n# Release\n1. Tag\n2. Ship\n".write(
+      to: ws.appendingPathComponent(".agents/skills/release/SKILL.md"),
+      atomically: true,
+      encoding: .utf8
+    )
+    let roots = NativeSkillLibrary.roots(
+      workspacePath: ws.path,
+      home: tmp.appendingPathComponent("home"),
+      installedAppBundlePath: tmp.appendingPathComponent("NoApp.app").path
+    )
+
+    // Exposed in every mode and read-only.
+    for mode in AgentInteractionMode.allCases {
+      let names = Set(NativeWorkspaceTools.definitions(for: mode, tokenMode: .standard).map(\.name))
+      #expect(names.isSuperset(of: ["TodoWrite", "TodoRead", "Skill"]))
+    }
+    #expect(
+      NativeWorkspaceTools.classifyRisk(
+        request: ToolCallRequest(id: "1", name: "TodoWrite", argumentsJSON: #"{"todos":[]}"#),
+        workspacePath: ws.path
+      ) == .readOnly
+    )
+    #expect(
+      NativeWorkspaceTools.classifyRisk(
+        request: ToolCallRequest(id: "2", name: "Skill", argumentsJSON: #"{"skill":"release"}"#),
+        workspacePath: ws.path
+      ) == .readOnly
+    )
+
+    // Upstream payload: objects with alternate keys; exactly one item may be in progress.
+    let tracker = NativeTodoTracker()
+    let write = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(
+        id: "w",
+        name: "TodoWrite",
+        argumentsJSON:
+          #"{"todos":[{"content":"Research","status":"completed"},{"step":"Write fix","status":"in_progress","activeForm":"Writing the fix"},{"title":"Run tests","status":"in_progress"}]}"#
+      ),
+      workspacePath: ws.path,
+      interactionMode: .plan,
+      tokenMode: .standard,
+      todoTracker: tracker
+    )
+    #expect(!write.isError)
+    #expect(write.record.rawOutput.contains("• [in_progress] Write fix ‹Writing the fix›"))
+    #expect(write.record.rawOutput.contains("• [pending] Run tests"))
+    #expect(write.record.rawOutput.contains("• [completed] Research"))
+    #expect(write.record.rawOutput.contains("only one item can be in progress"))
+    #expect(tracker.current.map(\.content) == ["Research", "Write fix", "Run tests"])
+
+    let read = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "r", name: "TodoRead", argumentsJSON: "{}"),
+      workspacePath: ws.path,
+      interactionMode: .plan,
+      tokenMode: .standard,
+      todoTracker: tracker
+    )
+    #expect(!read.isError)
+    #expect(read.record.rawOutput.contains("3: 1 in progress, 1 pending, 1 completed"))
+
+    // Bare-string items and the alternate `plan` list key.
+    let strings = try #require(NativePlanTools.parseItems(["plan": ["First", "Second"]]))
+    #expect(strings.map(\.status) == [.in_progress, .pending])
+    #expect(NativePlanTools.parseItems(["todos": "not-an-array"]) == nil)
+
+    let missing = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "m", name: "TodoWrite", argumentsJSON: "{}"),
+      workspacePath: ws.path,
+      interactionMode: .plan,
+      tokenMode: .standard
+    )
+    #expect(missing.isError)
+    let blank = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "e", name: "TodoWrite", argumentsJSON: #"{"todos":[{"content":"  "}]}"#),
+      workspacePath: ws.path,
+      interactionMode: .plan,
+      tokenMode: .standard
+    )
+    #expect(blank.isError)
+
+    // Re-seeded from history: the newest TodoWrite output wins.
+    let reseeded = NativeTodoTracker()
+    reseeded.seedFromHistory([
+      ChatMessage(
+        role: .assistant,
+        text: "",
+        toolCalls: [
+          ToolCallRecord(
+            toolName: "TodoWrite",
+            summary: "old",
+            rawOutput: "Todo list updated (1: 0 in progress, 1 pending, 0 completed):\n • [pending] Stale",
+            compactedOutput: "",
+            exitCode: 0
+          )
+        ]
+      ),
+      ChatMessage(role: .assistant, text: "", toolCalls: [write.record]),
+    ])
+    #expect(reseeded.current.map(\.content) == ["Research", "Write fix", "Run tests"])
+    #expect(reseeded.current.map(\.status) == [.completed, .in_progress, .pending])
+    // The in-progress item's present-tense title survives the round trip alongside its content.
+    #expect(reseeded.current[1].activeForm == "Writing the fix")
+    #expect(reseeded.current[0].activeForm == nil)
+
+    // Skills: name validation, read-only load, args, and a traversal attempt.
+    #expect(NativeSkillLibrary.validatedName("../secret") == nil)
+    #expect(NativeSkillLibrary.validatedName("a/b") == nil)
+    #expect(NativeSkillLibrary.validatedName(" release ") == "release")
+    let doc = try #require(NativeSkillLibrary.load(skill: "release", roots: roots))
+    #expect(doc.name == "release")
+    #expect(doc.content.contains("Tag"))
+    #expect(doc.baseDirectory.hasSuffix(".agents/skills/release"))
+    #expect(doc.truncated == false)
+    #expect(NativeSkillLibrary.load(skill: "missing", roots: roots) == nil)
+    #expect(NativeSkillLibrary.availableSkillNames(roots: roots).contains("release"))
+
+    let skill = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "s", name: "Skill", argumentsJSON: #"{"skill":"release","args":"v1.2.3"}"#),
+      workspacePath: ws.path,
+      interactionMode: .plan,
+      tokenMode: .standard
+    )
+    #expect(!skill.isError)
+    #expect(skill.record.rawOutput.contains("Skill: release"))
+    #expect(skill.record.rawOutput.contains("Arguments: v1.2.3"))
+    let traversal = await NativeWorkspaceTools.execute(
+      request: ToolCallRequest(id: "t", name: "Skill", argumentsJSON: #"{"skill":"../../vault"}"#),
+      workspacePath: ws.path,
+      interactionMode: .plan,
+      tokenMode: .standard
+    )
+    #expect(traversal.isError)
+  }
+
   @Test("Anthropic & OpenAI SSE parsers assemble incremental tool calls and reasoning")
   func sseParsersAssembleToolCalls() throws {
     var anth = AnthropicSSEParser()
