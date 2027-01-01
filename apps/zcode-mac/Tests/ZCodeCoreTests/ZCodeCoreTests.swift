@@ -861,6 +861,26 @@ struct ZCodeCoreTests {
       atomically: true,
       encoding: .utf8
     )
+
+    // Plugin cache fixture mirroring ZCode 4.2.x: <marketplace>/<plugin>/<version>/.zcode-plugin/plugin.json.
+    func fixture(_ relative: String, _ contents: String) throws {
+      let url = tmp.appendingPathComponent("home/.zcode/cli/plugins/cache/official").appendingPathComponent(relative)
+      try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try contents.write(to: url, atomically: true, encoding: .utf8)
+    }
+    try fixture("widgets/0.1.0/.zcode-plugin/plugin.json", #"{"name":"widgets","skills":"./skills"}"#)
+    try fixture("widgets/0.1.0/skills/old-skill/SKILL.md", "# Old")
+    try fixture("widgets/0.2.0/.zcode-plugin/plugin.json", #"{"name":"widgets","skills":"skills"}"#)
+    try fixture("widgets/0.2.0/skills/widget/SKILL.md", "# Widget v2")
+    // Resource pack nested inside a skill (like the design plugin): not a skill.
+    try fixture("widgets/0.2.0/skills/pack/design-resources/skills/not-a-skill/SKILL.md", "# Nested")
+    // A plugin declaring a non-default skills directory at greater depth.
+    try fixture("deep/1.0.0/.zcode-plugin/plugin.json", #"{"name":"deep","skills":"./resources/skills"}"#)
+    try fixture("deep/1.0.0/resources/skills/deep-skill/SKILL.md", "# Deep")
+    // A dependency's own plugin manifest must never surface.
+    try fixture("deep/1.0.0/node_modules/dep/.zcode-plugin/plugin.json", #"{"name":"dep"}"#)
+    try fixture("deep/1.0.0/node_modules/dep/skills/dep-skill/SKILL.md", "# Dep")
+
     let roots = NativeSkillLibrary.roots(
       workspacePath: ws.path,
       home: tmp.appendingPathComponent("home"),
@@ -970,7 +990,21 @@ struct ZCodeCoreTests {
     #expect(doc.baseDirectory.hasSuffix(".agents/skills/release"))
     #expect(doc.truncated == false)
     #expect(NativeSkillLibrary.load(skill: "missing", roots: roots) == nil)
-    #expect(NativeSkillLibrary.availableSkillNames(roots: roots).contains("release"))
+    let available = NativeSkillLibrary.availableSkillNames(roots: roots)
+    #expect(available.contains("release"))
+    // Declared skills only: newest plugin version, non-default skills dirs honored, nested packs and
+    // dependency plugins excluded.
+    #expect(available.contains("widget"))
+    #expect(available.contains("deep-skill"))
+    #expect(!available.contains("old-skill"))
+    #expect(!available.contains("not-a-skill"))
+    #expect(!available.contains("dep-skill"))
+    let widgetLocations = NativeSkillLibrary.locations(of: "widget", roots: roots)
+    #expect(widgetLocations.count == 1)
+    #expect(widgetLocations.first?.path.contains("/widgets/0.2.0/skills/widget/SKILL.md") == true)
+    #expect(NativeSkillLibrary.load(skill: "deep-skill", roots: roots)?.content == "# Deep")
+    #expect(NativeSkillLibrary.load(skill: "not-a-skill", roots: roots) == nil)
+    #expect(NativeCapabilitiesStore.discoverSkills(workspacePath: ws.path).map(\.name).contains("release"))
 
     let skill = await NativeWorkspaceTools.execute(
       request: ToolCallRequest(id: "s", name: "Skill", argumentsJSON: #"{"skill":"release","args":"v1.2.3"}"#),

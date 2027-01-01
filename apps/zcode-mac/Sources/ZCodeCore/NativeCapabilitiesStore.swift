@@ -734,34 +734,22 @@ public struct NativeCapabilitiesStore: Sendable {
   // MARK: - Read-Only Discovery (Skills, Subagents, MCP Servers, Git Worktrees)
 
   public static func discoverSkills(workspacePath: String) -> [DiscoveredCapabilityItem] {
-    let fm = FileManager.default
     let roots = NativeSkillLibrary.roots(workspacePath: workspacePath)
     var items: [DiscoveredCapabilityItem] = []
     var seen = Set<String>()
-    for root in roots {
-      guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
-        continue
-      }
-      // Plugin cache layout is <marketplace>/<plugin>/<version>/skills/<skill>/SKILL.md (depth 6);
-      // never descend into a skill's own assets and prune anything unusually deep.
-      while let entry = enumerator.nextObject() {
-        if enumerator.level > 7 {
-          enumerator.skipDescendants()
-          continue
-        }
-        guard let url = entry as? URL, url.lastPathComponent == "SKILL.md" else { continue }
-        enumerator.skipDescendants()
-        let name = url.deletingLastPathComponent().lastPathComponent
-        guard !seen.contains(url.path) else { continue }
-        seen.insert(url.path)
-        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        let summary = text
-          .split(separator: "\n")
-          .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-          .first { !$0.isEmpty && !$0.hasPrefix("#") && !$0.hasPrefix("---") }
-          ?? "Workspace or plugin skill"
-        items.append(DiscoveredCapabilityItem(id: url.path, name: name, detail: String(summary.prefix(120)), sourcePath: url.path))
-      }
+    // Same rule as the `Skill` tool: only skills a plugin declares (newest installed version), or the
+    // direct children of a skills root such as the workspace's `.agents/skills`.
+    for url in NativeSkillLibrary.skillURLs(under: roots) {
+      let name = url.deletingLastPathComponent().lastPathComponent
+      guard !seen.contains(url.path) else { continue }
+      seen.insert(url.path)
+      let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+      let summary = text
+        .split(separator: "\n")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first { !$0.isEmpty && !$0.hasPrefix("#") && !$0.hasPrefix("---") }
+        ?? "Workspace or plugin skill"
+      items.append(DiscoveredCapabilityItem(id: url.path, name: name, detail: String(summary.prefix(120)), sourcePath: url.path))
     }
     return items.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
   }

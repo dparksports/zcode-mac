@@ -141,7 +141,8 @@ public enum NativeSkillLibrary {
   private static let lock = NSLock()
   nonisolated(unsafe) private static var cachedIndex: (rootsKey: String, at: Date, names: [String])?
 
-  /// Skill roots in lookup order. `cache/*/*/*/skills/<name>/SKILL.md` holds the installed plugin skills.
+  /// Skill roots in lookup order. The plugin cache holds installed plugins as
+  /// `<marketplace>/<plugin>/<version>/`, each declaring its skills in `.zcode-plugin/plugin.json`.
   public static func roots(
     workspacePath: String? = nil,
     home: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -174,43 +175,101 @@ public enum NativeSkillLibrary {
     return name
   }
 
-  /// `SKILL.md` URLs for `name` under every root that has it, in lookup order.
+  /// `SKILL.md` URLs for `name` under every root that has it, in lookup order (newest plugin version first).
   public static func locations(of name: String, roots: [URL]) -> [URL] {
     guard let valid = validatedName(name) else { return [] }
+    return skillURLs(under: roots).filter { $0.deletingLastPathComponent().lastPathComponent == valid }
+  }
+
+  // MARK: Skill discovery
+
+  /// Directories never descended into while looking for plugin manifests.
+  static let skippedDirectoryNames: Set<String> = ["node_modules", ".git", "dist", "build", "out"]
+
+  /// A plugin directory carries `.zcode-plugin/plugin.json` (or a legacy top-level `plugin.json`).
+  static func isPluginDirectory(_ url: URL) -> Bool {
     let fm = FileManager.default
-    var found: [URL] = []
+    return fm.fileExists(atPath: url.appendingPathComponent(".zcode-plugin/plugin.json").path)
+      || fm.fileExists(atPath: url.appendingPathComponent("plugin.json").path)
+  }
+
+  /// Skill directories a plugin declares (`"skills": "./skills"` in its manifest; default `skills`).
+  static func declaredSkillDirectories(ofPluginAt pluginDir: URL) -> [URL] {
+    var relativePaths = ["skills"]
+    let manifestURL = pluginDir.appendingPathComponent(".zcode-plugin/plugin.json")
+    if let data = try? Data(contentsOf: manifestURL),
+      let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    {
+      if let single = manifest["skills"] as? String {
+        relativePaths = [single]
+      } else if let many = manifest["skills"] as? [String], !many.isEmpty {
+        relativePaths = many
+      }
+    }
+    return relativePaths.compactMap { raw -> URL? in
+      var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      if path.hasPrefix("./") { path.removeFirst(2) }
+      guard !path.isEmpty, !path.hasPrefix("/"), !path.contains("..") else { return nil }
+      return pluginDir.appendingPathComponent(path, isDirectory: true)
+    }
+  }
+
+  /// `<skillsDir>/<name>/SKILL.md` for every valid child directory.
+  static func directSkillFiles(in skillsDir: URL) -> [URL] {
+    let fm = FileManager.default
+    guard let children = try? fm.contentsOfDirectory(at: skillsDir, includingPropertiesForKeys: [.isDirectoryKey]) else {
+      return []
+    }
+    return children
+      .filter { validatedName($0.lastPathComponent) != nil }
+      .map { $0.appendingPathComponent("SKILL.md") }
+      .filter { fm.fileExists(atPath: $0.path) }
+  }
+
+  /// Every declared `SKILL.md` under `roots`, in lookup order.
+  ///
+  /// ZCode 4.2.x exposes exactly the skills a plugin declares (the `skills` field of
+  /// `.zcode-plugin/plugin.json`) as that directory's direct children, newest installed version only.
+  /// A root that is itself a skills directory (workspace `.agents/skills`, bundled skills) contributes
+  /// its direct children. Resource packs nested inside a skill — e.g. the design plugin's
+  /// `skills/design/design-resources/skills/*` — are not skills.
+  static func skillURLs(under roots: [URL]) -> [URL] {
+    let fm = FileManager.default
+    var result: [URL] = []
     for root in roots {
-      // Direct layout: <root>/<name>/SKILL.md
-      let direct = root.appendingPathComponent(valid, isDirectory: true).appendingPathComponent("SKILL.md")
-      if fm.fileExists(atPath: direct.path) {
-        found.append(direct)
+      if root.lastPathComponent == "skills" {
+        result += directSkillFiles(in: root)
         continue
       }
-      // Plugin cache layout: <root>/<marketplace>/<plugin>/<version>/skills/<name>/SKILL.md
-      guard let marketplaces = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else {
+      guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
         continue
       }
-      outer: for marketplace in marketplaces {
-        guard let plugins = try? fm.contentsOfDirectory(at: marketplace, includingPropertiesForKeys: [.isDirectoryKey]) else {
+      var newestPluginDir: [String: URL] = [:]
+      while let entry = enumerator.nextObject() {
+        guard let dir = entry as? URL else { continue }
+        if skippedDirectoryNames.contains(dir.lastPathComponent) {
+          enumerator.skipDescendants()
           continue
         }
-        for plugin in plugins {
-          guard let versions = try? fm.contentsOfDirectory(at: plugin, includingPropertiesForKeys: [.isDirectoryKey]) else {
-            continue
+        guard isPluginDirectory(dir) else { continue }
+        // Everything a plugin contributes is declared; nothing deeper is a skill.
+        enumerator.skipDescendants()
+        let pluginKey = dir.deletingLastPathComponent().path
+        if let existing = newestPluginDir[pluginKey] {
+          if dir.lastPathComponent.localizedStandardCompare(existing.lastPathComponent) == .orderedDescending {
+            newestPluginDir[pluginKey] = dir
           }
-          // Newest version directory first.
-          for version in versions.sortedByVersionPath() {
-            let candidate = version.appendingPathComponent("skills", isDirectory: true)
-              .appendingPathComponent(valid, isDirectory: true).appendingPathComponent("SKILL.md")
-            if fm.fileExists(atPath: candidate.path) {
-              found.append(candidate)
-              break outer
-            }
-          }
+        } else {
+          newestPluginDir[pluginKey] = dir
+        }
+      }
+      for pluginKey in newestPluginDir.keys.sorted() {
+        for skillsDir in declaredSkillDirectories(ofPluginAt: newestPluginDir[pluginKey]!) {
+          result += directSkillFiles(in: skillsDir)
         }
       }
     }
-    return found
+    return result
   }
 
   /// Skill names available under `roots` (first occurrence wins for duplicates); cached briefly.
@@ -223,26 +282,9 @@ public enum NativeSkillLibrary {
     }
     lock.unlock()
 
-    let fm = FileManager.default
     var names = Set<String>()
-    for root in roots {
-      guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
-        continue
-      }
-      // Skills sit at <marketplace>/<plugin>/<version>/skills/<skill>/SKILL.md (depth 6); never descend
-      // into a skill's assets or a plugin's dependency trees.
-      while let entry = enumerator.nextObject() {
-        if enumerator.level > 7 {
-          enumerator.skipDescendants()
-          continue
-        }
-        guard let url = entry as? URL, url.lastPathComponent == "SKILL.md" else { continue }
-        enumerator.skipDescendants()
-        let name = url.deletingLastPathComponent().lastPathComponent
-        if validatedName(name) != nil {
-          names.insert(name)
-        }
-      }
+    for url in skillURLs(under: roots) {
+      names.insert(url.deletingLastPathComponent().lastPathComponent)
     }
     let sorted = names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     lock.lock()
@@ -273,15 +315,6 @@ public enum NativeSkillLibrary {
       baseDirectory: url.deletingLastPathComponent().path,
       truncated: truncated
     )
-  }
-}
-
-extension Array where Element == URL {
-  /// Highest version-like last path component first (`0.2.11` > `0.2.9` > `0.1.3`), non-versions last.
-  func sortedByVersionPath() -> [URL] {
-    sorted { lhs, rhs in
-      lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedDescending
-    }
   }
 }
 
