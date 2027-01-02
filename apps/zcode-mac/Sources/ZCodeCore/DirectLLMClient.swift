@@ -57,7 +57,9 @@ public enum LLMStreamEvent: Sendable, Equatable {
 public enum DirectLLMError: Error, LocalizedError, Equatable {
   case badURL
   case missingCredentials
-  case httpStatus(Int, String)
+  /// `retryAfter` carries the server's `Retry-After` header (seconds) when present on a 429/529,
+  /// so the UI can tell the user exactly when a retry is likely to land on lighter traffic.
+  case httpStatus(Int, String, retryAfter: TimeInterval? = nil)
   case providerError(String)
 
   public var errorDescription: String? {
@@ -66,11 +68,20 @@ public enum DirectLLMError: Error, LocalizedError, Equatable {
       return "Invalid API endpoint URL. Check Settings → Engine & API."
     case .missingCredentials:
       return "No credentials configured. Sign in with Z.AI / BigModel OAuth, import from ~/.zcode, or enter an API key in Settings (⌘,) → Engine & API."
-    case .httpStatus(let code, let detail):
+    case .httpStatus(let code, let detail, let retryAfter):
+      if let retryAfter {
+        return "HTTP \(code) (retry after \(Int(retryAfter.rounded()))s): \(detail)"
+      }
       return "HTTP \(code): \(detail)"
     case .providerError(let detail):
       return "Provider error: \(detail)"
     }
+  }
+
+  /// Server-advised wait for this error, if any. Only meaningful for 429/529 responses.
+  public var retryAfter: TimeInterval? {
+    if case .httpStatus(_, _, let retryAfter) = self { return retryAfter }
+    return nil
   }
 }
 
@@ -447,7 +458,11 @@ public enum DirectLLMClient {
               }
               let isRateLimit = http.statusCode == 429
               let retryable = isRateLimit || http.statusCode == 529 || (500...504).contains(http.statusCode)
-              let err = DirectLLMError.httpStatus(http.statusCode, errorBody.isEmpty ? "Request failed" : errorBody)
+              // Surface the server's own wait hint so the busyness tracker can name a retry instant.
+              let retryAfter: TimeInterval? = (isRateLimit || http.statusCode == 529)
+                ? ModelBusynessTracker.parseRetryAfter(http.value(forHTTPHeaderField: "Retry-After"))
+                : nil
+              let err = DirectLLMError.httpStatus(http.statusCode, errorBody.isEmpty ? "Request failed" : errorBody, retryAfter: retryAfter)
               if retryable && attempt < (isRateLimit ? 2 : hardMaxAttempts) {
                 lastError = err
                 let jittered = max(0.2, transientRetryBaseDelay(attempt: attempt) * Double.random(in: 0.75...1.25))

@@ -325,6 +325,13 @@ public final class AppViewModel {
   public private(set) var peakHoursNow = PeakHoursCalculator.isPeakHour()
   public private(set) var peakHoursNextTransition: (date: Date, entersPeak: Bool)?
 
+  // Live per-model traffic estimate fed by this app's own request outcomes (429/529/5xx and
+  // time-to-first-token). Pure in-memory state: nothing is persisted or fetched. Bumped on
+  // every recorded observation so SwiftUI re-renders the traffic indicators; the 60-second
+  // tick prunes aged-out observations so levels decay back to calm.
+  private var busyness = ModelBusynessTracker()
+  public private(set) var busynessRevision = 0
+
   // Isolated composer draft & 30 Hz active streaming buffer (zero-lag typing during streaming)
   public let composerDraft = ComposerDraftState()
   public let streamingBuffer = StreamingTurnBuffer()
@@ -1515,6 +1522,92 @@ private final class SessionRuntime {
     let now = Date()
     peakHoursNow = PeakHoursCalculator.isPeakHour(for: now)
     peakHoursNextTransition = PeakHoursCalculator.nextTransition(after: now)
+    // Same tick: let aged-out traffic observations stop influencing the live level.
+    busyness.prune(now: now)
+    busynessRevision &+= 1
+  }
+
+  // MARK: - Live Model Traffic (busyness)
+
+  /// Stable tracker key for a model, scoped by provider so the same name on two providers
+  /// never shares a traffic estimate.
+  public static func busynessKey(provider: String, model: String) -> String {
+    "\(provider):\(model)"
+  }
+
+  /// Records one request outcome for the active model. Called from the turn pipeline for
+  /// 429/529/5xx failures and for the first token of a successful stream.
+  public func recordBusyness(_ signal: ModelBusynessTracker.Signal, provider: String? = nil, model: String? = nil) {
+    let key = Self.busynessKey(provider: provider ?? directProvider.rawValue, model: model ?? directModel)
+    busyness.record(signal, for: key)
+    busynessRevision &+= 1
+  }
+
+  /// Current traffic reading for a model, or `nil` when the key is unknown.
+  public func busynessReading(provider: String, model: String) -> ModelBusynessTracker.Reading {
+    busyness.reading(for: Self.busynessKey(provider: provider, model: model))
+  }
+
+  /// Traffic reading for the active model. Touches `busynessRevision` so `@Observable` bodies that
+  /// read this re-evaluate whenever a signal is recorded or the window is pruned.
+  public var currentModelBusyness: ModelBusynessTracker.Reading {
+    busynessRevision
+    return busynessReading(provider: directProvider.rawValue, model: directModel)
+  }
+
+  /// Drops every traffic observation (credential/provider change).
+  public func resetBusyness() {
+    busyness.reset()
+    busynessRevision &+= 1
+  }
+
+  /// Observer handed to the agent loop. It fires on the loop's background task, so it hops
+  /// to the main actor before touching observable state. Weak capture: a torn-down view model
+  /// simply stops recording.
+  func makeTrafficObserver() -> LLMTrafficObserver {
+    { [weak self] provider, model, signal in
+      Task { @MainActor [weak self] in
+        self?.recordBusyness(signal, provider: provider, model: model)
+      }
+    }
+  }
+
+  /// Actionable follow-up appended to the 429 error bubble. Merges three signals into one
+  /// sentence: the server's own `Retry-After`, this app's live traffic reading for the model,
+  /// and the next off-peak transition (lighter traffic, 50% credits) from the peak calculator.
+  func rateLimitGuidance(retryAfter: TimeInterval?) -> String {
+    var advice: [String] = []
+
+    if let wait = retryAfter, wait > 0, wait <= ModelBusynessTracker.maxActionableRetryAfter {
+      advice.append("The server asked to wait about \(ModelBusynessTracker.secondsText(wait)).")
+    }
+
+    let reading = currentModelBusyness
+    switch reading.level {
+    case .throttled:
+      if let until = reading.throttledUntil {
+        advice.append("\(directModel) looks throttled until \(PeakHoursCalculator.singaporeTimeString(for: until)) SGT (\(PeakHoursCalculator.countdownText(from: Date(), to: until)) from now).")
+      }
+    case .congested:
+      advice.append("\(directModel) looks congested right now (\(reading.detail)).")
+    case .busy:
+      advice.append("\(directModel) looks busy right now (\(reading.detail)).")
+    case .calm:
+      break
+    }
+
+    // Only meaningful for GLM models on the Coding Plan, which is exactly where the quota
+    // multiplier (and therefore the peak window) applies. The hint is only useful while we
+    // are *in* peak: it tells the user when lighter traffic arrives.
+    let isGLMModel = PeakHoursCalculator.quotaMultiplier(forModel: directModel) != nil
+    if isGLMModel, peakHoursNow, let next = peakHoursNextTransition, next.entersPeak == false {
+      advice.append("Off-peak (lighter traffic, 50% credits) starts \(PeakHoursCalculator.singaporeTimeString(for: next.date)) SGT, in \(PeakHoursCalculator.countdownText(from: Date(), to: next.date)).")
+    }
+
+    if advice.isEmpty {
+      return "Quota resets are shown on the usage ring; retry once traffic eases."
+    }
+    return advice.joined(separator: " ")
   }
 
   /// One-line quota-button tooltip prefix, e.g. `Off-peak until Fri 18:00 SGT (in 3h 12m) · …`
@@ -3864,7 +3957,7 @@ private final class SessionRuntime {
               interactionMode: currentInteractionMode,
               maxTurns: effectiveMaxTurns
             )
-          } catch DirectLLMError.httpStatus(let code, _) where usedOAuth && (code == 401 || code == 403) {
+          } catch DirectLLMError.httpStatus(let code, _, _) where usedOAuth && (code == 401 || code == 403) {
             // Refresh expired Coding Plan PAT once transparently and retry
             setStatusBanner("Refreshing Coding Plan access token…", for: targetSessionID)
             let (refreshedKey, _) = try await resolveRuntimeKey(
@@ -3893,10 +3986,10 @@ private final class SessionRuntime {
       } catch is CancellationError {
         // Interrupted/cancelled turns were already committed by cancelGeneration() / interruptAndSend().
         return
-      } catch DirectLLMError.httpStatus(let code, let body) where code == 429 {
+      } catch DirectLLMError.httpStatus(let code, let body, let retryAfter) where code == 429 {
         appendAssistantText(
           id: assistantID,
-          delta: "\n\n**Error:** HTTP 429 (quota or rate limit reached). \(body)",
+          delta: "\n\n**Error:** HTTP 429 (quota or rate limit reached). \(body)\n\n> \(rateLimitGuidance(retryAfter: retryAfter))",
           sessionID: targetSessionID
         )
         refreshCodingPlanQuota(force: true)
@@ -4000,7 +4093,8 @@ private final class SessionRuntime {
       parentSessionID: sessionID,
       allowSubagentSpawn: true,
       sessionStore: nativeSessionStore,
-      cancellationRegistry: subagentCancellationRegistry
+      cancellationRegistry: subagentCancellationRegistry,
+      trafficObserver: makeTrafficObserver()
     )
     for try await event in stream {
       switch event {
@@ -4366,7 +4460,8 @@ private final class SessionRuntime {
           parentSessionID: record.parentSessionID,
           allowSubagentSpawn: false,
           extraSystemPrompt: profile.systemPrompt,
-          allowedToolNames: allowedTools
+          allowedToolNames: allowedTools,
+          trafficObserver: makeTrafficObserver()
         )
         for try await event in stream {
           try Task.checkCancellation()

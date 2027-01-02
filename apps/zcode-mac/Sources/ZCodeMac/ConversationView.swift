@@ -1354,6 +1354,76 @@ private final class ModelPopoverState {
   var searchQuery = ""
 }
 
+// MARK: - Live model traffic (shared by the model picker and the usage popover)
+
+/// Color for a traffic level — green/yellow/orange/red from calm to throttled.
+fileprivate func trafficColor(_ level: ModelBusynessTracker.Level) -> Color {
+  switch level {
+  case .calm: return Color.green
+  case .busy: return Color.yellow
+  case .congested: return Color.orange
+  case .throttled: return Color.red
+  }
+}
+
+/// Short status for a reading: the server-advised wait when throttled, else the sample detail.
+fileprivate func trafficDetailText(_ reading: ModelBusynessTracker.Reading) -> String {
+  if reading.level == .throttled, let until = reading.throttledUntil {
+    return "retry in \(PeakHoursCalculator.countdownText(from: Date(), to: until))"
+  }
+  return reading.detail
+}
+
+/// 7pt dot reflecting a model's observed traffic. Renders nothing until the app has seen at least
+/// one request for that model, so untouched rows stay uncluttered. Reading the revision counter in
+/// `body` is what keeps it fresh between requests without a timer of its own.
+private struct ModelTrafficDot: View {
+  let viewModel: AppViewModel
+  let provider: String
+  let model: String
+
+  var body: some View {
+    // Reading the revision counter is what keeps this fresh between requests (the readings
+    // themselves come from a function call, which `@Observable` cannot track).
+    let _ = viewModel.busynessRevision
+    let reading = viewModel.busynessReading(provider: provider, model: model)
+    if reading.sampleCount > 0 {
+      Circle()
+        .fill(trafficColor(reading.level))
+        .frame(width: 7, height: 7)
+        .help("\(model): \(reading.level.label) · \(reading.detail)")
+        .accessibilityLabel("\(model) traffic \(reading.level.label)")
+    }
+  }
+}
+
+/// One-line traffic status for a reading, e.g. `GLM-5.4 · Busy   1 throttled request in 15m`.
+private struct ModelTrafficStrip: View {
+  let reading: ModelBusynessTracker.Reading
+  var model: String? = nil
+  var showsLabel = true
+
+  var body: some View {
+    HStack(spacing: 6) {
+      Circle()
+        .fill(trafficColor(reading.level))
+        .frame(width: 7, height: 7)
+      if showsLabel {
+        Text([model, reading.level.label].compactMap { $0 }.joined(separator: " · "))
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(.primary)
+      }
+      Text(trafficDetailText(reading))
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+        .lineLimit(1)
+      Spacer()
+    }
+    .help(reading.detail)
+  }
+}
+
 private struct ModelAndEffortPopover: View {
   @Bindable var viewModel: AppViewModel
   private let state = ModelPopoverState()
@@ -1456,6 +1526,7 @@ private struct ModelAndEffortPopover: View {
                         .background(Capsule().fill(Color.primary.opacity(0.08)))
                         .help("Quota multipliers during peak (Mon–Fri 14:00–18:00 SGT) vs off-peak billing periods")
                     }
+                    ModelTrafficDot(viewModel: viewModel, provider: group.provider.rawValue, model: model)
                     Spacer()
                     if isSelected {
                       Image(systemName: "checkmark")
@@ -1503,6 +1574,15 @@ private struct ModelAndEffortPopover: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
+      }
+
+      // Live traffic strip: the active model's observed congestion, so users can decide
+      // whether to retry now or wait for lighter traffic.
+      if viewModel.currentModelBusyness.sampleCount > 0 {
+        Divider()
+        ModelTrafficStrip(reading: viewModel.currentModelBusyness, model: viewModel.directModel)
+          .padding(.horizontal, 14)
+          .padding(.vertical, 8)
       }
 
       Divider()
@@ -3062,6 +3142,16 @@ private struct UsageRemainingPopoverView: View {
             .foregroundStyle(.secondary)
             .monospacedDigit()
           Spacer()
+        }
+      }
+
+      // Live traffic for the active model — the other half of "when should I retry?".
+      if viewModel.currentModelBusyness.sampleCount > 0 {
+        HStack(spacing: 5) {
+          Text("Traffic")
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(.secondary)
+          ModelTrafficStrip(reading: viewModel.currentModelBusyness, showsLabel: false)
         }
       }
 

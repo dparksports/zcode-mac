@@ -788,6 +788,11 @@ public actor SteeringInbox {
 
 public typealias ToolApprovalHandler = @Sendable (ToolApprovalRequest) async -> ToolApprovalDecision
 
+/// Optional, side-effect-free observer fed with per-request traffic signals (first-token
+/// latency, 429/529/5xx failures) so the app can surface how busy a model looks right now.
+/// The loop never waits on it; it is purely informational.
+public typealias LLMTrafficObserver = @Sendable (_ provider: String, _ model: String, _ signal: ModelBusynessTracker.Signal) -> Void
+
 public enum NativeAgentEngine {
   /// Runs a full pure-Swift multi-turn coding agent loop (zero Node) with `ParallelToolScheduler`,
   /// `OutputCompactor`, optional `SteeringInbox`, mode-based `ToolApprovalHandler`, and workspace tools.
@@ -816,7 +821,8 @@ public enum NativeAgentEngine {
     cancellationRegistry: SubagentCancellationRegistry? = nil,
     streamTurn: @escaping LLMStreamTurnProvider = { cfg, sys, msgs, tools in
       DirectLLMClient.streamTurn(config: cfg, systemPrompt: sys, messages: msgs, tools: tools)
-    }
+    },
+    trafficObserver: LLMTrafficObserver? = nil
   ) -> AsyncThrowingStream<NativeAgentEvent, Error> {
     AsyncThrowingStream { continuation in
       let task = Task {
@@ -887,8 +893,23 @@ public enum NativeAgentEngine {
             var turnStopReason: String?
 
             let stream = streamTurn(config, systemPrompt, wireMessages, tools)
+            // Time-to-first-token: measured from request start to the first content/reasoning/tool
+            // event. Fed to the traffic observer (if any) once per request.
+            let requestStartedAt = Date()
+            var recordedFirstToken = false
             for try await event in stream {
               try Task.checkCancellation()
+              if !recordedFirstToken {
+                switch event {
+                case .textDelta, .reasoningDelta, .toolCallStarted, .toolCall:
+                  if let observer = trafficObserver {
+                    observer(config.provider.rawValue, config.model, .firstToken(ttft: Date().timeIntervalSince(requestStartedAt)))
+                  }
+                  recordedFirstToken = true
+                case .usage, .completed:
+                  break
+                }
+              }
               switch event {
               case .textDelta(let delta):
                 turnText += delta
@@ -1111,6 +1132,20 @@ public enum NativeAgentEngine {
           continuation.yield(.finished(turns: totalTurns, toolCalls: totalToolsExecuted))
           continuation.finish()
         } catch {
+          // Surface traffic-relevant failures to the observer before propagating, so the UI's
+          // busyness reading reflects throttling even when the loop itself gives up.
+          if let observer = trafficObserver {
+            if let llmError = error as? DirectLLMError {
+              switch llmError {
+              case .httpStatus(let code, _, let retryAfter) where code == 429:
+                observer(config.provider.rawValue, config.model, .rateLimited(retryAfter: retryAfter))
+              case .httpStatus(let code, _, _) where code == 529 || (500...504).contains(code):
+                observer(config.provider.rawValue, config.model, .overloaded)
+              default:
+                break
+              }
+            }
+          }
           continuation.finish(throwing: error)
         }
       }
