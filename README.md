@@ -10,6 +10,7 @@
 2. **Pure Swift Multi-Turn Agent & Native Auth** — `URLSession` SSE streaming (`Anthropic` + `OpenAI/Z.AI/BigModel`), native browser OAuth + Coding Plan PATs, read-only `CryptoKit` import from `~/.zcode/v2/credentials.json`, inline mid-session model switching, native block Markdown rendering, and 7 built-in workspace tools (`Read`, `Outline`, `Glob`, `Grep`, `Edit`, `Write`, `Bash`).
 3. **Native `Token Saver` Runtime** — built-in output compaction & error hydration, structural outlining, disjoint-path parallel scheduling, `≤1 KB` workspace layout snapshotting, and 5-minute cache-TTL `microcompact`.
 4. **Mobile Remote Control** — dual-mode remote monitoring & control (**Official ZCode Cloud Relay** default for anywhere access + **Local LAN / Tailscale** companion server) with QR pairing; see [Mobile Remote Control Guide](docs/mobile-remote-control.md).
+5. **Auto-Pilot Life Support & Flash-First Model Cascade** — durable auto-resume for quota-exhausted and interrupted long jobs (100–400+ hours), weekly-quota-aware scheduling, a menu-bar resident with Launch at Login, on-battery warnings, occasional major-update digests, and automatic `GLM-5.3-Flash → GLM-5.3 → GLM-5.4` escalation when the agent struggles (details below).
 
 Licensed under **Apache License 2.0** ([LICENSE](LICENSE)) · Releases: [dparksports/zode-native](https://github.com/dparksports/zode-native/releases)
 
@@ -54,6 +55,20 @@ Switch **Token Optimization Mode** between `Standard` and `Token Saver` in **Set
    - Aligns stale tool-result pruning to a **5-minute** idle threshold (matching ephemeral prompt-cache TTL), avoiding warm-cache invalidation during active streaks.
 6. **Offline Telemetry Benchmark** ([TokenBenchmarkAnalyzer.swift](apps/zcode-mac/Sources/ZCodeCore/TokenBenchmarkAnalyzer.swift))
    - `zcode-swift benchmark` analyzes `~/.zcode/cli/rollout/model-io-*.jsonl` sessions for turns vs. logical actions, batching ratio, per-tool payload bytes, and prompt-cache hit rate.
+
+---
+
+## Auto-Pilot Life Support & Model Cascade (`ZCode Mac`)
+
+Long unattended jobs used to die at quota exhaustion or interruption. With **Auto-Pilot** (off by default — composer toggle or **Settings → Auto-Pilot & cascade**):
+
+1. **Durable Auto-Resume** ([AppViewModel.swift](apps/zcode-mac/Sources/ZCodeMac/AppViewModel.swift))
+   - HTTP `429` arms a resume in a new `native_resume_queue` table inside the app-owned `~/.zcode/native/sessions.sqlite`, so it survives restarts; the legacy one-shot `quotaAutoResume` preference migrates into it once on launch. Weekly-quota exhaustion waits for the **weekly** reset (`nextResetTime`), not just the 5-hour bucket; a one-shot timer plus a 60-second tick re-probe quota, fire one session at a time, and catch up after sleep/wake or relaunch (with an honest "wasn't running at the renewal time" notice).
+2. **Interrupted-Job Continuation** — quitting mid-turn, crash recovery, and turn-limit pauses all auto-continue under a visible **Auto-continuing (N) — Stop** banner; every resumed turn opens with a brief **done / next / issues / plan** status summary.
+3. **Occasional Major Updates** — while a task runs unattended, the agent is asked for a progress digest at a configurable cadence (default 30 min) via the live steering inbox: at most one notification per window, never per-step noise; emergencies always break through.
+4. **Menu-Bar Resident & Power** ([ZCodeMacApp.swift](apps/zcode-mac/Sources/ZCodeMac/ZCodeMacApp.swift), [PowerSourceMonitor.swift](apps/zcode-mac/Sources/ZCodeMac/PowerSourceMonitor.swift)) — a `MenuBarExtra` status item (`● N tasks running · Weekly X% · next resume in …`) keeps the app alive with all windows closed; optional `SMAppService` **Launch at Login** covers reboots; a Foundation power assertion blocks idle sleep mid-turn; IOKit polling raises a **plug in your Mac** warning whenever armed work runs on battery.
+5. **Flash-First Model Cascade** (default on for GLM coding plans) — new tasks start on `GLM-5.3-Flash` and escalate **`→ GLM-5.3 → GLM-5.4`** when the agent struggles: a tool-loop halt, two consecutive identical-call nudges, or two consecutive provider-error turns. Turn-limit pauses never escalate (long jobs aren't struggling); tiers are sticky per task and survive relaunch; an explicit picker/`/model` choice pins the model; three loops at the top tier stop with a needs-attention notice. Transient HTTP retries back off exponentially (`0.9 s → 1.8 s → 3.6 s`, jittered) ([DirectLLMClient.swift](apps/zcode-mac/Sources/ZCodeCore/DirectLLMClient.swift)).
+6. **Guardrails** — Auto-Pilot never bypasses interaction-mode tool-approval gates; 3 consecutive failed continuations (or 5 exhausted resume attempts) disarm it with a needs-attention notice.
 
 ---
 
