@@ -390,6 +390,10 @@ private struct ComposerBarView: View {
         quotaAutoResumeBanner(quotaResume)
       }
 
+      if viewModel.autoPilotEnabled {
+        autoPilotBannerGroup
+      }
+
       if let turns = viewModel.turnLimitReachedTurns {
         turnLimitBanner(turns: turns)
       } else if let loopNotice = viewModel.loopDetectedNotice {
@@ -593,6 +597,31 @@ private struct ComposerBarView: View {
             viewModel.localExtractionOnly
               ? "Local OCR only (this session): extracts text on-device with Apple Vision/PDFKit — zero image bytes sent to cloud. Click to switch back to Auto Vision."
               : "Auto: local OCR for screenshots & clean text PDFs; cloud vision model for photos & scanned PDFs. Click to use Local OCR only for this session."
+          )
+
+          Button {
+            viewModel.setAutoPilotEnabled(!viewModel.autoPilotEnabled)
+          } label: {
+            HStack(spacing: 4) {
+              Image(systemName: viewModel.autoPilotEnabled ? "bolt.badge.checkmark" : "bolt.slash")
+                .font(.system(size: 11))
+              Text("Auto-Pilot")
+                .font(.system(size: 11.5, weight: .medium))
+                .lineLimit(1)
+            }
+            .foregroundStyle(viewModel.autoPilotEnabled ? Color.orange : Color.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+              Capsule()
+                .fill(viewModel.autoPilotEnabled ? Color.orange.opacity(0.14) : Color.primary.opacity(0.05))
+            )
+          }
+          .buttonStyle(.plain)
+          .help(
+            viewModel.autoPilotEnabled
+              ? "Auto-Pilot on: quota-exhausted and interrupted tasks auto-resume with a done/next/issues/plan summary, long jobs auto-continue, and ZCode Mac stays alive in the menu bar. Click to turn off."
+              : "Auto-Pilot (off by default): auto-resumes quota-exhausted/interrupted tasks, auto-continues long jobs, escalates the model when stuck, and posts occasional major updates. Click to enable."
           )
 
           Spacer()
@@ -1042,6 +1071,124 @@ private struct ComposerBarView: View {
     }
   }
 
+  /// Auto-Pilot status strip: needs-attention first, then informational notices, the on-battery
+  /// plug-in warning, the armed-resume countdown, and the live auto-continuing indicator.
+  @ViewBuilder
+  private var autoPilotBannerGroup: some View {
+    if let attention = viewModel.needsAttentionNotice {
+      autoPilotNoticeBanner(text: attention, symbol: "exclamationmark.triangle.fill", tint: .orange)
+    }
+    if let notice = viewModel.autoPilotNotice {
+      autoPilotNoticeBanner(text: notice, symbol: "info.circle.fill", tint: .accentColor)
+    }
+    if viewModel.onBatteryPower, viewModel.isAutoPilotWorkActive {
+      autoPilotNoticeBanner(
+        text: "Running on battery — plug in your Mac so the Auto-Pilot job doesn't die.",
+        symbol: "battery.25",
+        tint: .orange
+      )
+    }
+    if let entry = viewModel.nextArmedResumeForActiveSession {
+      autoPilotResumeCountdownBanner(entry)
+    }
+    if viewModel.autoPilotContinuationActive {
+      autoContinueBanner
+    }
+  }
+
+  private func autoPilotNoticeBanner(text: String, symbol: String, tint: Color) -> some View {
+    HStack(spacing: 10) {
+      Image(systemName: symbol)
+        .font(.system(size: 14))
+        .foregroundStyle(tint)
+      Text(text)
+        .font(.system(size: 12))
+        .foregroundStyle(.primary.opacity(0.9))
+        .multilineTextAlignment(.leading)
+      Spacer()
+      Button("Dismiss") {
+        viewModel.dismissAutoPilotNotice()
+      }
+      .controlSize(.small)
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 8)
+    .background(
+      RoundedRectangle(cornerRadius: 10)
+        .fill(tint.opacity(0.08))
+        .overlay(
+          RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(tint.opacity(0.25), lineWidth: 1)
+        )
+    )
+  }
+
+  private func autoPilotResumeCountdownBanner(_ entry: ResumeQueueEntry) -> some View {
+    TimelineView(.periodic(from: .now, by: 30.0)) { context in
+      let remainingSec = max(0, Int(entry.nextAttemptAt.timeIntervalSince(context.date)))
+      let days = remainingSec / 86_400
+      let hours = (remainingSec % 86_400) / 3_600
+      let minutes = (remainingSec % 3_600) / 60
+      let countdown: String = {
+        if remainingSec <= 0 { return "moments" }
+        if days > 0 { return "\(days)d \(hours)h" }
+        if hours > 0 { return "\(hours)h \(minutes)m" }
+        return "\(max(1, minutes))m"
+      }()
+
+      HStack(spacing: 10) {
+        Image(systemName: "clock.arrow.circlepath")
+          .font(.system(size: 14))
+          .foregroundStyle(Color.accentColor)
+        Text("Auto-Pilot resumes this task in \(countdown) (\(entry.reason.displayName)).")
+          .font(.system(size: 12))
+          .foregroundStyle(.primary.opacity(0.9))
+        Spacer()
+        Button("Stop") {
+          viewModel.stopAutoPilotContinuation()
+        }
+        .controlSize(.small)
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 8)
+      .background(
+        RoundedRectangle(cornerRadius: 10)
+          .fill(Color.accentColor.opacity(0.08))
+          .overlay(
+            RoundedRectangle(cornerRadius: 10)
+              .strokeBorder(Color.accentColor.opacity(0.25), lineWidth: 1)
+          )
+      )
+    }
+  }
+
+  private var autoContinueBanner: some View {
+    HStack(spacing: 10) {
+      Image(systemName: "arrow.triangle.2.circlepath")
+        .font(.system(size: 14))
+        .foregroundStyle(Color.accentColor)
+      Text("Auto-continuing (\(viewModel.autoContinueCount)) — the agent restarts itself and opens each turn with a done/next/issues/plan summary.")
+        .font(.system(size: 12))
+        .foregroundStyle(.primary.opacity(0.9))
+      Spacer()
+      Button("Stop") {
+        viewModel.stopAutoPilotContinuation()
+      }
+      .controlSize(.small)
+      .buttonStyle(.borderedProminent)
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 8)
+    .background(
+      RoundedRectangle(cornerRadius: 10)
+        .fill(Color.accentColor.opacity(0.08))
+        .overlay(
+          RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(Color.accentColor.opacity(0.25), lineWidth: 1)
+        )
+    )
+  }
+
   private func turnLimitBanner(turns: Int) -> some View {
     HStack(spacing: 10) {
       Image(systemName: "pause.circle.fill")
@@ -1313,6 +1460,71 @@ private struct ModelAndEffortPopover: View {
         .padding(.bottom, 8)
       }
       .frame(maxHeight: 200)
+
+      Divider()
+
+      // Flash-first model cascade (Auto-Pilot escalation ladder)
+      if !viewModel.effectiveCascadeChain.isEmpty {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack {
+            Text("Model cascade")
+              .font(.system(size: 12))
+              .foregroundStyle(.secondary)
+            if let model = viewModel.activeCascadeModel,
+              let tier = viewModel.activeCascadeTierIndex,
+              viewModel.modelCascade.isEnabled
+            {
+              Text("tier \(tier + 1)/\(viewModel.effectiveCascadeChain.count) · \(model)")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.accentColor.opacity(0.10)))
+                .lineLimit(1)
+            }
+            Spacer()
+            Toggle("", isOn: Binding(
+              get: { viewModel.modelCascade.isEnabled },
+              set: { enabled in
+                var config = viewModel.modelCascade
+                config.isEnabled = enabled
+                viewModel.setModelCascadeConfig(config)
+              }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .labelsHidden()
+            .help(
+              viewModel.modelCascade.isEnabled
+                ? "Cascade on: starts on the cheapest tier and escalates automatically when the agent struggles (loop halt, repeated identical calls, repeated provider errors). Turn off to pin the selected model."
+                : "Cascade off: the selected model is pinned. Turn on to start cheap (Flash-first) and escalate automatically."
+            )
+          }
+
+          HStack(spacing: 4) {
+            ForEach(Array(viewModel.effectiveCascadeChain.enumerated()), id: \.offset) { idx, model in
+              let isCurrent = viewModel.modelCascade.isEnabled && viewModel.activeCascadeTierIndex == idx
+              Text(model.replacingOccurrences(of: "GLM-", with: ""))
+                .font(.system(size: 10.5, weight: isCurrent ? .semibold : .regular))
+                .foregroundStyle(isCurrent ? Color.white : .secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(
+                  Capsule().fill(isCurrent ? Color.accentColor : Color.primary.opacity(0.07))
+                )
+              if idx < viewModel.effectiveCascadeChain.count - 1 {
+                Image(systemName: "arrow.right")
+                  .font(.system(size: 9, weight: .semibold))
+                  .foregroundStyle(.tertiary)
+              }
+            }
+          }
+          Text("Escalates on difficulty: tool-loop halt · repeated identical calls · repeated provider errors. Turn-limit pauses never escalate.")
+            .font(.system(size: 10))
+            .foregroundStyle(.tertiary)
+        }
+        .padding(14)
+      }
 
       Divider()
 

@@ -397,6 +397,12 @@ public enum DirectLLMClient {
     )
   }
 
+  /// Deterministic exponential transient-retry ladder: 0.9s → 1.8s → 3.6s (capped).
+  public static func transientRetryBaseDelay(attempt: Int) -> TimeInterval {
+    let base = 0.9 * pow(2.0, Double(max(0, attempt - 1)))
+    return min(base, 3.6)
+  }
+
   /// Streams a single model turn supporting full tool definitions, reasoning deltas, prompt caching, and transient HTTP retries.
   public static func streamTurn(
     config: DirectLLMConfig,
@@ -426,8 +432,11 @@ public enum DirectLLMClient {
           )
 
           var lastError: Error?
-          let maxAttempts = 2
-          for attempt in 1...maxAttempts {
+          // Transient-failure ladder: 429 keeps a short 2-attempt window (the app-level
+          // Auto-Pilot resume queue owns quota waits), while 529/5xx get 3 attempts
+          // with an exponential 0.9s → 1.8s → 3.6s jittered backoff.
+          let hardMaxAttempts = 3
+          for attempt in 1...hardMaxAttempts {
             try Task.checkCancellation()
             let (bytes, response) = try await session.bytes(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -436,11 +445,13 @@ public enum DirectLLMClient {
                 errorBody.append(line)
                 if errorBody.count > 600 { break }
               }
-              let retryable = http.statusCode == 429 || http.statusCode == 529 || (500...504).contains(http.statusCode)
+              let isRateLimit = http.statusCode == 429
+              let retryable = isRateLimit || http.statusCode == 529 || (500...504).contains(http.statusCode)
               let err = DirectLLMError.httpStatus(http.statusCode, errorBody.isEmpty ? "Request failed" : errorBody)
-              if retryable && attempt < maxAttempts {
+              if retryable && attempt < (isRateLimit ? 2 : hardMaxAttempts) {
                 lastError = err
-                try await Task.sleep(nanoseconds: 900_000_000)
+                let jittered = max(0.2, transientRetryBaseDelay(attempt: attempt) * Double.random(in: 0.75...1.25))
+                try await Task.sleep(nanoseconds: UInt64(jittered * 1_000_000_000))
                 continue
               }
               throw err

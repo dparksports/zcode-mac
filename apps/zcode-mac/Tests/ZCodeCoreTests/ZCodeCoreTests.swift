@@ -2018,6 +2018,183 @@ struct ZCodeCoreTests {
     #expect(store.loadSubagents(parentSessionID: "parent-1").isEmpty)
   }
 
+  @Test("NativeSessionStore resume queue: CRUD round-trip, per-session re-arm, and durability across relaunch")
+  func nativeResumeQueueCRUDAndDurability() throws {
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-resume-queue-\(UUID().uuidString).sqlite")
+    defer { try? FileManager.default.removeItem(at: tmp) }
+
+    let store = NativeSessionStore(databaseURL: tmp)
+    let past = Date().addingTimeInterval(-60)
+    let future = Date().addingTimeInterval(3_600)
+
+    let first = ResumeQueueEntry(
+      sessionID: "native_a",
+      workspacePath: "/tmp/ws-a",
+      reason: .quotaWeekly,
+      nextAttemptAt: future,
+      model: "GLM-5.3",
+      provider: "zaiCodingPlan"
+    )
+    try store.upsertResumeQueueEntry(first)
+
+    let second = ResumeQueueEntry(
+      sessionID: "native_b",
+      workspacePath: "/tmp/ws-b",
+      reason: .interrupted,
+      nextAttemptAt: past
+    )
+    try store.upsertResumeQueueEntry(second)
+
+    // Status filter + due ordering.
+    let armed = store.loadResumeQueue(status: .armed)
+    #expect(armed.count == 2)
+    #expect(armed.contains(where: { $0.sessionID == "native_a" && $0.reason == .quotaWeekly }))
+    #expect(armed.first?.sessionID == "native_b")
+    #expect(armed.first?.isDue == true)
+    #expect(armed.last?.isDue == false)
+
+    // Upsert by id updates in place (no duplicate rows).
+    var updated = first
+    updated.attemptCount = 3
+    updated.status = .done
+    try store.upsertResumeQueueEntry(updated)
+    #expect(store.loadResumeQueue(status: .armed).count == 1)
+    #expect(store.loadResumeQueue().count == 2)
+
+    // Re-arming a session cancels its previous armed entry (one armed resume per session).
+    try store.cancelResumeQueueEntries(sessionID: "native_b")
+    #expect(store.loadResumeQueue(status: .armed).isEmpty)
+
+    // Delete removes a single entry.
+    try store.deleteResumeQueueEntry(id: first.id)
+    #expect(store.loadResumeQueue().count == 1)
+
+    // Durability: a fresh store instance over the same database (simulated relaunch) still sees armed rows.
+    try store.upsertResumeQueueEntry(second)
+    let relaunchedStore = NativeSessionStore(databaseURL: tmp)
+    let relaunched = relaunchedStore.loadResumeQueue(status: .armed)
+    #expect(relaunched.count == 1)
+    #expect(relaunched.first?.sessionID == "native_b")
+    #expect(relaunched.first?.prompt == AutoPilotPrompts.continuation)
+  }
+
+  @Test("Legacy zcode.mac.quotaAutoResume blob decodes into a durable resume entry")
+  func legacyQuotaAutoResumeMigrationDecodes() throws {
+    // Exact UserDefaults blob shape written by the pre-Auto-Pilot one-shot scheduler
+    // (JSONEncoder default date strategy: seconds since the Cocoa reference date).
+    let json = """
+    {"sessionID":"native_legacy","resetAt":700000000.5,"prompt":"Continue where you left off.","isArmed":true}
+    """
+    let decoded = try JSONDecoder().decode(LegacyQuotaAutoResumeState.self, from: Data(json.utf8))
+    #expect(decoded.sessionID == "native_legacy")
+    #expect(decoded.isArmed == true)
+    #expect(decoded.resetAt == Date(timeIntervalSinceReferenceDate: 700_000_000.5))
+
+    let entry = ResumeQueueEntry(
+      sessionID: decoded.sessionID,
+      workspacePath: "/tmp/ws",
+      prompt: decoded.prompt.isEmpty ? AutoPilotPrompts.continuation : decoded.prompt,
+      reason: .quota5h,
+      nextAttemptAt: decoded.resetAt
+    )
+    #expect(entry.reason == .quota5h)
+    #expect(entry.prompt == "Continue where you left off.")
+    #expect(entry.status == .armed)
+  }
+
+  @Test("Quota exhaustion picks the weekly reset when the weekly bucket is empty")
+  func quotaExhaustedBucketPicksWeeklyWhenEmpty() {
+    let now = Date()
+    let weeklyReset = now.addingTimeInterval(2 * 86_400)
+    let fiveHourReset = now.addingTimeInterval(3_600)
+
+    // Weekly exhausted (0%) with a live reset time wins over a healthy 5-hour bucket.
+    let weeklyEmpty = CodingPlanQuotaSnapshot(
+      fiveHours: CodingPlanQuotaBucket(id: "5h", title: "5 hours", remainingPercentage: 40, nextResetTime: fiveHourReset),
+      weekly: CodingPlanQuotaBucket(id: "week", title: "Weekly", remainingPercentage: 0, nextResetTime: weeklyReset)
+    )
+    let weeklyPick = weeklyEmpty.autoPilotExhaustedBucketReset(now: now)
+    #expect(weeklyPick.reason == .quotaWeekly)
+    #expect(abs(weeklyPick.resetAt.timeIntervalSince(weeklyReset)) < 0.001)
+
+    // Weekly healthy + 5-hour exhausted → the 5-hour reset wins.
+    let fiveHourEmpty = CodingPlanQuotaSnapshot(
+      fiveHours: CodingPlanQuotaBucket(id: "5h", title: "5 hours", remainingPercentage: 0, nextResetTime: fiveHourReset),
+      weekly: CodingPlanQuotaBucket(id: "week", title: "Weekly", remainingPercentage: 65, nextResetTime: weeklyReset)
+    )
+    let fiveHourPick = fiveHourEmpty.autoPilotExhaustedBucketReset(now: now)
+    #expect(fiveHourPick.reason == .quota5h)
+    #expect(abs(fiveHourPick.resetAt.timeIntervalSince(fiveHourReset)) < 0.001)
+
+    // No reset timestamps known → blind +5h fallback.
+    let blind = CodingPlanQuotaSnapshot(
+      fiveHours: CodingPlanQuotaBucket(id: "5h", title: "5 hours", remainingPercentage: 0)
+    )
+    let blindPick = blind.autoPilotExhaustedBucketReset(now: now)
+    #expect(blindPick.reason == .quota5h)
+    #expect(abs(blindPick.resetAt.timeIntervalSince(now) - 5 * 3600) < 0.001)
+  }
+
+  @Test("Model cascade policy: balanced triggers escalate, tiers are sticky, top tier stops after three consecutive halts")
+  func modelCascadePolicyBalancedTriggers() {
+    let chain = ["GLM-5.3-Flash", "GLM-5.3", "GLM-5.4"]
+
+    // A tool-loop halt escalates immediately from the cheapest tier.
+    var policy = ModelCascadePolicy(startTier: 0)
+    #expect(policy.recordHalt(chain: chain) == .escalate(toModel: "GLM-5.3"))
+
+    // One nudge alone stays; two consecutive nudges escalate.
+    policy = ModelCascadePolicy(startTier: 0)
+    #expect(policy.recordNudge(chain: chain) == .stay)
+    #expect(policy.recordNudge(chain: chain) == .escalate(toModel: "GLM-5.3"))
+
+    // One failed turn stays; two consecutive failed turns escalate.
+    policy = ModelCascadePolicy(startTier: 0)
+    #expect(policy.recordTurnFailure(chain: chain) == .stay)
+    #expect(policy.recordTurnFailure(chain: chain) == .escalate(toModel: "GLM-5.3"))
+
+    // Tiers are sticky: success never steps back down.
+    policy = ModelCascadePolicy(startTier: 1)
+    policy.recordTurnSuccess()
+    #expect(policy.tierIndex == 1)
+    #expect(policy.recordNudge(chain: chain) == .stay)
+
+    // At the top tier, halts count instead of escalating; three consecutive halts stop the task.
+    policy = ModelCascadePolicy(startTier: 2)
+    #expect(policy.recordHalt(chain: chain) == .stay)
+    #expect(policy.recordHalt(chain: chain) == .stay)
+    #expect(policy.recordHalt(chain: chain) == .stopTask(reason: "tool loop persisted at the strongest model"))
+
+    // A successful turn between halts resets the consecutive count.
+    policy = ModelCascadePolicy(startTier: 2)
+    #expect(policy.recordHalt(chain: chain) == .stay)
+    policy.recordTurnSuccess()
+    #expect(policy.recordHalt(chain: chain) == .stay)
+    #expect(policy.recordHalt(chain: chain) == .stay)
+  }
+
+  @Test("Major update cadence gates digests: none inside the window, one at the boundary, off never")
+  func majorUpdateCadenceGating() {
+    let now = Date()
+    #expect(MajorUpdateCadence.off.isDigestDue(lastPostAt: nil, now: now) == false)
+    #expect(MajorUpdateCadence.off.isDigestDue(lastPostAt: now.addingTimeInterval(-3_600), now: now) == false)
+
+    // First digest for a task that never posted is due immediately at the window start.
+    #expect(MajorUpdateCadence.minutes30.isDigestDue(lastPostAt: nil, now: now) == true)
+    // 10 minutes into a 30-minute window: not due.
+    #expect(MajorUpdateCadence.minutes30.isDigestDue(lastPostAt: now.addingTimeInterval(-600), now: now) == false)
+    // 31 minutes: due (boundary reached).
+    #expect(MajorUpdateCadence.minutes30.isDigestDue(lastPostAt: now.addingTimeInterval(-1_860), now: now) == true)
+  }
+
+  @Test("DirectLLMClient transient retry backoff climbs 0.9s → 1.8s → 3.6s and caps")
+  func transientRetryBackoffLadder() {
+    #expect(abs(DirectLLMClient.transientRetryBaseDelay(attempt: 1) - 0.9) < 0.0001)
+    #expect(abs(DirectLLMClient.transientRetryBaseDelay(attempt: 2) - 1.8) < 0.0001)
+    #expect(abs(DirectLLMClient.transientRetryBaseDelay(attempt: 3) - 3.6) < 0.0001)
+    #expect(abs(DirectLLMClient.transientRetryBaseDelay(attempt: 7) - 3.6) < 0.0001)
+  }
+
   @Test("NativeAgentEngine runs multiple read-only Agent subagents concurrently with strict status transitions")
   func concurrentSubagentsExecution() async throws {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("zcode-subagent-run-\(UUID().uuidString)")

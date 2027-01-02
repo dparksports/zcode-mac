@@ -594,6 +594,13 @@ struct SidebarView: View {
           .lineLimit(1)
           .truncationMode(.tail)
         Spacer(minLength: 8)
+        if viewModel.armedResumeSessionIDs.contains(task.id) {
+          // Auto-Pilot: this task has an armed durable resume waiting for its quota window.
+          Image(systemName: "clock.arrow.circlepath")
+            .font(.system(size: 10 * fontScale))
+            .foregroundStyle(Color.accentColor)
+            .help("Auto-Pilot: an armed resume is waiting for the quota window")
+        }
         if viewModel.runningSessionIDs.contains(task.id) {
           ProgressView()
             .controlSize(.mini)

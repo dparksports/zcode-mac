@@ -237,6 +237,7 @@ public enum NativeAgentEvent: Sendable {
   case microcompacted(bytesReclaimed: Int)
   case subagentUpdated(SubagentRunRecord)
   case turnLimitReached(turns: Int)
+  case loopNudged(toolName: String, repeats: Int)
   case loopDetected(toolName: String, repeats: Int)
   case finished(turns: Int, toolCalls: Int)
 }
@@ -1084,6 +1085,8 @@ public enum NativeAgentEngine {
             case .ok:
               break
             case .nudge(let toolName, let repeats):
+              // Surface the nudge so the app-level model cascade can count consecutive nudges.
+              continuation.yield(.loopNudged(toolName: toolName, repeats: repeats))
               wireMessages.append(
                 .user(
                   "System note: You invoked \(toolName) with identical arguments \(repeats) times in a row. Change strategy, inspect a different target, or summarize your findings for the user."

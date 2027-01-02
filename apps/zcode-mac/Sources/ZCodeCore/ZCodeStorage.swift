@@ -1020,6 +1020,136 @@ public struct NativeSessionStore: Sendable {
     return Int(sqlite3_changes(db))
   }
 
+  // MARK: - Auto-Pilot Resume Queue (native_resume_queue)
+
+  /// Loads resume-queue entries (all, or filtered to one status), due-first.
+  public func loadResumeQueue(status: ResumeQueueStatus? = nil) -> [ResumeQueueEntry] {
+    guard FileManager.default.fileExists(atPath: databaseURL.path),
+      let db = try? openWritableDB()
+    else { return [] }
+    defer { sqlite3_close(db) }
+
+    let base = """
+      SELECT id, session_id, workspace_path, prompt, reason, status, next_attempt_at, attempt_count, model, provider, created_at, updated_at
+      FROM native_resume_queue
+      """
+    let sql = status == nil ? base + " ORDER BY next_attempt_at ASC;" : base + " WHERE status = ? ORDER BY next_attempt_at ASC;"
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+    defer { sqlite3_finalize(stmt) }
+    if let status {
+      sqlite3_bind_text(stmt, 1, status.rawValue, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+    }
+
+    var items: [ResumeQueueEntry] = []
+    while sqlite3_step(stmt) == SQLITE_ROW {
+      guard
+        let cID = sqlite3_column_text(stmt, 0),
+        let cSession = sqlite3_column_text(stmt, 1),
+        let cWorkspace = sqlite3_column_text(stmt, 2),
+        let cPrompt = sqlite3_column_text(stmt, 3),
+        let cReason = sqlite3_column_text(stmt, 4),
+        let cStatus = sqlite3_column_text(stmt, 5)
+      else { continue }
+      items.append(
+        ResumeQueueEntry(
+          id: String(cString: cID),
+          sessionID: String(cString: cSession),
+          workspacePath: String(cString: cWorkspace),
+          prompt: String(cString: cPrompt),
+          reason: ResumeReason(rawValue: String(cString: cReason)) ?? .interrupted,
+          status: ResumeQueueStatus(rawValue: String(cString: cStatus)) ?? .cancelled,
+          nextAttemptAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 6)),
+          attemptCount: Int(sqlite3_column_int(stmt, 7)),
+          model: Self.columnText(stmt, 8),
+          provider: Self.columnText(stmt, 9),
+          createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 10)),
+          updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 11))
+        )
+      )
+    }
+    return items
+  }
+
+  public func upsertResumeQueueEntry(_ entry: ResumeQueueEntry) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(at: databaseURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+    let db = try openWritableDB()
+    defer { sqlite3_close(db) }
+
+    let sql = """
+      INSERT INTO native_resume_queue (id, session_id, workspace_path, prompt, reason, status, next_attempt_at, attempt_count, model, provider, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        session_id = excluded.session_id,
+        workspace_path = excluded.workspace_path,
+        prompt = excluded.prompt,
+        reason = excluded.reason,
+        status = excluded.status,
+        next_attempt_at = excluded.next_attempt_at,
+        attempt_count = excluded.attempt_count,
+        model = excluded.model,
+        provider = excluded.provider,
+        updated_at = excluded.updated_at;
+      """
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+    defer { sqlite3_finalize(stmt) }
+    let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    sqlite3_bind_text(stmt, 1, entry.id, -1, transient)
+    sqlite3_bind_text(stmt, 2, entry.sessionID, -1, transient)
+    sqlite3_bind_text(stmt, 3, entry.workspacePath, -1, transient)
+    sqlite3_bind_text(stmt, 4, entry.prompt, -1, transient)
+    sqlite3_bind_text(stmt, 5, entry.reason.rawValue, -1, transient)
+    sqlite3_bind_text(stmt, 6, entry.status.rawValue, -1, transient)
+    sqlite3_bind_double(stmt, 7, entry.nextAttemptAt.timeIntervalSince1970)
+    sqlite3_bind_int(stmt, 8, Int32(entry.attemptCount))
+    if let model = entry.model {
+      sqlite3_bind_text(stmt, 9, model, -1, transient)
+    } else {
+      sqlite3_bind_null(stmt, 9)
+    }
+    if let provider = entry.provider {
+      sqlite3_bind_text(stmt, 10, provider, -1, transient)
+    } else {
+      sqlite3_bind_null(stmt, 10)
+    }
+    sqlite3_bind_double(stmt, 11, entry.createdAt.timeIntervalSince1970)
+    sqlite3_bind_double(stmt, 12, entry.updatedAt.timeIntervalSince1970)
+    _ = sqlite3_step(stmt)
+  }
+
+  public func deleteResumeQueueEntry(id: String) throws {
+    guard FileManager.default.fileExists(atPath: databaseURL.path) else { return }
+    let db = try openWritableDB()
+    defer { sqlite3_close(db) }
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, "DELETE FROM native_resume_queue WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK, let stmt else { return }
+    defer { sqlite3_finalize(stmt) }
+    sqlite3_bind_text(stmt, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+    _ = sqlite3_step(stmt)
+  }
+
+  /// Cancels every armed resume for one session (user prompt / dismiss / delete).
+  public func cancelResumeQueueEntries(sessionID: String) throws {
+    guard FileManager.default.fileExists(atPath: databaseURL.path) else { return }
+    let db = try openWritableDB()
+    defer { sqlite3_close(db) }
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(
+      db,
+      "UPDATE native_resume_queue SET status = 'cancelled', updated_at = ? WHERE session_id = ? AND status = 'armed';",
+      -1,
+      &stmt,
+      nil
+    ) == SQLITE_OK, let stmt else { return }
+    defer { sqlite3_finalize(stmt) }
+    sqlite3_bind_double(stmt, 1, Date().timeIntervalSince1970)
+    sqlite3_bind_text(stmt, 2, sessionID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+    _ = sqlite3_step(stmt)
+  }
+
   // MARK: - Native Projects Persistence
 
   public func upsertProject(
@@ -1258,6 +1388,22 @@ public struct NativeSessionStore: Sendable {
       );
       CREATE INDEX IF NOT EXISTS idx_native_subagents_parent
         ON native_subagents(parent_session_id, started_at ASC);
+      CREATE TABLE IF NOT EXISTS native_resume_queue (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        workspace_path TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL,
+        next_attempt_at REAL NOT NULL,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        model TEXT,
+        provider TEXT,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_native_resume_queue_due
+        ON native_resume_queue(status, next_attempt_at ASC);
       """
     _ = sqlite3_exec(db, schema, nil, nil, nil)
     return db

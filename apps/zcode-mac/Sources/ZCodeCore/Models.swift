@@ -362,6 +362,26 @@ public struct CodingPlanQuotaSnapshot: Sendable, Equatable {
     guard let lowest = values.min() else { return 1.0 }
     return max(0, min(1, lowest / 100.0))
   }
+
+  /// The reset Auto-Pilot should wait for after a quota 429: the weekly bucket wins
+  /// when it is the exhausted one (possibly days away), otherwise the 5-hour bucket,
+  /// falling back to a blind +5h guess when no reset timestamp is known.
+  public func autoPilotExhaustedBucketReset(
+    now: Date = Date(),
+    fiveHourFallback: TimeInterval = 5 * 3600
+  ) -> (resetAt: Date, reason: ResumeReason) {
+    let weeklyExhausted = weekly.map { $0.remainingPercentage <= 1 } ?? false
+    if weeklyExhausted, let next = weekly?.nextResetTime, next > now {
+      return (next, .quotaWeekly)
+    }
+    if let next = fiveHours?.nextResetTime, next > now {
+      return (next, .quota5h)
+    }
+    if weeklyExhausted, let next = weekly?.nextResetTime {
+      return (next, .quotaWeekly)
+    }
+    return (now.addingTimeInterval(fiveHourFallback), .quota5h)
+  }
 }
 
 public enum ZCodeOAuthProvider: String, Codable, Sendable, CaseIterable, Identifiable {
@@ -1483,6 +1503,233 @@ public struct NativeAutomation: Identifiable, Codable, Hashable, Sendable {
   }
 }
 
+public enum ResumeReason: String, Codable, Sendable, CaseIterable {
+  case quota5h
+  case quotaWeekly
+  case interrupted
+
+  public var displayName: String {
+    switch self {
+    case .quota5h: return "5-hour quota reset"
+    case .quotaWeekly: return "weekly quota reset"
+    case .interrupted: return "interrupted session"
+    }
+  }
+}
+
+public enum ResumeQueueStatus: String, Codable, Sendable {
+  case armed
+  case done
+  case cancelled
+}
+
+/// One durable Auto-Pilot resume: an `armed` continuation for a quota-exhausted or
+/// interrupted session, persisted in `native_resume_queue` and re-armed on launch.
+public struct ResumeQueueEntry: Identifiable, Codable, Hashable, Sendable {
+  public let id: String
+  public var sessionID: String
+  public var workspacePath: String
+  public var prompt: String
+  public var reason: ResumeReason
+  public var status: ResumeQueueStatus
+  public var nextAttemptAt: Date
+  public var attemptCount: Int
+  public var model: String?
+  public var provider: String?
+  public let createdAt: Date
+  public var updatedAt: Date
+
+  public init(
+    id: String = UUID().uuidString,
+    sessionID: String,
+    workspacePath: String,
+    prompt: String = AutoPilotPrompts.continuation,
+    reason: ResumeReason,
+    status: ResumeQueueStatus = .armed,
+    nextAttemptAt: Date,
+    attemptCount: Int = 0,
+    model: String? = nil,
+    provider: String? = nil,
+    createdAt: Date = Date(),
+    updatedAt: Date = Date()
+  ) {
+    self.id = id
+    self.sessionID = sessionID
+    self.workspacePath = workspacePath
+    self.prompt = prompt
+    self.reason = reason
+    self.status = status
+    self.nextAttemptAt = nextAttemptAt
+    self.attemptCount = attemptCount
+    self.model = model
+    self.provider = provider
+    self.createdAt = createdAt
+    self.updatedAt = updatedAt
+  }
+
+  public var isDue: Bool {
+    status == .armed && nextAttemptAt <= Date()
+  }
+}
+
+/// Legacy pre-Auto-Pilot UserDefaults blob (`zcode.mac.quotaAutoResume`), kept only so the
+/// one-time migration into `native_resume_queue` can decode it.
+public struct LegacyQuotaAutoResumeState: Codable, Sendable, Equatable {
+  public let sessionID: String
+  public let resetAt: Date
+  public let prompt: String
+  public var isArmed: Bool
+
+  public init(sessionID: String, resetAt: Date, prompt: String, isArmed: Bool) {
+    self.sessionID = sessionID
+    self.resetAt = resetAt
+    self.prompt = prompt
+    self.isArmed = isArmed
+  }
+}
+
+/// Continuation templates shared by every Auto-Pilot resume/auto-continue boundary.
+public enum AutoPilotPrompts {
+  /// The agent must open with a brief status explanation: done / next / issues / plan.
+  public static let continuation = """
+    Continue the task from where it stopped. First give a brief status summary: what has been done so far, \
+    what remains to be done, any issues encountered, and how you plan to solve them. Then continue working.
+    """
+
+  /// Mid-turn checkpoint note injected through the `SteeringInbox` at the major-update cadence.
+  public static let majorUpdateCheckpoint = """
+    Major update checkpoint: at your next natural pause between tool calls, post a brief summary of major \
+    progress — what has been completed, what you are doing next, current issues, and how you plan to solve \
+    them — then continue the task.
+    """
+}
+
+/// Cadence for the occasional major updates Auto-Pilot sends the user while a long
+/// job runs unattended: no digest inside the window, at most one at the boundary,
+/// emergencies ("needs attention") always break through immediately.
+public enum MajorUpdateCadence: Int, Codable, Sendable, CaseIterable, Identifiable {
+  case off = 0
+  case minutes15 = 15
+  case minutes30 = 30
+  case minutes60 = 60
+
+  public var id: Int { rawValue }
+
+  public static let defaultValue: MajorUpdateCadence = .minutes30
+
+  public var displayName: String {
+    switch self {
+    case .off: return "Off"
+    case .minutes15: return "Every 15 minutes"
+    case .minutes30: return "Every 30 minutes"
+    case .minutes60: return "Every hour"
+    }
+  }
+
+  public var interval: TimeInterval? {
+    switch self {
+    case .off: return nil
+    case .minutes15: return 900
+    case .minutes30: return 1_800
+    case .minutes60: return 3_600
+    }
+  }
+
+  public func isDigestDue(lastPostAt: Date?, now: Date = Date()) -> Bool {
+    guard let interval else { return false }
+    guard let lastPostAt else { return true }
+    return now.timeIntervalSince(lastPostAt) >= interval
+  }
+}
+
+/// Flash-first model cascade configuration (default on for GLM coding plans).
+public struct ModelCascadeConfig: Codable, Sendable, Equatable {
+  public var isEnabled: Bool
+  public var chain: [String]
+
+  public init(isEnabled: Bool = true, chain: [String] = []) {
+    self.isEnabled = isEnabled
+    self.chain = chain
+  }
+
+  /// The cheapest → strongest ladder for GLM coding plans, derived from
+  /// `DirectProviderKind.suggestedModels` (strongest first). Non-GLM providers
+  /// get an empty chain (cascade disabled).
+  public static func defaultChain(for provider: DirectProviderKind) -> [String] {
+    switch provider {
+    case .zaiCodingPlan, .bigmodelCodingPlan:
+      return ["GLM-5.3-Flash", "GLM-5.3", "GLM-5.4"]
+    case .anthropic, .openAICompatible:
+      return []
+    }
+  }
+}
+
+/// Pure escalation policy for the model cascade ("balanced" triggers): a tool-loop
+/// `halt`, two consecutive loop `nudge`s, or two consecutive turns that die on
+/// provider/HTTP errors on the same model escalate to the next tier. Turn-limit
+/// exhaustion alone never escalates (long jobs are not struggling). Tiers are sticky
+/// per task; at the top tier three consecutive loop halts stop the task.
+public struct ModelCascadePolicy: Sendable, Equatable {
+  public private(set) var tierIndex: Int
+  public private(set) var consecutiveNudges: Int
+  public private(set) var consecutiveFailedTurns: Int
+  public private(set) var consecutiveTopTierHalts: Int
+
+  public init(startTier: Int = 0) {
+    self.tierIndex = max(0, startTier)
+    self.consecutiveNudges = 0
+    self.consecutiveFailedTurns = 0
+    self.consecutiveTopTierHalts = 0
+  }
+
+  public enum Outcome: Equatable, Sendable {
+    case stay
+    case escalate(toModel: String)
+    case stopTask(reason: String)
+  }
+
+  public mutating func recordNudge(chain: [String]) -> Outcome {
+    consecutiveNudges += 1
+    guard consecutiveNudges >= 2 else { return .stay }
+    consecutiveNudges = 0
+    return escalateOutcome(chain: chain, reason: "repeated identical tool calls")
+  }
+
+  public mutating func recordHalt(chain: [String]) -> Outcome {
+    consecutiveNudges = 0
+    if tierIndex >= chain.count - 1 {
+      consecutiveTopTierHalts += 1
+      if consecutiveTopTierHalts >= 3 {
+        return .stopTask(reason: "tool loop persisted at the strongest model")
+      }
+      return .stay
+    }
+    return escalateOutcome(chain: chain, reason: "tool-loop halt")
+  }
+
+  public mutating func recordTurnFailure(chain: [String]) -> Outcome {
+    consecutiveFailedTurns += 1
+    guard consecutiveFailedTurns >= 2 else { return .stay }
+    consecutiveFailedTurns = 0
+    return escalateOutcome(chain: chain, reason: "repeated provider/HTTP errors")
+  }
+
+  public mutating func recordTurnSuccess() {
+    consecutiveNudges = 0
+    consecutiveFailedTurns = 0
+    consecutiveTopTierHalts = 0
+  }
+
+  private mutating func escalateOutcome(chain: [String], reason: String) -> Outcome {
+    guard tierIndex < chain.count - 1 else { return .stay }
+    tierIndex += 1
+    consecutiveTopTierHalts = 0
+    guard chain.indices.contains(tierIndex) else { return .stay }
+    return .escalate(toModel: chain[tierIndex])
+  }
+}
+
 public struct NativeMemoryEntry: Identifiable, Codable, Hashable, Sendable {
   public let id: String
   public var title: String
@@ -1554,6 +1801,7 @@ public enum AppSettingsSection: String, CaseIterable, Identifiable, Sendable {
   case general
   case appearance
   case modelSettings
+  case autoPilot
   case browserUse
   case computerUse
   case remoteDevices
@@ -1582,7 +1830,7 @@ public enum AppSettingsSection: String, CaseIterable, Identifiable, Sendable {
 
   public var category: SettingsSectionCategory {
     switch self {
-    case .general, .appearance, .modelSettings, .browserUse, .computerUse, .remoteDevices, .keyboardShortcuts:
+    case .general, .appearance, .modelSettings, .autoPilot, .browserUse, .computerUse, .remoteDevices, .keyboardShortcuts:
       return .basics
     case .personalization, .behaviorAndTools, .memory, .subagents, .plugins, .mcpServers, .skills, .commands, .hooks:
       return .agentCapabilities
@@ -1596,6 +1844,7 @@ public enum AppSettingsSection: String, CaseIterable, Identifiable, Sendable {
     case .general: return "General"
     case .appearance: return "Appearance"
     case .modelSettings: return "Model settings"
+    case .autoPilot: return "Auto-Pilot & cascade"
     case .browserUse: return "Browser Use"
     case .computerUse: return "Computer Use"
     case .remoteDevices: return "Remote devices"
@@ -1623,6 +1872,7 @@ public enum AppSettingsSection: String, CaseIterable, Identifiable, Sendable {
     case .general: return "slider.horizontal.3"
     case .appearance: return "paintpalette"
     case .modelSettings: return "cube"
+    case .autoPilot: return "bolt"
     case .browserUse: return "globe"
     case .computerUse: return "desktopcomputer"
     case .remoteDevices: return "externaldrive.connected.to.line.below"

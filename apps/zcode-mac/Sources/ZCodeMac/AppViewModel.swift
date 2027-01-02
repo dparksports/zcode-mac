@@ -1,6 +1,8 @@
 import AppKit
 import Foundation
 import Observation
+import ServiceManagement
+import UserNotifications
 import ZCodeCore
 
 public enum WorkspaceSection: String, CaseIterable, Identifiable, Sendable {
@@ -204,6 +206,41 @@ public final class AppViewModel {
   public var dontShowTokenSaverWarningAgain: Bool = false
   private var quotaAutoResumeTask: Task<Void, Never>?
   private let suppressTokenSaverWarningKey = "zcode.mac.suppressTokenSaverWarning"
+
+  // Auto-Pilot life support (durable auto-resume queue; off by default) & Flash-first model cascade
+  public var autoPilotEnabled: Bool = false
+  public var resumeQueue: [ResumeQueueEntry] = []
+  public var armedResumeSessionIDs: Set<String> = []
+  /// On-open / needs-attention notices ("ZCode Mac wasn't running at the renewal time", circuit breaker).
+  public var autoPilotNotice: String?
+  public var needsAttentionNotice: String?
+  /// Consecutive automatic continuations for the active task (turn limit / loop halt).
+  public var autoContinueCount: Int = 0
+  public var majorUpdateCadence: MajorUpdateCadence = .minutes30
+  public var onBatteryPower: Bool = false
+  public var modelCascade: ModelCascadeConfig = ModelCascadeConfig(isEnabled: true, chain: [])
+  /// True once the user explicitly picks a model (picker or `/model`); unpinned coding-plan sessions start Flash-first.
+  public var userPinnedModel: Bool = false
+  @ObservationIgnored private var resumeSchedulerTask: Task<Void, Never>?
+  @ObservationIgnored private var resumeFireTask: Task<Void, Never>?
+  @ObservationIgnored private var streamingPowerAssertion: (any NSObjectProtocol)?
+  @ObservationIgnored private var windowCloseObserverToken: NSObjectProtocol?
+  @ObservationIgnored private var notificationAuthRequested = false
+  @ObservationIgnored private var launchDate = Date()
+  @ObservationIgnored private var cascadePolicies: [String: ModelCascadePolicy] = [:]
+  @ObservationIgnored private var sessionModelOverrides: [String: String] = [:]
+  @ObservationIgnored private var pendingCascadeEscalations: [String: PendingCascadeEscalation] = [:]
+  @ObservationIgnored private var autoPilotContinuationSessions: Set<String> = []
+  @ObservationIgnored private var autoPilotContinuationFailures: [String: Int] = [:]
+  @ObservationIgnored private var autoPilotHaltStopSessions: Set<String> = []
+  @ObservationIgnored private var plainLoopHalts: [String: Int] = [:]
+  @ObservationIgnored private var majorUpdateLastPostAt: [String: Date] = [:]
+
+  private struct PendingCascadeEscalation: Sendable {
+    let model: String
+    let autoContinue: Bool
+    let reason: String
+  }
 
   // Right-side Scratch Pad (undone prompts + dropped photos/text/PDF/Word files)
   public var scratchPadPrompts: [ScratchPadPrompt] = []
@@ -479,6 +516,32 @@ private final class SessionRuntime {
     self.directAPIKey = KeychainSecretStore.load(account: "direct_api_key_\(savedProvider.rawValue)") ?? ""
     self.reasoningEffort = defaults.string(forKey: "zcode.mac.reasoningEffort")
       .flatMap(ReasoningEffort.init(rawValue:)) ?? .off
+    // Auto-Pilot life support (off by default) & Flash-first model cascade preferences
+    self.autoPilotEnabled = defaults.bool(forKey: "zcode.mac.autopilot.enabled")
+    if let savedCascade = defaults.data(forKey: "zcode.mac.modelCascade"),
+      let decoded = try? JSONDecoder().decode(ModelCascadeConfig.self, from: savedCascade)
+    {
+      self.modelCascade = decoded
+    } else {
+      self.modelCascade = ModelCascadeConfig(
+        isEnabled: true,
+        chain: ModelCascadeConfig.defaultChain(for: savedProvider)
+      )
+    }
+    if let savedCadence = defaults.object(forKey: "zcode.mac.majorUpdateCadence") as? Int,
+      let cadence = MajorUpdateCadence(rawValue: savedCadence)
+    {
+      self.majorUpdateCadence = cadence
+    } else {
+      self.majorUpdateCadence = .minutes30
+    }
+    // A previously saved non-default model counts as an explicit user pin (preserved);
+    // the provider default stays unpinned so Flash-first applies to new coding-plan tasks.
+    if defaults.object(forKey: "zcode.mac.userPinnedModel") != nil {
+      self.userPinnedModel = defaults.bool(forKey: "zcode.mac.userPinnedModel")
+    } else {
+      self.userPinnedModel = (initialModel != savedProvider.defaultModel)
+    }
     self.interactionMode = defaults.string(forKey: "zcode.mac.interactionMode")
       .flatMap(AgentInteractionMode.fromStoredRawValue) ?? .autonomous
     if defaults.object(forKey: "zcode.mac.maxAgentSteps") != nil,
@@ -568,13 +631,27 @@ private final class SessionRuntime {
     }
     prewarmRuntimeConnection()
 
+    // Auto-Pilot life support: durable resume queue reconciliation + 60-second tick.
+    reconcileResumeQueueAtLaunch()
+    startResumeQueueScheduler()
+
     terminateObserverToken = NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification,
       object: nil,
       queue: .main
     ) { [weak self] _ in
       Task { @MainActor in
+        self?.enqueueInterruptedResumesOnTerminate()
         self?.flushUIStateOnTerminate()
+      }
+    }
+    windowCloseObserverToken = NotificationCenter.default.addObserver(
+      forName: NSWindow.willCloseNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in
+        self?.updateMenuBarActivationPolicy()
       }
     }
   }
@@ -1235,6 +1312,8 @@ private final class SessionRuntime {
   }
 
   /// Switches the active model (and optionally provider) mid-session without clearing conversation history.
+  /// An explicit pick pins the model: it is remembered as a user choice and takes precedence over the
+  /// Flash-first cascade default for the rest of this session and for new sessions.
   public func selectSessionModel(_ model: String, provider: DirectProviderKind? = nil) {
     let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !isGenerating else { return }
@@ -1243,6 +1322,14 @@ private final class SessionRuntime {
       switchDirectProvider(provider)
     }
     directModel = trimmed
+    userPinnedModel = true
+    defaults.set(true, forKey: "zcode.mac.userPinnedModel")
+    sessionModelOverrides[activeNativeSessionID] = trimmed
+    if let tier = effectiveCascadeChain.firstIndex(of: trimmed) {
+      cascadePolicies[activeNativeSessionID] = ModelCascadePolicy(startTier: tier)
+    } else {
+      cascadePolicies[activeNativeSessionID] = nil
+    }
     contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: trimmed)
     persistDirectAPISettings()
 
@@ -2024,6 +2111,8 @@ private final class SessionRuntime {
     pendingScrollRestore = nil
     subagentRuns = []
     activeNativeSessionID = "native_\(UUID().uuidString)"
+    // Flash-first cascade: new tasks start on the cheapest tier unless the user pinned a model.
+    applyCascadeForSession(sessionID: activeNativeSessionID, persistedModel: nil, isNewSession: true)
     activeSessionWorkspacePath = selectedWorkspacePath
     messages = []
     contextUsage = ContextUsageState(contextWindow: DirectProviderKind.contextWindow(forModel: directModel))
@@ -2069,6 +2158,8 @@ private final class SessionRuntime {
 
     if task.source == .native {
       activeNativeSessionID = task.id
+      // Sticky cascade tiers: a restored task keeps the model tier persisted in its session row.
+      applyCascadeForSession(sessionID: task.id, persistedModel: task.model, isNewSession: false)
       if !attachSessionRuntimeIfPresent(for: task.id) {
         let restored = nativeSessionStore.loadMessages(sessionID: task.id)
         messages = restored.isEmpty
@@ -2083,6 +2174,7 @@ private final class SessionRuntime {
     } else {
       // Fork into a fresh native session ID if the user sends follow-ups, keeping CLI DB read-only.
       activeNativeSessionID = "native_\(UUID().uuidString)"
+      applyCascadeForSession(sessionID: activeNativeSessionID, persistedModel: task.model, isNewSession: true)
       subagentRuns = []
       let historical = taskStore.loadCLISessionMessages(sessionID: task.id)
       if historical.isEmpty {
@@ -2305,6 +2397,722 @@ private final class SessionRuntime {
         self.dismissQuotaAutoResume()
       }
     }
+  }
+
+  // MARK: - Auto-Pilot Life Support, Durable Resume Queue & Model Cascade
+
+  private static let relativeFormatter: RelativeDateTimeFormatter = {
+    let formatter = RelativeDateTimeFormatter()
+    formatter.unitsStyle = .full
+    return formatter
+  }()
+
+  public func setAutoPilotEnabled(_ enabled: Bool) {
+    autoPilotEnabled = enabled
+    defaults.set(enabled, forKey: "zcode.mac.autopilot.enabled")
+    if enabled {
+      requestNotificationAuthorizationIfNeeded()
+      reloadResumeQueue()
+      syncArmedResumeSessionIDs()
+    } else {
+      resumeFireTask?.cancel()
+      resumeFireTask = nil
+      autoContinueCount = 0
+      autoPilotNotice = nil
+    }
+    updatePowerAssertion()
+    updateMenuBarActivationPolicy()
+  }
+
+  public func setMajorUpdateCadence(_ cadence: MajorUpdateCadence) {
+    majorUpdateCadence = cadence
+    defaults.set(cadence.rawValue, forKey: "zcode.mac.majorUpdateCadence")
+  }
+
+  public func setModelCascadeConfig(_ config: ModelCascadeConfig) {
+    modelCascade = config
+    if let encoded = try? JSONEncoder().encode(config) {
+      defaults.set(encoded, forKey: "zcode.mac.modelCascade")
+    }
+    // Re-seed the active session policy from the new chain.
+    let model = sessionModelOverrides[activeNativeSessionID] ?? directModel
+    if let tier = effectiveCascadeChain.firstIndex(of: model) {
+      cascadePolicies[activeNativeSessionID] = ModelCascadePolicy(startTier: tier)
+    } else {
+      cascadePolicies[activeNativeSessionID] = nil
+    }
+  }
+
+  /// The cheapest → strongest ladder active for the current provider (empty when the cascade is off).
+  public var effectiveCascadeChain: [String] {
+    guard modelCascade.isEnabled else { return [] }
+    return modelCascade.chain.isEmpty
+      ? ModelCascadeConfig.defaultChain(for: directProvider)
+      : modelCascade.chain
+  }
+
+  /// Seeds per-task cascade state: new sessions start Flash-first unless the user pinned an
+  /// explicit model; restored sessions keep the tier persisted in their session row.
+  private func applyCascadeForSession(sessionID: String, persistedModel: String?, isNewSession: Bool) {
+    autoContinueCount = 0
+    majorUpdateLastPostAt[sessionID] = Date()
+    let chain = effectiveCascadeChain
+    guard !chain.isEmpty else {
+      cascadePolicies[sessionID] = nil
+      return
+    }
+    var startModel: String?
+    if let persisted = persistedModel, chain.contains(persisted) {
+      startModel = persisted
+    } else if isNewSession {
+      startModel = userPinnedModel ? (chain.contains(directModel) ? directModel : nil) : chain.first
+    }
+    guard let start = startModel, let tier = chain.firstIndex(of: start) else {
+      cascadePolicies[sessionID] = nil
+      return
+    }
+    sessionModelOverrides[sessionID] = chain[tier]
+    cascadePolicies[sessionID] = ModelCascadePolicy(startTier: tier)
+  }
+
+  /// Old sessions (created before the cascade, or with a custom model) get a policy lazily
+  /// on their next turn, seeded from the model that turn will use.
+  private func ensureCascadePolicy(sessionID: String, model: String) {
+    let chain = effectiveCascadeChain
+    guard !chain.isEmpty, cascadePolicies[sessionID] == nil else { return }
+    guard let tier = chain.firstIndex(of: model) else { return }
+    sessionModelOverrides[sessionID] = chain[tier]
+    cascadePolicies[sessionID] = ModelCascadePolicy(startTier: tier)
+  }
+
+  private func modelCascadeEnabledForSession(_ sessionID: String) -> Bool {
+    cascadePolicies[sessionID] != nil && !effectiveCascadeChain.isEmpty
+  }
+
+  /// Balanced trigger: two consecutive loop nudges escalate at the *next* turn boundary
+  /// (the in-flight turn keeps its model; a clean finish applies the switch without forcing a continue).
+  private func recordCascadeNudge(sessionID: String, toolName: String, repeats: Int) {
+    guard var policy = cascadePolicies[sessionID] else { return }
+    let chain = effectiveCascadeChain
+    switch policy.recordNudge(chain: chain) {
+    case .escalate(let toModel):
+      cascadePolicies[sessionID] = policy
+      pendingCascadeEscalations[sessionID] = PendingCascadeEscalation(
+        model: toModel,
+        autoContinue: false,
+        reason: "repeated identical `\(toolName)` calls (\(repeats)×)"
+      )
+    case .stay, .stopTask:
+      cascadePolicies[sessionID] = policy
+    }
+  }
+
+  /// Balanced trigger: a tool-loop halt escalates immediately (and auto-continues at the turn
+  /// boundary); at the top tier the policy counts halts and stops the task after three.
+  private func handleCascadeHalt(sessionID: String) {
+    guard var policy = cascadePolicies[sessionID] else { return }
+    let chain = effectiveCascadeChain
+    switch policy.recordHalt(chain: chain) {
+    case .escalate(let toModel):
+      cascadePolicies[sessionID] = policy
+      pendingCascadeEscalations[sessionID] = PendingCascadeEscalation(
+        model: toModel,
+        autoContinue: true,
+        reason: "tool-loop halt"
+      )
+    case .stopTask:
+      cascadePolicies[sessionID] = policy
+      autoPilotHaltStopSessions.insert(sessionID)
+    case .stay:
+      cascadePolicies[sessionID] = policy
+    }
+  }
+
+  /// Balanced trigger: two consecutive turns dying on provider/HTTP errors on the same model escalate.
+  private func recordTurnFailureOutcome(sessionID: String) {
+    guard var policy = cascadePolicies[sessionID] else { return }
+    let chain = effectiveCascadeChain
+    switch policy.recordTurnFailure(chain: chain) {
+    case .escalate(let toModel):
+      cascadePolicies[sessionID] = policy
+      pendingCascadeEscalations[sessionID] = PendingCascadeEscalation(
+        model: toModel,
+        autoContinue: true,
+        reason: "repeated provider/HTTP errors"
+      )
+    case .stay, .stopTask:
+      cascadePolicies[sessionID] = policy
+    }
+  }
+
+  private func recordCascadeTurnSuccess(sessionID: String) {
+    cascadePolicies[sessionID]?.recordTurnSuccess()
+    autoPilotContinuationFailures[sessionID] = 0
+  }
+
+  /// Applies a decided escalation: switches the session-scoped model, stamps live runtimes so the
+  /// persisted session row keeps the tier, and leaves a short transcript note explaining why.
+  private func applyModelEscalation(sessionID: String, to model: String, reason: String) {
+    sessionModelOverrides[sessionID] = model
+    if let rt = sessionRuntimes[sessionID] {
+      rt.model = model
+    }
+    if sessionID == activeNativeSessionID {
+      contextUsage.contextWindow = DirectProviderKind.contextWindow(forModel: model)
+      messages.append(
+        ChatMessage(
+          role: .system,
+          text: "Auto-Pilot escalated the model to **`\(model)`** after \(reason) — the next turn continues on it."
+        )
+      )
+    } else if let rt = sessionRuntimes[sessionID] {
+      rt.messages.append(
+        ChatMessage(role: .system, text: "Auto-Pilot escalated the model to **`\(model)`** after \(reason).")
+      )
+    }
+  }
+
+  /// Circuit breaker: three consecutive failed Auto-Pilot continuations disarm the session.
+  private func countAutoPilotContinuationFailure(sessionID: String) {
+    guard autoPilotEnabled else { return }
+    let count = (autoPilotContinuationFailures[sessionID] ?? 0) + 1
+    autoPilotContinuationFailures[sessionID] = count
+    guard count >= 3 else { return }
+    autoPilotContinuationFailures[sessionID] = 0
+    autoContinueCount = 0
+    try? nativeSessionStore.cancelResumeQueueEntries(sessionID: sessionID)
+    reloadResumeQueue()
+    syncArmedResumeSessionIDs()
+    needsAttentionNotice = "Auto-Pilot stopped continuing this task after \(count) failed attempts — it needs your attention."
+    postAutoPilotNotification(title: "Auto-Pilot needs attention", body: "A task stopped after repeated failed continuations.")
+  }
+
+  /// Turn-boundary decision point for the active session: escalate + continue automatically after a
+  /// loop halt (cascade on) or a turn limit (Auto-Pilot on), or just apply a pending switch quietly.
+  private func handleAutomaticTurnEnd(sessionID: String) {
+    guard sessionID == activeNativeSessionID, !isGenerating else { return }
+    let wasAutoContinuation = autoPilotContinuationSessions.remove(sessionID) != nil
+    let turnLimitHit = turnLimitReachedTurns != nil
+    let loopHaltHit = loopDetectedNotice != nil
+
+    if autoPilotHaltStopSessions.remove(sessionID) != nil {
+      needsAttentionNotice = "Auto-Pilot stopped this task after repeated tool loops at the strongest model — it needs your attention."
+      postAutoPilotNotification(title: "Auto-Pilot needs attention", body: "A task kept looping at the strongest model.")
+      autoContinueCount = 0
+      return
+    }
+
+    // Clean finish: reset streaks; apply (but do not force) a nudge-decided escalation.
+    if !turnLimitHit && !loopHaltHit {
+      recordCascadeTurnSuccess(sessionID: sessionID)
+      autoContinueCount = 0
+      if let pending = pendingCascadeEscalations.removeValue(forKey: sessionID), !pending.autoContinue {
+        applyModelEscalation(sessionID: sessionID, to: pending.model, reason: pending.reason)
+      }
+      return
+    }
+
+    // The turn ended at a boundary. Apply any escalation decided mid-turn first.
+    if let pending = pendingCascadeEscalations.removeValue(forKey: sessionID) {
+      applyModelEscalation(sessionID: sessionID, to: pending.model, reason: pending.reason)
+    }
+
+    let cascadeActive = modelCascadeEnabledForSession(sessionID)
+    let shouldContinue: Bool
+    if loopHaltHit {
+      // A loop halt means the model is struggling: the cascade continues (escalated, or top-tier retry).
+      shouldContinue = cascadeActive || autoPilotEnabled
+    } else {
+      // Turn-limit exhaustion alone never escalates — only Auto-Pilot continues long jobs.
+      shouldContinue = autoPilotEnabled
+    }
+
+    if loopHaltHit && !cascadeActive && shouldContinue {
+      // No cascade for this session: plain Auto-Pilot continuation bounded by three consecutive halts.
+      let halts = (plainLoopHalts[sessionID] ?? 0) + 1
+      plainLoopHalts[sessionID] = halts
+      if halts >= 3 {
+        plainLoopHalts[sessionID] = 0
+        needsAttentionNotice = "Auto-Pilot stopped this task after \(halts) consecutive tool loops — it needs your attention."
+        postAutoPilotNotification(title: "Auto-Pilot needs attention", body: "A task kept repeating the same tool calls.")
+        autoContinueCount = 0
+        return
+      }
+    }
+
+    guard shouldContinue else {
+      autoContinueCount = 0
+      recordCascadeTurnSuccess(sessionID: sessionID)
+      return
+    }
+
+    autoContinueCount += 1
+    turnLimitReachedTurns = nil
+    loopDetectedNotice = nil
+    updatePowerAssertion()
+    sendPrompt(AutoPilotPrompts.continuation, isAutoPilotContinuation: true)
+  }
+
+  // MARK: Auto-Pilot Resume Queue (native_resume_queue)
+
+  private func reloadResumeQueue() {
+    resumeQueue = nativeSessionStore.loadResumeQueue(status: .armed)
+  }
+
+  private func syncArmedResumeSessionIDs() {
+    armedResumeSessionIDs = Set(resumeQueue.map(\.sessionID))
+  }
+
+  /// Arms one durable resume per session (the latest arming wins) in `native_resume_queue`.
+  @discardableResult
+  private func enqueueResume(
+    sessionID: String,
+    reason: ResumeReason,
+    nextAttemptAt: Date,
+    prompt: String = AutoPilotPrompts.continuation
+  ) -> ResumeQueueEntry? {
+    guard autoPilotEnabled else { return nil }
+    try? nativeSessionStore.cancelResumeQueueEntries(sessionID: sessionID)
+    let entry = ResumeQueueEntry(
+      sessionID: sessionID,
+      workspacePath: workspacePathForSession(sessionID) ?? "",
+      prompt: prompt,
+      reason: reason,
+      nextAttemptAt: nextAttemptAt,
+      attemptCount: 0,
+      model: modelForSession(sessionID),
+      provider: directProvider.rawValue
+    )
+    try? nativeSessionStore.upsertResumeQueueEntry(entry)
+    reloadResumeQueue()
+    syncArmedResumeSessionIDs()
+    updatePowerAssertion()
+    if reason == .quotaWeekly, nextAttemptAt.timeIntervalSinceNow > 6 * 3600 {
+      let when = Self.relativeFormatter.localizedString(for: nextAttemptAt, relativeTo: Date())
+      autoPilotNotice = "Weekly quota exhausted — Auto-Pilot will resume this task \(when). Keep your Mac plugged in and ZCode Mac running."
+    }
+    return entry
+  }
+
+  /// Arms a durable resume after a quota 429 for whichever bucket is exhausted (weekly wins).
+  private func armAutoPilotResumeAfterQuotaExhaustion(sessionID: String) {
+    guard autoPilotEnabled else { return }
+    let (resetAt, reason) = quotaSnapshot?.autoPilotExhaustedBucketReset()
+      ?? (Date().addingTimeInterval(5 * 3600), ResumeReason.quota5h)
+    enqueueResume(sessionID: sessionID, reason: reason, nextAttemptAt: resetAt.addingTimeInterval(30))
+  }
+
+  private func startResumeQueueScheduler() {
+    resumeSchedulerTask?.cancel()
+    resumeSchedulerTask = Task { @MainActor [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(nanoseconds: 60_000_000_000)
+        guard !Task.isCancelled, let self else { continue }
+        await self.tickAutoPilot()
+      }
+    }
+  }
+
+  /// 60-second Auto-Pilot tick: fires due resumes, injects major-update checkpoints through the
+  /// steering inbox, refreshes the power state, and holds/releases the streaming power assertion.
+  private func tickAutoPilot() async {
+    guard autoPilotEnabled else {
+      updatePowerAssertion()
+      return
+    }
+    refreshPowerSourceState()
+    updatePowerAssertion()
+    await injectMajorUpdateCheckpointIfDue()
+    fireDueResumeEntry()
+  }
+
+  /// Occasional major updates while a long job runs unattended: one checkpoint note per cadence
+  /// window through the live `SteeringInbox`, so the agent posts a done/next/issues/plan digest at
+  /// its next natural pause; a light notification lands only while the app is in the background.
+  private func injectMajorUpdateCheckpointIfDue() async {
+    guard majorUpdateCadence != .off, autoPilotEnabled else { return }
+    let now = Date()
+    var targets: [(inbox: SteeringInbox, sessionID: String)] = []
+    if isGenerating, let inbox = activeSteeringInbox {
+      targets.append((inbox, activeNativeSessionID))
+    }
+    for (id, rt) in sessionRuntimes where rt.isGenerating {
+      if let inbox = rt.steeringInbox {
+        targets.append((inbox, id))
+      }
+    }
+    for (inbox, sessionID) in targets {
+      guard majorUpdateCadence.isDigestDue(lastPostAt: majorUpdateLastPostAt[sessionID], now: now) else { continue }
+      majorUpdateLastPostAt[sessionID] = now
+      await inbox.enqueue(AutoPilotPrompts.majorUpdateCheckpoint)
+      if !NSApp.isActive {
+        postAutoPilotNotification(
+          title: "ZCode Mac · major update checkpoint",
+          body: "A running task was asked for its done/next/issues/plan digest — see the transcript."
+        )
+      }
+    }
+  }
+
+  private func fireDueResumeEntry() {
+    guard autoPilotEnabled, hasActiveCredentials, !isGenerating,
+      sessionRuntimes.values.allSatisfy({ !$0.isGenerating })
+    else { return }
+    guard let entry = resumeQueue.first(where: \.isDue) else { return }
+    resumeFireTask?.cancel()
+    let entryID = entry.id
+    resumeFireTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      self.refreshCodingPlanQuota(force: true)
+      try? await Task.sleep(for: .seconds(2))
+      guard !Task.isCancelled else { return }
+      guard let current = self.resumeQueue.first(where: { $0.id == entryID }) else { return }
+      if let snapshot = self.quotaSnapshot, snapshot.hasAnyBucket, snapshot.minimumRemainingRatio <= 0 {
+        // Still exhausted: re-arm at the bucket's next reset without consuming an attempt.
+        var updated = current
+        let (resetAt, reason) = snapshot.autoPilotExhaustedBucketReset()
+        updated.reason = reason
+        updated.nextAttemptAt = max(Date(), resetAt.addingTimeInterval(30))
+        updated.updatedAt = Date()
+        try? self.nativeSessionStore.upsertResumeQueueEntry(updated)
+        self.reloadResumeQueue()
+        return
+      }
+      self.fireResumeEntryNow(current)
+    }
+  }
+
+  private func fireResumeEntryNow(_ entry: ResumeQueueEntry) {
+    guard autoPilotEnabled else { return }
+    guard entry.attemptCount < 5 else {
+      var exhausted = entry
+      exhausted.status = .cancelled
+      exhausted.updatedAt = Date()
+      try? nativeSessionStore.upsertResumeQueueEntry(exhausted)
+      reloadResumeQueue()
+      syncArmedResumeSessionIDs()
+      needsAttentionNotice = "Auto-Pilot gave up resuming a task after \(entry.attemptCount) attempts — it needs your attention."
+      postAutoPilotNotification(title: "Auto-Pilot needs attention", body: "A task could not be resumed after repeated attempts.")
+      return
+    }
+    guard let task = taskRecord(for: entry.sessionID) else {
+      var missing = entry
+      missing.status = .cancelled
+      missing.updatedAt = Date()
+      try? nativeSessionStore.upsertResumeQueueEntry(missing)
+      reloadResumeQueue()
+      syncArmedResumeSessionIDs()
+      return
+    }
+    // Take control visibly: switch to the task, then continue it in place.
+    selectTask(task)
+    var updated = entry
+    updated.status = .done
+    updated.attemptCount += 1
+    updated.updatedAt = Date()
+    try? nativeSessionStore.upsertResumeQueueEntry(updated)
+    reloadResumeQueue()
+    syncArmedResumeSessionIDs()
+    if let persisted = entry.model {
+      applyCascadeForSession(sessionID: entry.sessionID, persistedModel: persisted, isNewSession: false)
+    }
+    autoPilotNotice = "Auto-Pilot resumed this task after \(entry.reason.displayName)."
+    sendPrompt(entry.prompt, isAutoPilotContinuation: true)
+    if !NSApp.isActive {
+      postAutoPilotNotification(title: "Auto-Pilot resumed a task", body: "Continuing after \(entry.reason.displayName).")
+    }
+  }
+
+  /// Launch-time reconciliation: migrate the legacy one-shot blob, re-arm durable entries, and
+  /// report when the app was not running at the renewal time. Crash recovery: a trailing
+  /// `wasInterrupted` assistant message on the restored task arms an immediate resume.
+  private func reconcileResumeQueueAtLaunch() {
+    migrateLegacyQuotaAutoResume()
+    reloadResumeQueue()
+    syncArmedResumeSessionIDs()
+    updatePowerAssertion()
+    guard autoPilotEnabled else { return }
+    let missedWhileClosed = resumeQueue.filter { $0.nextAttemptAt < launchDate }
+    if !missedWhileClosed.isEmpty {
+      autoPilotNotice = "ZCode Mac wasn't running at the renewal time — \(missedWhileClosed.count) armed Auto-Pilot resume\(missedWhileClosed.count == 1 ? "" : "s") will fire now."
+    }
+    if let last = messages.last, last.role == .assistant, last.wasInterrupted {
+      enqueueResume(
+        sessionID: activeNativeSessionID,
+        reason: .interrupted,
+        nextAttemptAt: Date().addingTimeInterval(45)
+      )
+    }
+  }
+
+  /// One-time migration of the legacy `zcode.mac.quotaAutoResume` UserDefaults blob (which was
+  /// previously written but never read back) into the durable `native_resume_queue`.
+  private func migrateLegacyQuotaAutoResume() {
+    guard let data = defaults.data(forKey: "zcode.mac.quotaAutoResume") else { return }
+    defer { defaults.removeObject(forKey: "zcode.mac.quotaAutoResume") }
+    guard autoPilotEnabled,
+      let legacy = try? JSONDecoder().decode(LegacyQuotaAutoResumeState.self, from: data),
+      legacy.isArmed
+    else { return }
+    let entry = ResumeQueueEntry(
+      sessionID: legacy.sessionID,
+      workspacePath: "",
+      prompt: legacy.prompt.isEmpty ? AutoPilotPrompts.continuation : legacy.prompt,
+      reason: .quota5h,
+      nextAttemptAt: legacy.resetAt
+    )
+    try? nativeSessionStore.upsertResumeQueueEntry(entry)
+  }
+
+  /// Graceful-quit hook: persists still-streaming sessions with an interrupted marker and arms
+  /// durable resumes so the next launch continues them automatically.
+  private func enqueueInterruptedResumesOnTerminate() {
+    guard autoPilotEnabled else { return }
+    if isGenerating {
+      commitInterruptedStreamingBuffer(note: "\n\n_(app quit mid-task)_")
+      activeStreamTask?.cancel()
+      activeStreamTask = nil
+      isGenerating = false
+      statusBanner = nil
+      persistActiveNativeSession()
+      enqueueResume(
+        sessionID: activeNativeSessionID,
+        reason: .interrupted,
+        nextAttemptAt: Date().addingTimeInterval(60)
+      )
+    }
+    for rt in sessionRuntimes.values where rt.isGenerating {
+      rt.deltaFlushTask?.cancel()
+      if rt.streamingBuffer.isActive {
+        let elapsedMs = max(0, Int(Date().timeIntervalSince(rt.streamingBuffer.timestamp) * 1000))
+        rt.messages.append(
+          ChatMessage(
+            id: rt.streamingBuffer.messageID.isEmpty ? UUID().uuidString : rt.streamingBuffer.messageID,
+            role: .assistant,
+            text: rt.streamingBuffer.text + "\n\n_(app quit mid-task)_",
+            reasoning: rt.streamingBuffer.reasoning.isEmpty ? nil : rt.streamingBuffer.reasoning,
+            model: rt.streamingBuffer.model,
+            toolCalls: rt.streamingBuffer.toolCalls,
+            segments: rt.streamingBuffer.segments,
+            durationMs: elapsedMs,
+            wasInterrupted: true,
+            timestamp: rt.streamingBuffer.timestamp,
+            isStreaming: false
+          )
+        )
+      }
+      rt.isGenerating = false
+      rt.streamTask?.cancel()
+      if let firstUser = rt.messages.first(where: { $0.role == .user }), !rt.workspacePath.isEmpty {
+        let title = String(firstUser.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
+        try? nativeSessionStore.saveSession(
+          id: rt.sessionID,
+          workspacePath: rt.workspacePath,
+          title: title.isEmpty ? "Untitled Session" : title,
+          mode: rt.interactionMode,
+          model: rt.model,
+          provider: rt.provider,
+          messages: rt.messages
+        )
+      }
+      enqueueResume(
+        sessionID: rt.sessionID,
+        reason: .interrupted,
+        nextAttemptAt: Date().addingTimeInterval(60)
+      )
+    }
+  }
+
+  private func taskRecord(for sessionID: String) -> TaskRecord? {
+    if let current = tasks.first(where: { $0.id == sessionID && $0.source == .native }) {
+      return current
+    }
+    for list in tasksByWorkspace.values {
+      if let found = list.first(where: { $0.id == sessionID && $0.source == .native }) {
+        return found
+      }
+    }
+    return nativeSessionStore.loadSessions(workspacePath: nil, limit: 500)
+      .first { $0.id == sessionID }
+  }
+
+  private func workspacePathForSession(_ sessionID: String) -> String? {
+    if sessionID == activeNativeSessionID {
+      return effectiveConversationWorkspacePath
+    }
+    if let rt = sessionRuntimes[sessionID] {
+      return rt.workspacePath
+    }
+    return taskRecord(for: sessionID)?.workspacePath
+  }
+
+  private func modelForSession(_ sessionID: String) -> String? {
+    if let override = sessionModelOverrides[sessionID] {
+      return override
+    }
+    if let rt = sessionRuntimes[sessionID] {
+      return rt.model
+    }
+    return sessionID == activeNativeSessionID ? directModel : nil
+  }
+
+  // MARK: Auto-Pilot Power, Menu Bar Residency & Notifications
+
+  public var isAutoPilotWorkActive: Bool {
+    guard autoPilotEnabled else { return false }
+    if isGenerating || sessionRuntimes.values.contains(where: \.isGenerating) {
+      return true
+    }
+    return !armedResumeSessionIDs.isEmpty
+  }
+
+  private func refreshPowerSourceState() {
+    onBatteryPower = PowerSourceMonitor.isOnBattery()
+  }
+
+  /// Holds a Foundation power assertion while Auto-Pilot work is streaming or armed so idle
+  /// sleep cannot pause a running turn; released when idle.
+  private func updatePowerAssertion() {
+    let shouldHold = isAutoPilotWorkActive
+    if shouldHold, streamingPowerAssertion == nil {
+      streamingPowerAssertion = ProcessInfo.processInfo.beginActivity(
+        options: .idleSystemSleepDisabled,
+        reason: "ZCode Mac Auto-Pilot unattended task"
+      ) as? NSObjectProtocol
+    } else if !shouldHold, let token = streamingPowerAssertion {
+      ProcessInfo.processInfo.endActivity(token)
+      streamingPowerAssertion = nil
+    }
+  }
+
+  public var menuBarOnlyMode: Bool {
+    defaults.bool(forKey: "zcode.mac.menuBarOnly")
+  }
+
+  public func setMenuBarOnlyMode(_ enabled: Bool) {
+    defaults.set(enabled, forKey: "zcode.mac.menuBarOnly")
+    updateMenuBarActivationPolicy()
+  }
+
+  /// Menu-bar residency: with Auto-Pilot (or Menu-bar-only) on, closing the last window hides the
+  /// dock icon (`.accessory`) while the `MenuBarExtra` status item and any background work stay alive.
+  public func updateMenuBarActivationPolicy() {
+    let hasVisibleWindows = NSApp.windows.contains { $0.isVisible && $0.canBecomeMain }
+    let resident = autoPilotEnabled || menuBarOnlyMode
+    if resident && !hasVisibleWindows {
+      NSApp.setActivationPolicy(.accessory)
+    } else if hasVisibleWindows {
+      NSApp.setActivationPolicy(.regular)
+    }
+  }
+
+  public func openMainWindowFromMenuBar() {
+    NSApp.setActivationPolicy(.regular)
+    NSApp.activate(ignoringOtherApps: true)
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(300))
+      self?.updateMenuBarActivationPolicy()
+    }
+  }
+
+  public var launchAtLoginEnabled: Bool {
+    SMAppService.mainApp.status == .enabled
+  }
+
+  /// Optional Launch at Login (`SMAppService`) so unattended Macs relaunch the resident after a
+  /// reboot. macOS offers no user-level "launch an app at an arbitrary future time" primitive;
+  /// coverage = login item + menu-bar residency + the 60-second sleep/wake catch-up tick.
+  public func setLaunchAtLogin(_ enabled: Bool) {
+    do {
+      if enabled {
+        try SMAppService.mainApp.register()
+      } else {
+        try SMAppService.mainApp.unregister()
+      }
+    } catch {
+      autoPilotNotice = "Launch at Login could not be \(enabled ? "enabled" : "disabled") — \(error.localizedDescription)"
+    }
+  }
+
+  private func requestNotificationAuthorizationIfNeeded() {
+    guard !notificationAuthRequested else { return }
+    notificationAuthRequested = true
+    UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+  }
+
+  private func postAutoPilotNotification(title: String, body: String) {
+    guard autoPilotEnabled else { return }
+    let content = UNMutableNotificationContent()
+    content.title = title
+    content.body = body
+    content.sound = .default
+    let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+    UNUserNotificationCenter.current().add(request)
+  }
+
+  // MARK: Auto-Pilot UI Helpers
+
+  public var autoPilotContinuationActive: Bool {
+    autoPilotContinuationSessions.contains(activeNativeSessionID)
+  }
+
+  public var nextArmedResumeOverall: ResumeQueueEntry? {
+    resumeQueue.min(by: { $0.nextAttemptAt < $1.nextAttemptAt })
+  }
+
+  public func nextArmedResume(for sessionID: String) -> ResumeQueueEntry? {
+    resumeQueue.first { $0.sessionID == sessionID }
+  }
+
+  public var nextArmedResumeForActiveSession: ResumeQueueEntry? {
+    nextArmedResume(for: activeNativeSessionID)
+  }
+
+  public var menuBarStatusText: String {
+    var parts: [String] = []
+    let running = runningSessionIDs.count
+    if running > 0 {
+      parts.append("\(running) task\(running == 1 ? "" : "s") running")
+    }
+    if let weekly = quotaSnapshot?.weekly {
+      parts.append("Weekly \(Int(weekly.remainingPercentage))%")
+    } else if let fiveHours = quotaSnapshot?.fiveHours {
+      parts.append("5h \(Int(fiveHours.remainingPercentage))%")
+    }
+    if let next = nextArmedResumeOverall {
+      parts.append("next resume \(Self.relativeFormatter.localizedString(for: next.nextAttemptAt, relativeTo: Date()))")
+    }
+    if parts.isEmpty {
+      parts.append("Idle")
+    }
+    return parts.joined(separator: " · ")
+  }
+
+  public var activeCascadeModel: String? {
+    sessionModelOverrides[activeNativeSessionID]
+  }
+
+  public var activeCascadeTierIndex: Int? {
+    guard let policy = cascadePolicies[activeNativeSessionID] else { return nil }
+    return policy.tierIndex
+  }
+
+  /// Stop button for the Auto-continuing banner: cancels the stream, armed resumes, and counters.
+  public func stopAutoPilotContinuation() {
+    autoContinueCount = 0
+    try? nativeSessionStore.cancelResumeQueueEntries(sessionID: activeNativeSessionID)
+    reloadResumeQueue()
+    syncArmedResumeSessionIDs()
+    if isGenerating {
+      cancelGeneration()
+    }
+    needsAttentionNotice = nil
+    autoPilotNotice = "Auto-Pilot continuation stopped."
+  }
+
+  public func dismissAutoPilotNotice() {
+    autoPilotNotice = nil
+    needsAttentionNotice = nil
   }
 
   // MARK: - Undo Turn & Right-Side Scratch Pad
@@ -2705,7 +3513,8 @@ private final class SessionRuntime {
     _ prompt: String,
     attachments explicitAttachments: [PromptAttachment]? = nil,
     maxTurnsOverride: Int? = nil,
-    appendUserMessage: Bool = true
+    appendUserMessage: Bool = true,
+    isAutoPilotContinuation: Bool = false
   ) {
     activeSection = .chat
     statusBanner = nil
@@ -2718,6 +3527,12 @@ private final class SessionRuntime {
       pendingAuthPrompt = nil
       if quotaAutoResume?.isArmed == true {
         dismissQuotaAutoResume()
+      }
+      if !isAutoPilotContinuation {
+        // A manual prompt takes control of the session: cancel its armed Auto-Pilot resumes.
+        try? nativeSessionStore.cancelResumeQueueEntries(sessionID: activeNativeSessionID)
+        reloadResumeQueue()
+        syncArmedResumeSessionIDs()
       }
     }
 
@@ -2817,12 +3632,18 @@ private final class SessionRuntime {
 
     let assistantID = UUID().uuidString
     let targetSessionID = activeNativeSessionID
+    if isAutoPilotContinuation {
+      autoPilotContinuationSessions.insert(targetSessionID)
+    }
+    majorUpdateLastPostAt[targetSessionID] = Date()
+    let turnModel = sessionModelOverrides[targetSessionID] ?? directModel
+    ensureCascadePolicy(sessionID: targetSessionID, model: turnModel)
     let workspace = effectiveConversationWorkspacePath
     activeSessionWorkspacePath = workspace
     currentThoughtStartedAt = nil
     streamingBuffer.reset()
     streamingBuffer.messageID = assistantID
-    streamingBuffer.model = engineMode == .nativeSwiftDirect ? directModel : nil
+    streamingBuffer.model = engineMode == .nativeSwiftDirect ? turnModel : nil
     streamingBuffer.timestamp = Date()
     streamingBuffer.isActive = true
     isGenerating = true
@@ -2840,7 +3661,7 @@ private final class SessionRuntime {
     var historySnapshot = messages
     let provider = directProvider
     let endpointURL = directEndpoint
-    let model = directModel
+    let model = turnModel
     let effort = reasoningEffort
     let manualAPIKey = directAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
     let localOnlySnapshot = localExtractionOnly
@@ -2963,8 +3784,15 @@ private final class SessionRuntime {
           sessionID: targetSessionID
         )
         refreshCodingPlanQuota(force: true)
-        let resetAt = quotaSnapshot?.fiveHours?.nextResetTime ?? Date().addingTimeInterval(5 * 3600)
-        if activeNativeSessionID == targetSessionID {
+        if autoPilotEnabled {
+          // Give the forced quota refresh a moment to land, then arm a durable resume for
+          // whichever bucket is exhausted (weekly wins when it is the empty one).
+          Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            armAutoPilotResumeAfterQuotaExhaustion(sessionID: targetSessionID)
+          }
+        } else if activeNativeSessionID == targetSessionID {
+          let resetAt = quotaSnapshot?.fiveHours?.nextResetTime ?? Date().addingTimeInterval(5 * 3600)
           quotaAutoResume = QuotaAutoResumeState(
             sessionID: targetSessionID,
             resetAt: resetAt,
@@ -2978,6 +3806,11 @@ private final class SessionRuntime {
           delta: "\n\n**Error:** \(error.localizedDescription)",
           sessionID: targetSessionID
         )
+        // Balanced cascade trigger: consecutive provider/HTTP error turns escalate the model.
+        recordTurnFailureOutcome(sessionID: targetSessionID)
+        if autoPilotContinuationSessions.contains(targetSessionID) {
+          countAutoPilotContinuationFailure(sessionID: targetSessionID)
+        }
       }
 
       finishStreaming(id: assistantID, sessionID: targetSessionID, persist: true)
@@ -3106,6 +3939,9 @@ private final class SessionRuntime {
         } else {
           sessionRuntimes[sessionID]?.turnLimitReachedTurns = turns
         }
+      case .loopNudged(let toolName, let repeats):
+        // Balanced cascade trigger: nudges are visible to Auto-Pilot; two in a row escalate.
+        recordCascadeNudge(sessionID: sessionID, toolName: toolName, repeats: repeats)
       case .loopDetected(let toolName, let repeats):
         let notice = "Paused after repeating \(toolName) \(repeats) times with identical arguments."
         if activeNativeSessionID == sessionID {
@@ -3113,6 +3949,7 @@ private final class SessionRuntime {
         } else {
           sessionRuntimes[sessionID]?.loopDetectedNotice = notice
         }
+        handleCascadeHalt(sessionID: sessionID)
       case .finished:
         break
       }
@@ -3666,6 +4503,16 @@ private final class SessionRuntime {
       rt.statusBanner = nil
       rt.streamTask = nil
       rt.steeringInbox = nil
+      // Auto-Pilot: apply any pending cascade escalation before persisting so the session row
+      // keeps the escalated tier, and arm a durable resume when the turn ended at a boundary
+      // (background sessions cannot start a new turn in place — the 60s tick fires the resume).
+      if let pending = pendingCascadeEscalations.removeValue(forKey: targetID) {
+        rt.model = pending.model
+        sessionModelOverrides[targetID] = pending.model
+        rt.messages.append(
+          ChatMessage(role: .system, text: "Auto-Pilot escalated the model to **`\(pending.model)`** after \(pending.reason).")
+        )
+      }
       if persist, let firstUser = rt.messages.first(where: { $0.role == .user }), !rt.workspacePath.isEmpty {
         let title = String(firstUser.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(64))
         try? nativeSessionStore.saveSession(
@@ -3680,6 +4527,13 @@ private final class SessionRuntime {
         if !selectedWorkspacePath.isEmpty {
           reloadTasksForWorkspace(selectedWorkspacePath)
         }
+      }
+      if autoPilotEnabled, rt.turnLimitReachedTurns != nil || rt.loopDetectedNotice != nil {
+        enqueueResume(
+          sessionID: targetID,
+          reason: .interrupted,
+          nextAttemptAt: Date().addingTimeInterval(20)
+        )
       }
       syncRunningSessionIDs()
       return
@@ -3726,6 +4580,13 @@ private final class SessionRuntime {
       }
     }
 
+    // Auto-Pilot & cascade: automatic continuation at the turn boundary (queued user prompts take precedence).
+    if queuedPrompts.isEmpty {
+      handleAutomaticTurnEnd(sessionID: targetID)
+    } else {
+      autoPilotContinuationSessions.remove(targetID)
+    }
+
     // Automatically dequeue the next queued prompt if one is waiting.
     if !queuedPrompts.isEmpty {
       let next = queuedPrompts.removeFirst()
@@ -3742,7 +4603,9 @@ private final class SessionRuntime {
     let snapshotMessages = messages
     let sessionID = activeNativeSessionID
     let mode = interactionMode.rawValue
-    let model = directModel
+    // Session-scoped model (cascade tier / explicit pick) wins over the global default so
+    // relaunch and Auto-Pilot resume keep the escalated model.
+    let model = sessionModelOverrides[sessionID] ?? directModel
     let provider = directProvider.rawValue
     try? nativeSessionStore.saveSession(
       id: sessionID,

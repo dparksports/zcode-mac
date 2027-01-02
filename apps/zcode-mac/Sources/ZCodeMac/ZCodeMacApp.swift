@@ -10,7 +10,7 @@ struct ZCodeMacApp: App {
   private let viewModel = AppViewModel()
 
   var body: some Scene {
-    WindowGroup {
+    WindowGroup(id: "main") {
       RootWorkspaceView(viewModel: viewModel)
         .frame(minWidth: 980, minHeight: 640)
     }
@@ -128,6 +128,68 @@ struct ZCodeMacApp: App {
     }
     .windowResizability(.contentSize)
     .defaultPosition(.center)
+
+    // Menu-bar resident for Auto-Pilot unattended mode: live status while all windows are closed.
+    MenuBarExtra {
+      AutoPilotMenuBarView(viewModel: viewModel)
+    } label: {
+      Image(systemName: viewModel.isAutoPilotWorkActive
+        ? (viewModel.onBatteryPower ? "exclamationmark.triangle.fill" : "bolt.fill")
+        : (viewModel.autoPilotEnabled ? "bolt" : "sparkles"))
+    }
+  }
+}
+
+/// Status surface for the Auto-Pilot menu-bar resident: unattended state at a glance plus
+/// quick actions (Open ZCode Mac / New Task / Auto-Pilot toggle / Stop All / Quit).
+private struct AutoPilotMenuBarView: View {
+  @Environment(\.openWindow) private var openWindow
+  @Bindable var viewModel: AppViewModel
+
+  var body: some View {
+    Text(viewModel.menuBarStatusText)
+      .font(.system(size: 11, weight: .medium))
+
+    if viewModel.autoPilotEnabled, viewModel.onBatteryPower, viewModel.isAutoPilotWorkActive {
+      Label("Running on battery — plug in your Mac so the job doesn't die", systemImage: "battery.25")
+        .font(.system(size: 11))
+        .foregroundStyle(.orange)
+    }
+
+    Divider()
+
+    Button("Open ZCode Mac") {
+      openWindow(id: "main")
+      viewModel.openMainWindowFromMenuBar()
+    }
+    .keyboardShortcut("o")
+
+    Button("New Task") {
+      openWindow(id: "main")
+      viewModel.openMainWindowFromMenuBar()
+      viewModel.startNewConversation()
+    }
+    .keyboardShortcut("n")
+
+    Divider()
+
+    Toggle("Auto-Pilot", isOn: Binding(
+      get: { viewModel.autoPilotEnabled },
+      set: { viewModel.setAutoPilotEnabled($0) }
+    ))
+
+    if viewModel.autoPilotEnabled {
+      Button(viewModel.autoPilotContinuationActive ? "Stop Auto-Continuing" : "Stop All Armed Resumes") {
+        viewModel.stopAutoPilotContinuation()
+      }
+    }
+
+    Divider()
+
+    Button("Quit ZCode Mac") {
+      NSApplication.shared.terminate(nil)
+    }
+    .keyboardShortcut("q")
   }
 }
 

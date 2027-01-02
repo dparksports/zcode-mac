@@ -60,6 +60,8 @@ struct InAppSettingsView: View {
       appearanceSection
     case .modelSettings:
       modelSettingsSection
+    case .autoPilot:
+      autoPilotSection
     case .browserUse:
       capabilityInfoCard(
         title: "Browser Use",
@@ -253,6 +255,94 @@ struct InAppSettingsView: View {
           .buttonStyle(.borderedProminent)
           .controlSize(.small)
         }
+      }
+    }
+  }
+
+  /// Auto-Pilot life support + Flash-first model cascade settings (both durable, both observable
+  /// from the menu-bar resident while the app runs unattended).
+  private var autoPilotSection: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      settingsCard(title: "Life Support (Auto-Pilot)") {
+        Toggle("Auto-Pilot (off by default)", isOn: Binding(
+          get: { viewModel.autoPilotEnabled },
+          set: { viewModel.setAutoPilotEnabled($0) }
+        ))
+        Text(
+          "When on, quota-exhausted and interrupted tasks auto-arm durable resumes that survive restarts, long jobs auto-continue at the step limit, and every resumed turn opens with a brief done/next/issues/plan status summary. A 60-second tick re-checks the 5-hour and weekly quota before firing, so missed renewals catch up on wake or next launch."
+        )
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
+
+        Picker("Major update cadence", selection: Binding(
+          get: { viewModel.majorUpdateCadence },
+          set: { viewModel.setMajorUpdateCadence($0) }
+        )) {
+          ForEach(MajorUpdateCadence.allCases) { cadence in
+            Text(cadence.displayName).tag(cadence)
+          }
+        }
+        Text(
+          "While a task runs unattended, Auto-Pilot asks the agent for an occasional major-update digest (what was done, what is next, issues, and how they will be solved) — at most one notification per window, never per-step noise. Emergencies always break through."
+        )
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
+
+        Toggle("Launch at Login", isOn: Binding(
+          get: { viewModel.launchAtLoginEnabled },
+          set: { viewModel.setLaunchAtLogin($0) }
+        ))
+        Text(
+          "macOS cannot launch a user app at an arbitrary future time, so renewal-time coverage = this login item + the menu-bar resident + the sleep/wake catch-up tick. If ZCode Mac was not running at the reset time, an on-open notice reports it and overdue resumes fire immediately."
+        )
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
+
+        Toggle("Menu bar only (hide the dock icon when all windows are closed)", isOn: Binding(
+          get: { viewModel.menuBarOnlyMode },
+          set: { viewModel.setMenuBarOnlyMode($0) }
+        ))
+        Text(
+          "ZCode Mac stays alive as a menu-bar status item (● N tasks running · Weekly X% · next resume in …) whenever the Mac is on. While Auto-Pilot work is armed or streaming, the app holds a system power assertion so idle sleep cannot pause a turn — keep your Mac plugged into power so battery depletion never kills a long job; an on-battery warning appears when you forget."
+        )
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
+      }
+
+      settingsCard(title: "Model Cascade (Flash-first, default on for GLM coding plans)") {
+        Toggle("Escalate automatically when the agent struggles", isOn: Binding(
+          get: { viewModel.modelCascade.isEnabled },
+          set: { enabled in
+            var config = viewModel.modelCascade
+            config.isEnabled = enabled
+            viewModel.setModelCascadeConfig(config)
+          }
+        ))
+
+        HStack(spacing: 6) {
+          ForEach(Array(viewModel.effectiveCascadeChain.enumerated()), id: \.offset) { idx, model in
+            let isCurrent = viewModel.modelCascade.isEnabled && viewModel.activeCascadeTierIndex == idx
+            Text(model)
+              .font(.system(size: 11, weight: isCurrent ? .semibold : .regular))
+              .foregroundStyle(isCurrent ? Color.white : .secondary)
+              .padding(.horizontal, 8)
+              .padding(.vertical, 3)
+              .background(
+                Capsule().fill(isCurrent ? Color.accentColor : Color.primary.opacity(0.07))
+              )
+            if idx < viewModel.effectiveCascadeChain.count - 1 {
+              Image(systemName: "arrow.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.tertiary)
+            }
+          }
+        }
+
+        Text(
+          "New coding-plan tasks start on the cheapest tier (GLM-5.3-Flash). Escalation triggers: a tool-loop halt, two consecutive identical-call nudges, or two consecutive turns dying on provider/HTTP errors. Turn-limit pauses never escalate — long jobs are not struggling. Tiers are sticky per task, an explicit picker or /model choice pins your model, and three loop halts at the top tier stop the task with a needs-attention notice."
+        )
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
       }
     }
   }
