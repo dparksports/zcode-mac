@@ -5,7 +5,19 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PKG_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$PKG_DIR/../.." && pwd)"
 
-VERSION="${1:-$(node -p "require('$REPO_ROOT/package.json').version" 2>/dev/null || date +%Y.%m.%d)}"
+# Version resolution: explicit arg > exact tag at HEAD (release builds) > today's date.
+# Never read package.json: its version drifts stale and produced mislabeled DMGs.
+VERSION="${1:-}"
+if [ -z "$VERSION" ]; then
+  HEAD_TAG="$(git -C "$REPO_ROOT" describe --tags --exact-match 2>/dev/null || true)"
+  if [[ "$HEAD_TAG" == v* ]]; then
+    VERSION="${HEAD_TAG#v}"
+    echo "[zcode-mac] Version derived from tag $HEAD_TAG"
+  else
+    VERSION="$(date +%Y.%m.%d)"
+    echo "[zcode-mac] WARNING: no version argument and no exact version tag at HEAD; using date fallback $VERSION. Pass a version to stamp release builds." >&2
+  fi
+fi
 ARCH="$(uname -m)"
 DIST_DIR="$PKG_DIR/dist"
 APP_NAME="ZCode Mac"

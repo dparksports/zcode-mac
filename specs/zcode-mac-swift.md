@@ -200,4 +200,5 @@ apps/zcode-mac/
 2. `bash apps/zcode-mac/scripts/build-dmg.sh` produces:
    - `apps/zcode-mac/dist/ZCode Mac.app` (signed with `codesign --force --deep --sign -` and verified with `codesign --verify --deep --strict`, `< 15 MB`).
    - `apps/zcode-mac/dist/ZCode-Mac-<version>-mac-arm64.dmg` (`< 10 MB`).
+   - Version resolution: explicit argument > exact `v*` tag at HEAD (release builds stamp the tag) > today's date with a stderr warning. The stale `package.json` `version` field is never used — it caused mislabeled release DMGs (e.g. `v2027.01.01.03` shipped as `2026.12.26.2`).
 3. Root repository gates (`pnpm architecture:check --changed`, `pnpm typecheck`, `pnpm lint`) pass without regressions.
