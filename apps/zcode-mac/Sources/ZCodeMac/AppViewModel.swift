@@ -194,9 +194,23 @@ public final class AppViewModel {
     }
   }
   private let attachmentCache = AttachmentExtractionCache()
-  public var pendingToolApproval: ToolApprovalRequest?
+  // Session-scoped in-flight turn state: tool-approval gates and queued prompts stay attached to
+  // the task they belong to, so switching projects never hijacks a background task's continuation.
+  public var sessionApprovalGates = SessionApprovalGates()
+  public var sessionPromptQueues = SessionPromptQueues()
+  /// Back-compat read-only alias for the active session's pending approval (sidebar/menu summaries).
+  public var pendingToolApproval: ToolApprovalRequest? {
+    sessionApprovalGates.request(for: activeNativeSessionID)
+  }
+
+  /// Back-compat read-only alias for the active session's queued prompts.
+  public var queuedPrompts: [QueuedPrompt] {
+    sessionPromptQueues.prompts(for: activeNativeSessionID)
+  }
+
   public var turnLimitReachedTurns: Int?
   public var loopDetectedNotice: String?
+
   /// Set when ZCode's on-disk schema is newer than this build was verified with (`ZCodeCompatibility`).
   public var compatibilityNotice: String?
   public var compatibilityReport = ZCodeCompatibilityReport()
@@ -310,7 +324,6 @@ public final class AppViewModel {
   public let streamingBuffer = StreamingTurnBuffer()
   public let voiceInput = NativeVoiceInputService()
   public let speechOutput = NativeSpeechOutputService()
-  public var queuedPrompts: [QueuedPrompt] = []
 
   // Native OAuth & Credential Import State (Zero Node)
   public var zaiAccount: ZCodeOAuthAccount?
@@ -425,6 +438,8 @@ private final class SessionRuntime {
   var contextUsage: ContextUsageState
   var turnLimitReachedTurns: Int?
   var loopDetectedNotice: String?
+  // NOTE: queued prompts and pending approvals are NOT copied into the runtime — they live in the
+  // sessionID-keyed `sessionPromptQueues` / `sessionApprovalGates` maps, which survive detach.
 
   init(
     sessionID: String,
@@ -488,7 +503,7 @@ private final class SessionRuntime {
   @ObservationIgnored private var pendingReasoningDelta = ""
   @ObservationIgnored private var currentThoughtStartedAt: Date?
   @ObservationIgnored private var deltaFlushTask: Task<Void, Never>?
-  @ObservationIgnored private var pendingApprovalContinuation: CheckedContinuation<ToolApprovalDecision, Never>?
+  @ObservationIgnored private var sessionApprovalContinuations: [String: CheckedContinuation<ToolApprovalDecision, Never>] = [:]
   @ObservationIgnored private var isHoveringQuotaButton = false
   @ObservationIgnored private var isHoveringQuotaPopover = false
   @ObservationIgnored private var isQuotaPopoverPinned = false
@@ -641,6 +656,9 @@ private final class SessionRuntime {
       queue: .main
     ) { [weak self] _ in
       Task { @MainActor in
+        // Deny any parked tool-approval gates (active + background sessions) so their
+        // continuations never leak across teardown.
+        self?.denyAllToolApprovals(reason: "App quitting")
         self?.enqueueInterruptedResumesOnTerminate()
         self?.flushUIStateOnTerminate()
       }
@@ -1825,10 +1843,19 @@ private final class SessionRuntime {
   public func deleteNativeTask(_ task: TaskRecord) {
     guard task.source == .native else { return }
     nativeSessionStore.deleteSession(sessionID: task.id)
+    // Dropping a task ends its in-flight turn: cancel a background runtime, deny its parked
+    // approval gate, and drop its queued prompts so nothing keeps running for a deleted task.
+    if let runtime = sessionRuntimes.removeValue(forKey: task.id) {
+      runtime.streamTask?.cancel()
+      runtime.deltaFlushTask?.cancel()
+    }
+    resolveToolApproval(.deny(reason: "Task deleted"), for: task.id)
+    sessionPromptQueues.removeAll(for: task.id)
     if selectedTaskID == task.id {
       startNewConversation()
     }
     reloadTasksForWorkspace(task.workspacePath)
+    syncRunningSessionIDs()
   }
 
   // MARK: - Native OAuth Sign-In & Credential Import (Zero Node)
@@ -2259,6 +2286,9 @@ private final class SessionRuntime {
       loopDetectedNotice: loopDetectedNotice
     )
     sessionRuntimes[activeNativeSessionID] = runtime
+    // The session-scoped approval gate and prompt queue (`sessionApprovalGates` /
+    // `sessionPromptQueues`, keyed by sessionID) deliberately stay registered, so a background
+    // approval request still waits on its own continuation and queued sends keep their owner.
     // Clear visible active slots without cancelling `runtime.streamTask`.
     activeStreamTask = nil
     activeSteeringInbox = nil
@@ -3365,26 +3395,40 @@ private final class SessionRuntime {
   }
 
   public func resolveToolApproval(_ decision: ToolApprovalDecision) {
-    let continuation = pendingApprovalContinuation
-    pendingApprovalContinuation = nil
-    pendingToolApproval = nil
+    resolveToolApproval(decision, for: activeNativeSessionID)
+  }
+
+  /// Resolves a specific session's pending tool-approval gate. Safe to call for sessions running
+  /// in the background: the continuation belongs to `sessionID`, not to the visible conversation.
+  public func resolveToolApproval(_ decision: ToolApprovalDecision, for sessionID: String) {
+    let continuation = sessionApprovalContinuations.removeValue(forKey: sessionID)
+    sessionApprovalGates.clear(sessionID: sessionID)
     continuation?.resume(returning: decision)
   }
 
-  private func requestToolApproval(_ request: ToolApprovalRequest) async -> ToolApprovalDecision {
-    // If an older continuation somehow exists, deny it cleanly before replacing.
-    if let existing = pendingApprovalContinuation {
-      pendingApprovalContinuation = nil
+  /// Denies every parked approval gate across all sessions (app teardown / global cancel-all).
+  public func denyAllToolApprovals(reason: String) {
+    for sessionID in sessionApprovalContinuations.keys.sorted() {
+      resolveToolApproval(.deny(reason: reason), for: sessionID)
+    }
+  }
+
+  private func requestToolApproval(_ request: ToolApprovalRequest, for sessionID: String) async -> ToolApprovalDecision {
+    // If this same session somehow re-requested while one was still pending, deny the stale one.
+    // Requests from *other* sessions are stored independently and never supersede each other, so
+    // a background task keeps waiting on its own gate across project switches.
+    if let existing = sessionApprovalContinuations.removeValue(forKey: sessionID) {
       existing.resume(returning: .deny(reason: "Superseded"))
     }
     return await withCheckedContinuation { continuation in
-      self.pendingToolApproval = request
-      self.pendingApprovalContinuation = continuation
+      self.sessionApprovalGates.park(request: request, for: sessionID)
+      self.sessionApprovalContinuations[sessionID] = continuation
     }
   }
 
   public func cancelGeneration() {
-    resolveToolApproval(.deny(reason: "Cancelled"))
+    resolveToolApproval(.deny(reason: "Cancelled"), for: activeNativeSessionID)
+    sessionPromptQueues.removeAll(for: activeNativeSessionID)
     commitInterruptedStreamingBuffer(note: "\n\n_(cancelled)_")
     activeStreamTask?.cancel()
     activeStreamTask = nil
@@ -3405,7 +3449,10 @@ private final class SessionRuntime {
     let effectivePrompt = prompt.isEmpty ? "Please inspect the attached file(s)." : prompt
 
     if isGenerating {
-      queuedPrompts.append(QueuedPrompt(text: effectivePrompt, attachments: attachments))
+      sessionPromptQueues.enqueue(
+        QueuedPrompt(text: effectivePrompt, attachments: attachments),
+        for: activeNativeSessionID
+      )
     } else {
       sendPrompt(effectivePrompt, attachments: attachments)
     }
@@ -3424,25 +3471,34 @@ private final class SessionRuntime {
   }
 
   public func sendQueuedPromptNow(id: String) {
-    guard let idx = queuedPrompts.firstIndex(where: { $0.id == id }) else { return }
-    let item = queuedPrompts.remove(at: idx)
+    guard let (item, ownerID) = sessionPromptQueues.removePrompt(withID: id) else { return }
+    guard ownerID == activeNativeSessionID else {
+      // A queued strip item always belongs to the visible conversation; re-file it if the
+      // user switched tasks between render and click.
+      sessionPromptQueues.enqueue(item, for: ownerID)
+      return
+    }
     interruptAndSend(text: item.text, attachments: item.attachments)
   }
 
   public func editQueuedPrompt(id: String) {
-    guard let idx = queuedPrompts.firstIndex(where: { $0.id == id }) else { return }
-    let item = queuedPrompts.remove(at: idx)
+    guard let (item, ownerID) = sessionPromptQueues.removePrompt(withID: id) else { return }
+    guard ownerID == activeNativeSessionID else {
+      sessionPromptQueues.enqueue(item, for: ownerID)
+      return
+    }
     composerDraft.text = item.text
     composerDraft.pendingAttachments = item.attachments
   }
 
   public func removeQueuedPrompt(id: String) {
-    queuedPrompts.removeAll { $0.id == id }
+    _ = sessionPromptQueues.removePrompt(withID: id)
   }
 
   private func interruptAndSend(text: String, attachments: [PromptAttachment]) {
     if isGenerating {
-      resolveToolApproval(.deny(reason: "Interrupted by new prompt"))
+      resolveToolApproval(.deny(reason: "Interrupted by new prompt"), for: activeNativeSessionID)
+      sessionPromptQueues.removeAll(for: activeNativeSessionID)
       commitInterruptedStreamingBuffer(note: "\n\n_(interrupted by new prompt)_")
       activeStreamTask?.cancel()
       activeStreamTask = nil
@@ -3873,7 +3929,7 @@ private final class SessionRuntime {
       steeringInbox: steeringInbox,
       approvalHandler: { [weak self] request in
         guard let self else { return .deny(reason: "Session ended") }
-        return await self.requestToolApproval(request)
+        return await self.requestToolApproval(request, for: sessionID)
       },
       personalization: personalizationText,
       activePluginInstructions: activePluginInstructions,
@@ -4524,9 +4580,13 @@ private final class SessionRuntime {
           provider: rt.provider,
           messages: rt.messages
         )
-        if !selectedWorkspacePath.isEmpty {
+        // Refresh the finished task's own project list (it may differ from the project the user
+        // is currently browsing), plus the visible one for cross-project sidebar placement.
+        reloadTasksForWorkspace(rt.workspacePath)
+        if !selectedWorkspacePath.isEmpty && selectedWorkspacePath != rt.workspacePath {
           reloadTasksForWorkspace(selectedWorkspacePath)
         }
+        syncRunningSessionIDs()
       }
       if autoPilotEnabled, rt.turnLimitReachedTurns != nil || rt.loopDetectedNotice != nil {
         enqueueResume(
@@ -4581,15 +4641,15 @@ private final class SessionRuntime {
     }
 
     // Auto-Pilot & cascade: automatic continuation at the turn boundary (queued user prompts take precedence).
-    if queuedPrompts.isEmpty {
+    if sessionPromptQueues.isEmpty(for: activeNativeSessionID) {
       handleAutomaticTurnEnd(sessionID: targetID)
     } else {
       autoPilotContinuationSessions.remove(targetID)
     }
 
-    // Automatically dequeue the next queued prompt if one is waiting.
-    if !queuedPrompts.isEmpty {
-      let next = queuedPrompts.removeFirst()
+    // Automatically dequeue the next queued prompt — but only if it belongs to the session that
+    // just finished; another task's queued prompt must never be delivered into this conversation.
+    if let next = sessionPromptQueues.dequeueFirst(for: activeNativeSessionID) {
       sendPrompt(next.text, attachments: next.attachments)
     }
   }
