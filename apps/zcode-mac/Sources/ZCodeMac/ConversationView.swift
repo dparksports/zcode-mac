@@ -647,6 +647,15 @@ private struct ComposerBarView: View {
             }
             .frame(width: 24, height: 24)
             .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.05)))
+            .overlay(alignment: .trailing) {
+              // Peak-hours glyph: sun inside Mon–Fri 14:00–18:00 SGT, moon (50% rate) outside.
+              if viewModel.directProvider.oauthProvider != nil {
+                Image(systemName: viewModel.peakHoursNow ? "sun.max.fill" : "moon.fill")
+                  .font(.system(size: 8, weight: .bold))
+                  .foregroundStyle(viewModel.peakHoursNow ? Color.orange : Color.green)
+                  .offset(x: 9, y: -9)
+              }
+            }
           }
           .buttonStyle(.plain)
           .help(viewModel.quotaTooltipSummary)
@@ -1420,6 +1429,7 @@ private struct ModelAndEffortPopover: View {
 
               ForEach(filtered, id: \.self) { model in
                 let isSelected = group.provider == viewModel.directProvider && model == viewModel.directModel
+                let modelMultipliers = PeakHoursCalculator.multipliers(forModel: model)
                 Button {
                   viewModel.selectSessionModel(model, provider: group.provider)
                   viewModel.showModelPopover = false
@@ -1435,6 +1445,16 @@ private struct ModelAndEffortPopover: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
                         .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    }
+                    if let multipliers = modelMultipliers {
+                      // Peak/off-peak quota multipliers, e.g. `2× peak / 0.67× off-peak` for GLM-5.4.
+                      Text("\(PeakHoursCalculator.multiplierChip(isPeak: true, peak: multipliers.peak, offPeak: multipliers.offPeak)) peak / \(PeakHoursCalculator.multiplierChip(isPeak: false, peak: multipliers.peak, offPeak: multipliers.offPeak)) off-peak")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        .help("Quota multipliers during peak (Mon–Fri 14:00–18:00 SGT) vs off-peak billing periods")
                     }
                     Spacer()
                     if isSelected {
@@ -1460,6 +1480,30 @@ private struct ModelAndEffortPopover: View {
         .padding(.bottom, 8)
       }
       .frame(maxHeight: 200)
+
+      // Peak/off-peak billing status strip (Coding Plans only).
+      if viewModel.directProvider.oauthProvider != nil {
+        Divider()
+        HStack(spacing: 6) {
+          Image(systemName: viewModel.peakHoursNow ? "sun.max.fill" : "moon.fill")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(viewModel.peakHoursNow ? Color.orange : Color.green)
+          Text(viewModel.peakHoursTooltipSummary)
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .lineLimit(1)
+          Spacer()
+          if let multiplier = viewModel.currentModelQuotaMultiplierDisplay {
+            Text(multiplier)
+              .font(.system(size: 10.5, weight: .semibold))
+              .foregroundStyle(viewModel.peakHoursNow ? Color.orange : Color.green)
+              .monospacedDigit()
+          }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+      }
 
       Divider()
 
@@ -2883,6 +2927,13 @@ private struct UsageRemainingPopoverView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
+      // Peak-hours status card (Coding Plans only): current period, next flip, and the
+      // active model's current quota multiplier.
+      if viewModel.directProvider.oauthProvider != nil {
+        peakHoursCard
+        Divider()
+      }
+
       HStack {
         Text("Usage remaining")
           .font(.system(size: 13.5, weight: .semibold))
@@ -2953,6 +3004,80 @@ private struct UsageRemainingPopoverView: View {
     }
     .padding(14)
     .frame(minWidth: 320, maxWidth: 380)
+  }
+
+  // MARK: Peak-hours card
+
+  private var peakHoursCard: some View {
+    let now = Date()
+    let next = viewModel.peakHoursNextTransition
+    let multipliers = viewModel.currentModelPeakMultipliers
+    return VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 8) {
+        Image(systemName: viewModel.peakHoursNow ? "sun.max.fill" : "moon.fill")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(viewModel.peakHoursNow ? Color.orange : Color.green)
+        VStack(alignment: .leading, spacing: 1) {
+          Text(viewModel.peakHoursNow ? "Peak hours" : "Off-peak")
+            .font(.system(size: 13, weight: .semibold))
+          Text(
+            viewModel.peakHoursNow
+              ? "Standard credit rate · Mon–Fri 14:00–18:00 SGT"
+              : "50% credit rate · higher concurrency limits"
+          )
+          .font(.system(size: 11))
+          .foregroundStyle(.secondary)
+        }
+        Spacer()
+        if let multipliers {
+          // Chip: the multiplier billed right now for this model.
+          let current = viewModel.peakHoursNow ? multipliers.peak : multipliers.offPeak
+          VStack(alignment: .trailing, spacing: 3) {
+            Text(PeakHoursCalculator.multiplierDisplay(current: current))
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(viewModel.peakHoursNow ? Color.orange : Color.green)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 1.5)
+              .background(
+                Capsule().fill((viewModel.peakHoursNow ? Color.orange : Color.green).opacity(0.12))
+              )
+            Text("\(PeakHoursCalculator.multiplierChip(isPeak: !viewModel.peakHoursNow, peak: multipliers.peak, offPeak: multipliers.offPeak)) in \(viewModel.peakHoursNow ? "off-peak" : "peak")")
+              .font(.system(size: 9.5))
+              .foregroundStyle(.tertiary)
+              .monospacedDigit()
+          }
+        }
+      }
+
+      if let next {
+        HStack(spacing: 5) {
+          Image(systemName: next.entersPeak ? "sun.max" : "moon")
+            .font(.system(size: 9.5))
+            .foregroundStyle(.tertiary)
+          Text(next.entersPeak ? "Peak starts" : "Off-peak starts")
+            .font(.system(size: 10.5))
+            .foregroundStyle(.tertiary)
+          Text("\(PeakHoursCalculator.singaporeTimeString(for: next.date)) SGT · in \(PeakHoursCalculator.countdownText(from: now, to: next.date))")
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+          Spacer()
+        }
+      }
+
+      Text(PeakHoursCalculator.windowDescription)
+        .font(.system(size: 9.5))
+        .foregroundStyle(.tertiary)
+    }
+    .padding(12)
+    .background(
+      RoundedRectangle(cornerRadius: 10)
+        .fill((viewModel.peakHoursNow ? Color.orange : Color.green).opacity(0.07))
+        .overlay(
+          RoundedRectangle(cornerRadius: 10)
+            .strokeBorder((viewModel.peakHoursNow ? Color.orange : Color.green).opacity(0.18), lineWidth: 1)
+        )
+    )
   }
 
   private func quotaColumn(bucket: CodingPlanQuotaBucket, color: Color, timeOnly: Bool) -> some View {

@@ -319,6 +319,12 @@ public final class AppViewModel {
   public var isLoadingQuota = false
   public var quotaError: String?
 
+  // Coding Plan peak-hours state (Mon–Fri 14:00–18:00 SGT at standard rate; off-peak 50%,
+  // higher concurrency). Recomputed on a 60-second tick so countdowns stay honest; the next
+  // transition is the next real peak↔off-peak flip in Singapore time.
+  public private(set) var peakHoursNow = PeakHoursCalculator.isPeakHour()
+  public private(set) var peakHoursNextTransition: (date: Date, entersPeak: Bool)?
+
   // Isolated composer draft & 30 Hz active streaming buffer (zero-lag typing during streaming)
   public let composerDraft = ComposerDraftState()
   public let streamingBuffer = StreamingTurnBuffer()
@@ -510,6 +516,7 @@ private final class SessionRuntime {
   @ObservationIgnored private var quotaHoverTask: Task<Void, Never>?
   @ObservationIgnored private var quotaPollTask: Task<Void, Never>?
   @ObservationIgnored private var quotaDelayedRefreshTask: Task<Void, Never>?
+  @ObservationIgnored private var peakHoursTickTask: Task<Void, Never>?
 
   private let defaults = UserDefaults.standard
 
@@ -645,6 +652,9 @@ private final class SessionRuntime {
       refreshCodingPlanQuota(force: false)
     }
     prewarmRuntimeConnection()
+
+    // Peak-hours indicator: 60-second wall-clock tick (no network, no persistence).
+    startPeakHoursTick()
 
     // Auto-Pilot life support: durable resume queue reconciliation + 60-second tick.
     reconcileResumeQueueAtLaunch()
@@ -1484,6 +1494,49 @@ private final class SessionRuntime {
   private func stopQuotaPolling() {
     quotaPollTask?.cancel()
     quotaPollTask = nil
+  }
+
+  // MARK: - Coding Plan Peak Hours (Mon–Fri 14:00–18:00 SGT)
+
+  /// 60-second tick: keeps `peakHoursNow` and the next-transition countdown honest without
+  /// any network traffic (pure wall-clock computation against the SGT billing window).
+  private func startPeakHoursTick() {
+    guard peakHoursTickTask == nil else { return }
+    peakHoursTickTask = Task { [weak self] in
+      while !Task.isCancelled {
+        self?.refreshPeakHoursState()
+        try? await Task.sleep(nanoseconds: 60_000_000_000)
+      }
+    }
+    refreshPeakHoursState()
+  }
+
+  private func refreshPeakHoursState() {
+    let now = Date()
+    peakHoursNow = PeakHoursCalculator.isPeakHour(for: now)
+    peakHoursNextTransition = PeakHoursCalculator.nextTransition(after: now)
+  }
+
+  /// One-line quota-button tooltip prefix, e.g. `Off-peak until Fri 18:00 SGT (in 3h 12m) · …`
+  public var peakHoursTooltipSummary: String {
+    let state = peakHoursNow ? "Peak" : "Off-peak"
+    if let next = peakHoursNextTransition {
+      let countdown = PeakHoursCalculator.countdownText(from: Date(), to: next.date)
+      let verb = next.entersPeak ? "peak starts" : "off-peak starts"
+      return "\(state) · \(verb) \(PeakHoursCalculator.singaporeTimeString(for: next.date)) (in \(countdown))"
+    }
+    return state
+  }
+
+  /// Multiplier currently billed for the active model at this instant, e.g. `2× quota now`.
+  public var currentModelQuotaMultiplierDisplay: String? {
+    guard let current = PeakHoursCalculator.quotaMultiplier(forModel: directModel) else { return nil }
+    return PeakHoursCalculator.multiplierDisplay(current: current)
+  }
+
+  /// Peak vs off-peak multiplier pair for the active model, or nil for non-GLM models.
+  public var currentModelPeakMultipliers: (peak: Double, offPeak: Double)? {
+    PeakHoursCalculator.multipliers(forModel: directModel)
   }
 
   public var filteredTasks: [TaskRecord] {
@@ -3319,10 +3372,17 @@ private final class SessionRuntime {
   // MARK: - Coding Plan Quota Hover & Popover Coordination
 
   public var quotaTooltipSummary: String {
-    guard let snap = quotaSnapshot, snap.hasAnyBucket else {
-      return "Coding Plan Usage Remaining (hover or click for details)"
-    }
     var parts: [String] = []
+    // Peak/off-peak billing only applies to Z.AI / BigModel Coding Plans.
+    if directProvider.oauthProvider != nil {
+      parts.append(peakHoursTooltipSummary)
+    }
+    guard let snap = quotaSnapshot, snap.hasAnyBucket else {
+      if parts.isEmpty {
+        return "Coding Plan Usage Remaining (hover or click for details)"
+      }
+      return parts.joined(separator: " · ")
+    }
     if let five = snap.fiveHours {
       parts.append("5h: \(Int(five.remainingPercentage.rounded()))%")
     }

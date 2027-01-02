@@ -1905,3 +1905,120 @@ public enum AppSettingsSection: String, CaseIterable, Identifiable, Sendable {
     }
   }
 }
+
+// MARK: - Coding Plan Peak Hours (Z.AI / BigModel billing periods)
+
+/// Computes the Z.AI / BigModel Coding Plan billing periods so the chat session can tell
+/// users whether they are inside peak hours right now:
+///
+/// - **Peak:** Monday–Friday 14:00–18:00 Singapore Standard Time (UTC+8) at the standard
+///   credit rate.
+/// - **Off-peak:** everything outside that window at 50% of the standard credit rate,
+///   with higher concurrency limits.
+///
+/// Per-model quota multipliers (peak vs off-peak): GLM-5.4 `2× / 0.67×`,
+/// GLM-5.3 `3× / 1×`, GLM-5.3-Flash `1.2× / 0.6×`.
+///
+/// Pure and deterministic: every function takes an explicit `Date` (defaulting to now)
+/// and evaluates in a fixed Asia/Singapore calendar, so wall-clock time in any device
+/// timezone maps onto the same SGT billing window. Tests construct exact SGT instants.
+public enum PeakHoursCalculator {
+  /// Gregorian weekday numbering where Sunday = 1 … Saturday = 7; Mon–Fri = 2…6.
+  private static let peakWeekdays = 2...6
+  private static let peakStartHour = 14 // 14:00 SGT inclusive
+  private static let peakEndHour = 18 // 18:00 SGT exclusive (peak ends at 18:00 sharp)
+  private static let singaporeTimeZoneIdentifier = "Asia/Singapore"
+
+  /// Human-readable schedule used in popovers and tooltips.
+  public static let windowDescription =
+    "Peak hours: Mon–Fri 14:00–18:00 SGT (UTC+8). Off-peak: 50% credit rate, higher concurrency."
+
+  /// The Singapore-local calendar every evaluation runs in.
+  public static func singaporeCalendar() -> Calendar {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = TimeZone(identifier: singaporeTimeZoneIdentifier) ?? .current
+    return calendar
+  }
+
+  /// True when `date` falls inside the Mon–Fri 14:00–18:00 SGT peak window.
+  public static func isPeakHour(for date: Date = Date(), calendar: Calendar? = nil) -> Bool {
+    let cal = calendar ?? singaporeCalendar()
+    let weekday = cal.component(.weekday, from: date)
+    guard peakWeekdays.contains(weekday) else { return false }
+    let hour = cal.component(.hour, from: date)
+    return hour >= peakStartHour && hour < peakEndHour
+  }
+
+  /// The next instant the billing period actually flips (peak→off-peak or the reverse),
+  /// skipping weekend 14:00/18:00 instants that are not state changes.
+  /// Scans up to 10 days of SGT boundaries, so it always finds the next weekly flip.
+  public static func nextTransition(after date: Date = Date(), calendar: Calendar? = nil)
+    -> (date: Date, entersPeak: Bool)?
+  {
+    let cal = calendar ?? singaporeCalendar()
+    var day = cal.startOfDay(for: date)
+    for _ in 0..<10 {
+      for hour in [peakStartHour, peakEndHour] {
+        guard let boundary = cal.date(bySettingHour: hour, minute: 0, second: 0, of: day),
+          boundary > date,
+          let instantBefore = cal.date(byAdding: .second, value: -1, to: boundary)
+        else { continue }
+        let wasPeak = isPeakHour(for: instantBefore, calendar: cal)
+        let willBePeak = isPeakHour(for: boundary, calendar: cal)
+        if wasPeak != willBePeak {
+          return (boundary, willBePeak)
+        }
+      }
+      guard let nextDay = cal.date(byAdding: .day, value: 1, to: day) else { return nil }
+      day = nextDay
+    }
+    return nil
+  }
+
+  /// Peak and off-peak quota multipliers for a model id, or `nil` for models with no
+  /// coding-plan period pricing (non-GLM models, unknown ids). Flash is matched before
+  /// GLM-5.3 so the Flash id never inherits the 5.3 multipliers.
+  public static func multipliers(forModel model: String) -> (peak: Double, offPeak: Double)? {
+    let lower = model.lowercased()
+    if lower.contains("glm-5.3-flash") { return (1.2, 0.6) }
+    if lower.contains("glm-5.3") { return (3.0, 1.0) }
+    if lower.contains("glm-5.4") { return (2.0, 0.67) }
+    return nil
+  }
+
+  /// The multiplier currently in force for `model` at `date`, or `nil` when the model
+  /// has no period pricing.
+  public static func quotaMultiplier(forModel model: String, at date: Date = Date()) -> Double? {
+    guard let (peak, offPeak) = multipliers(forModel: model) else { return nil }
+    return isPeakHour(for: date) ? peak : offPeak
+  }
+
+  /// Compact chip label for the active multiplier, e.g. `2×`, `0.67×`, `1.2×`.
+  public static func multiplierChip(isPeak: Bool, peak: Double, offPeak: Double) -> String {
+    String(format: "%g×", isPeak ? peak : offPeak)
+  }
+
+  /// Popover label for the multiplier in force right now, e.g. `2× quota now`.
+  public static func multiplierDisplay(current: Double) -> String {
+    String(format: "%g× quota now", current)
+  }
+
+  /// Human countdown between two instants, e.g. `3h 24m`, `2d 4h`, `45m`.
+  public static func countdownText(from now: Date, to date: Date) -> String {
+    let total = max(0, Int(date.timeIntervalSince(now)))
+    let days = total / 86_400
+    let hours = (total % 86_400) / 3_600
+    let minutes = (total % 3_600) / 60
+    if days > 0 { return "\(days)d \(hours)h" }
+    if hours > 0 { return "\(hours)h \(minutes)m" }
+    return "\(max(minutes, 1))m"
+  }
+
+  /// Formats a boundary instant in Singapore time, e.g. `Fri 18:00`.
+  public static func singaporeTimeString(for date: Date) -> String {
+    let formatter = DateFormatter()
+    formatter.timeZone = TimeZone(identifier: singaporeTimeZoneIdentifier)
+    formatter.dateFormat = "EEE HH:mm"
+    return formatter.string(from: date)
+  }
+}
